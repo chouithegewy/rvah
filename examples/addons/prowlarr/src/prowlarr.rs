@@ -163,7 +163,19 @@ pub fn sources(host: &dyn Host, request: &SourceRequest) -> Result<Vec<Release>,
         (_, Some(year), _) => format!("{} {year}", request.title),
         _ => request.title.clone(),
     };
-    let by_title = search(host, &query, "search", categories, TITLE_ANSWER_BYTES)?;
+    // The title search waits on every indexer, so one slow indexer can keep
+    // it past the host's 30 s request limit. The id search's releases still
+    // stand then; only when there are none is the failure the answer.
+    let by_title = match search(host, &query, "search", categories, TITLE_ANSWER_BYTES) {
+        Ok(by_title) => by_title,
+        Err(err)
+            if !found.is_empty()
+                && matches!(err.code, AddonErrorCode::Network | AddonErrorCode::Timeout) =>
+        {
+            Vec::new()
+        }
+        Err(err) => return Err(err),
+    };
     found.extend(
         by_title
             .into_iter()
