@@ -213,6 +213,35 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_title_search_keeps_what_the_id_search_found() {
+        let mut host = host();
+        host.route(
+            &search_url("%7BImdbId%3Att0133093%7D", "movie", 2000),
+            200,
+            &json!([found(
+                "The Matrix (1999) [1080p] [YTS]",
+                Some(&"a".repeat(40)),
+                50
+            )]),
+        );
+        // The title search is not routed: it fails, as a slow indexer's
+        // timeout does.
+        let releases = prowlarr::sources(&host, &movie()).unwrap();
+        assert_eq!(names(&releases), ["The Matrix (1999) [1080p] [YTS]"]);
+        assert_eq!(host.urls().len(), 2);
+
+        // With nothing found by id, the failure is the answer.
+        let mut host = self::host();
+        host.route(
+            &search_url("%7BImdbId%3Att0133093%7D", "movie", 2000),
+            200,
+            &json!([]),
+        );
+        let err = prowlarr::sources(&host, &movie()).unwrap_err();
+        assert_eq!(err.code, rvah_addon_sdk::AddonErrorCode::Network);
+    }
+
+    #[test]
     fn a_long_title_search_keeps_the_results_that_arrived_whole() {
         let mut host = host();
         host.route(

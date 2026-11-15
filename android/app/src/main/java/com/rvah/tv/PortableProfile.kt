@@ -1,5 +1,9 @@
 package com.rvah.tv
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Button
 import androidx.tv.material3.Text
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import kotlinx.coroutines.launch
 import uniffi.rvah_android.AndroidCore
@@ -86,39 +91,62 @@ internal fun PortableProfileScreen(core: AndroidCore, onImported: () -> Unit, on
             }
         }
     }
+    // Many Android TVs ship without the system document picker. There the
+    // buttons use the app's own profile folder instead, which `adb push`
+    // reaches without any storage permission.
+    fun profileFolder(): File =
+        requireNotNull(context.getExternalFilesDir("profile")) { "the app's storage folder is unavailable" }
+    fun saveToFolder(name: String, bytes: ByteArray, note: String) {
+        scope.launch {
+            report(onIo {
+                val file = File(profileFolder(), name)
+                file.writeBytes(bytes)
+                "This TV has no file picker, so it was saved to ${file.path}. $note"
+            })
+        }
+    }
+    fun importKey(read: () -> String, afterSave: () -> Unit = {}) {
+        scope.launch {
+            val result = onIo {
+                enrollment.saveRecoveryKey(read())
+                afterSave()
+                "Recovery key imported and protected by Android Keystore."
+            }
+            result.onSuccess {
+                enrolled = true
+                confirmForget = false
+            }
+            report(result)
+        }
+    }
+    fun importBundle(read: () -> ByteArray) {
+        scope.launch {
+            report(onIo {
+                val key = requireNotNull(enrollment.loadRecoveryKey()) {
+                    "import or create this device's recovery key first"
+                }
+                val summary = core.importProfile(read(), key)
+                "Imported ${summary.addons} add-ons, ${summary.settings} settings, and ${summary.secrets} secrets."
+            }.onSuccess { onImported() })
+        }
+    }
     val openKey = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            scope.launch {
-                val result = onIo {
-                    val value = resolver.openInputStream(uri).use { input ->
-                        requireNotNull(input) { "the selected recovery-key document could not be opened" }
-                        input.bufferedReader(Charsets.US_ASCII).readText()
-                    }
-                    enrollment.saveRecoveryKey(value)
-                    "Recovery key imported and protected by Android Keystore."
+            importKey({
+                resolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "the selected recovery-key document could not be opened" }
+                    input.bufferedReader(Charsets.US_ASCII).readText()
                 }
-                result.onSuccess {
-                    enrolled = true
-                    confirmForget = false
-                }
-                report(result)
-            }
+            })
         }
     }
     val openBundle = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            scope.launch {
-                report(onIo {
-                    val key = requireNotNull(enrollment.loadRecoveryKey()) {
-                        "import or create this device's recovery key first"
-                    }
-                    val bytes = resolver.openInputStream(uri).use { input ->
-                        requireNotNull(input) { "the selected profile document could not be opened" }
-                        input.readBoundedProfile()
-                    }
-                    val summary = core.importProfile(bytes, key)
-                    "Imported ${summary.addons} add-ons, ${summary.settings} settings, and ${summary.secrets} secrets."
-                }.onSuccess { onImported() })
+            importBundle {
+                resolver.openInputStream(uri).use { input ->
+                    requireNotNull(input) { "the selected profile document could not be opened" }
+                    input.readBoundedProfile()
+                }
             }
         }
     }
@@ -157,7 +185,15 @@ internal fun PortableProfileScreen(core: AndroidCore, onImported: () -> Unit, on
                         },
                         modifier = Modifier.focusRequester(first),
                     ) { Text("Create profile key") }
-                    Button(onClick = { openKey.launch(arrayOf("text/plain", "application/octet-stream")) }) {
+                    Button(onClick = {
+                        context.pickOr({ openKey.launch(arrayOf("text/plain", "application/octet-stream")) }) {
+                            // The key leaves shared storage once Keystore protects it.
+                            importKey(
+                                read = { profileFolder().onlyFile(".key").readText(Charsets.US_ASCII) },
+                                afterSave = { profileFolder().onlyFile(".key").delete() },
+                            )
+                        }
+                    }) {
                         Text("Import recovery key")
                     }
                 } else {
@@ -172,13 +208,22 @@ internal fun PortableProfileScreen(core: AndroidCore, onImported: () -> Unit, on
                                     pendingBundle = it
                                     message = "Choose where to save the encrypted profile."
                                     error = null
-                                    createBundle.launch("rvah-profile.rvah-profile")
+                                    context.pickOr({ createBundle.launch("rvah-profile.rvah-profile") }) {
+                                        pendingBundle = null
+                                        saveToFolder("rvah-profile.rvah-profile", it, "Keep its recovery key separately.")
+                                    }
                                 }.onFailure { report(Result.failure(it)) }
                             }
                         },
                         modifier = Modifier.focusRequester(first),
                     ) { Text("Export profile") }
-                    Button(onClick = { openBundle.launch(arrayOf("application/octet-stream", "*/*")) }) {
+                    Button(onClick = {
+                        context.pickOr({ openBundle.launch(arrayOf("application/octet-stream", "*/*")) }) {
+                            importBundle {
+                                profileFolder().onlyFile(".rvah-profile").inputStream().use { it.readBoundedProfile() }
+                            }
+                        }
+                    }) {
                         Text("Import profile")
                     }
                 }
@@ -194,7 +239,14 @@ internal fun PortableProfileScreen(core: AndroidCore, onImported: () -> Unit, on
                                 pendingKey = it
                                 message = "Choose where to save the recovery key."
                                 error = null
-                                createKey.launch("rvah-recovery-key.txt")
+                                context.pickOr({ createKey.launch("rvah-recovery-key.txt") }) {
+                                    pendingKey = null
+                                    saveToFolder(
+                                        "rvah-recovery-key.key",
+                                        (it + "\n").toByteArray(Charsets.US_ASCII),
+                                        "Copy it off the TV, delete it there, and keep it apart from the profile.",
+                                    )
+                                }
                             }.onFailure { report(Result.failure(it)) }
                         }
                     }) { Text("Export recovery key") }
@@ -223,6 +275,34 @@ internal fun PortableProfileScreen(core: AndroidCore, onImported: () -> Unit, on
             )
         }
     }
+}
+
+/** Android TV's catch-all for intents nothing handles; it only shows "You don't have an app that can do this". */
+private const val TV_STUBS_PACKAGE = "com.android.tv.frameworkpackagestubs"
+
+/** Runs [pick], or [fallback] where no real document picker is installed. */
+private fun Context.pickOr(pick: () -> Unit, fallback: () -> Unit) {
+    val picker = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+    val handler = packageManager.resolveActivity(picker, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
+    if (handler == null || handler == TV_STUBS_PACKAGE) return fallback()
+    try {
+        pick()
+    } catch (_: ActivityNotFoundException) {
+        fallback()
+    }
+}
+
+/** The one file here ending in [suffix], so `adb push` can drop it in under any name. */
+private fun File.onlyFile(suffix: String): File {
+    val matches = listFiles { file -> file.isFile && file.name.endsWith(suffix) }.orEmpty()
+    require(matches.size == 1) {
+        if (matches.isEmpty()) {
+            "This TV has no file picker: copy a *$suffix file into $path first."
+        } else {
+            "More than one *$suffix file in $path; leave just one."
+        }
+    }
+    return matches.single()
 }
 
 private const val MAX_PROFILE_BUNDLE_BYTES = 512 * 1024

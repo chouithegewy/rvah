@@ -4,6 +4,16 @@
     <uses-feature android:name="android.software.leanback" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
+    <!-- Lets the Portable profile screen see whether a real document picker
+         exists; many TVs answer with only a "no app" placeholder. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
+
     <!-- largeHeap: ExoPlayer's read-ahead lives on the Java heap; BufferPlan
          takes half of it (at most 256 MiB) for high-bitrate streams. -->
     <application
