@@ -20,7 +20,11 @@ up to you; this add-on ships none.
   (`S01E02`, `1x02`, `S01E01E02`) and season packs (`S01`, `Season 1`),
   since a debrid add-on plays an episode out of a pack. Only torrents with
   an info hash (or a real `magnet:` link) are kept, each once, best resolution first,
-  then most seeders, at most 40.
+  then most seeders, at most 40. Prowlarr answers a search only once its
+  slowest indexer has, so the id search's releases are reported to the host
+  (`releases_found`) as soon as they arrive, to show while the title search
+  runs; if the title search then fails (a slow indexer past the host's 30 s
+  request limit), they are the answer.
 - **address** — `build.sh` writes your Prowlarr's host into the manifest's
   network permission, and its URL into the `url` setting's default, from
   `PROWLARR_URL` (environment or the repository's `.env`). It must be https.

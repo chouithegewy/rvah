@@ -23,7 +23,7 @@ const MOVIES: &str = "2000";
 const TV: &str = "5000";
 
 /// One search result (fields we use).
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Found {
     title: String,
@@ -157,6 +157,12 @@ pub fn sources(host: &dyn Host, request: &SourceRequest) -> Result<Vec<Release>,
             query.push_str(&format!("{{Season:{season}}}"));
         }
         found = search(host, &query, kind, categories, ID_ANSWER_BYTES)?;
+        // The title search can take as long as the slowest indexer: show
+        // these meanwhile.
+        let early = releases(found.clone(), request);
+        if !early.is_empty() {
+            guest::releases_found(host, &early);
+        }
     }
     let query = match (request.kind, request.year, season) {
         (SourceKind::Episode, _, Some(season)) => format!("{} S{season:02}", request.title),
@@ -181,6 +187,12 @@ pub fn sources(host: &dyn Host, request: &SourceRequest) -> Result<Vec<Release>,
             .into_iter()
             .filter(|f| names_title(&f.title, request)),
     );
+    Ok(releases(found, request))
+}
+
+/// The torrents in `found` that are of `request`, each once, best first:
+/// highest resolution, then most seeders.
+fn releases(found: Vec<Found>, request: &SourceRequest) -> Vec<Release> {
     let mut seen = std::collections::HashSet::new();
     let mut releases: Vec<Release> = found
         .into_iter()
@@ -216,7 +228,7 @@ pub fn sources(host: &dyn Host, request: &SourceRequest) -> Result<Vec<Release>,
         )
     });
     releases.truncate(KEEP);
-    Ok(releases)
+    releases
 }
 
 fn plain_id(id: &str) -> bool {
