@@ -106,8 +106,7 @@ internal class SourcesState(val target: SourcesTarget) {
         started = true
         searching = true
         start {
-            // First: the core is busy until the search ends. Only ordering;
-            // a list without it is still a list.
+            // Only ordering: a list without it is still a list.
             val refusedBefore = runCatching { core.refusedReleases(debridId) }.getOrDefault(emptyMap())
             val listener = object : ReleasesListener {
                 override fun found(releases: List<ReleaseRecord>) = post { if (searching) show(releases, refusedBefore) }

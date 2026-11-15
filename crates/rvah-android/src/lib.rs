@@ -1074,8 +1074,10 @@ impl AndroidCore {
 
     /// Like [`sources`](Self::sources), also handing `listener` the releases
     /// the add-on finds while it searches on, each report replacing the
-    /// last. Reports arrive on the calling thread, before this returns; the
-    /// listener must not call back into the core.
+    /// last. Reports arrive on the calling thread, before this returns.
+    /// The search runs without holding the core, so a release it listed
+    /// early can be played meanwhile; only other calls to the same add-on
+    /// wait for it.
     pub fn sources_as_found(
         &self,
         addon_id: String,
@@ -1086,8 +1088,13 @@ impl AndroidCore {
             Arc::new(move |releases: Vec<rvah_addon_sdk::Release>| {
                 listener.found(releases.into_iter().map(ReleaseRecord::from).collect())
             });
+        let call = self
+            .core()
+            .begin_sources(&addon_id, query.into(), Some(found))
+            .map_err(addon_error)?;
+        let done = call.run();
         self.core()
-            .sources_as_found(&addon_id, query.into(), found)
+            .finish_sources(done)
             .map(|releases| releases.into_iter().map(ReleaseRecord::from).collect())
             .map_err(addon_error)
     }

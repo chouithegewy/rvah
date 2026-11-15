@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rvah_addon_host::{
@@ -33,7 +33,9 @@ pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const QUARANTINE_THRESHOLD: u32 = 3;
 
 struct RegisteredAddon {
-    runtime: Box<dyn AddonRuntime>,
+    /// Its own lock: one call to an add-on at a time, without holding the
+    /// core while it runs (see [`SourcesCall`]).
+    runtime: Arc<Mutex<Box<dyn AddonRuntime>>>,
     host: Arc<dyn HostApi>,
 }
 
@@ -75,6 +77,81 @@ impl HostApi for ReportingHost {
     fn releases_found(&self, releases: Vec<Release>) {
         (self.sink)(distinct_releases(releases))
     }
+}
+
+/// One runtime call, ready to run without the core.
+struct Detached {
+    addon_id: String,
+    runtime: Arc<Mutex<Box<dyn AddonRuntime>>>,
+    op: AddonOp,
+    ctx: InvocationCtx,
+}
+
+impl Detached {
+    fn run(self) -> Result<AddonResponse, AddonError> {
+        let op_name = op_name(&self.op);
+        // A panic in an earlier call must not wedge the add-on for good.
+        let runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        let started = Instant::now();
+        let result = runtime.invoke(self.op, &self.ctx);
+        // Debug builds only; an add-on's error messages carry no secrets.
+        crate::debug_log!(
+            "{} {op_name}: {} in {:.3}s",
+            self.addon_id,
+            match &result {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("error ({:?}: {})", e.code, e.message),
+            },
+            started.elapsed().as_secs_f64()
+        );
+        result
+    }
+}
+
+fn op_name(op: &AddonOp) -> &'static str {
+    match op {
+        AddonOp::List { .. } => "list",
+        AddonOp::Search { .. } => "search",
+        AddonOp::Resolve { .. } => "resolve",
+        AddonOp::AccountStatus => "account_status",
+        AddonOp::AuthBegin => "auth_begin",
+        AddonOp::AuthPoll { .. } => "auth_poll",
+        AddonOp::AuthRefresh => "auth_refresh",
+        AddonOp::Details { .. } => "details",
+        AddonOp::Sources { .. } => "sources",
+        AddonOp::ResolveRelease { .. } => "resolve_release",
+        AddonOp::Scrobble { .. } => "scrobble",
+        AddonOp::Subtitles { .. } => "subtitles",
+    }
+}
+
+/// A `sources` call taken out of the core ([`AppCore::begin_sources`]), so
+/// the search, which can take as long as an indexer's slowest answer, runs
+/// without it: a platform sharing the core behind one lock can play a
+/// release listed early meanwhile. Hand what [`run`](Self::run) returns to
+/// [`AppCore::finish_sources`].
+pub struct SourcesCall {
+    op: AddonOp,
+    call: Detached,
+}
+
+impl SourcesCall {
+    /// Search. Other calls to the same add-on wait for it to finish; the
+    /// rest of the core does not.
+    pub fn run(self) -> SourcesDone {
+        SourcesDone {
+            addon_id: self.call.addon_id.clone(),
+            result: self.call.run(),
+            op: self.op,
+        }
+    }
+}
+
+/// What a [`SourcesCall`] came to, for [`AppCore::finish_sources`].
+pub struct SourcesDone {
+    addon_id: String,
+    op: AddonOp,
+    result: Result<AddonResponse, AddonError>,
 }
 
 /// `releases` with well-formed info hashes (normalized to lowercase hex),
@@ -128,8 +205,6 @@ pub struct AppCore<B: PlayerBackend> {
     failures: HashMap<String, u32>,
     playback: Arc<Mutex<PlaybackTracker>>,
     sign_ins: HashMap<String, PendingAuth>,
-    /// Set only during [`AppCore::sources_as_found`].
-    releases_sink: Option<ReleasesSink>,
 }
 
 impl<B: PlayerBackend> AppCore<B> {
@@ -153,7 +228,6 @@ impl<B: PlayerBackend> AppCore<B> {
             failures: HashMap::new(),
             playback,
             sign_ins: HashMap::new(),
-            releases_sink: None,
         }
     }
 
@@ -165,8 +239,13 @@ impl<B: PlayerBackend> AppCore<B> {
         runtime: Box<dyn AddonRuntime>,
         host: Arc<dyn HostApi>,
     ) {
-        self.addons
-            .insert(addon_id.into(), RegisteredAddon { runtime, host });
+        self.addons.insert(
+            addon_id.into(),
+            RegisteredAddon {
+                runtime: Arc::new(Mutex::new(runtime)),
+                host,
+            },
+        );
     }
 
     /// Forget an add-on's runtime, failures and any sign-in in progress,
@@ -204,14 +283,26 @@ impl<B: PlayerBackend> AppCore<B> {
         }
     }
 
-    /// Invoke through the runtime with failure accounting: any provider error
-    /// is logged, and `QUARANTINE_THRESHOLD` consecutive failures quarantine
-    /// the add-on. An auth failure first gets one credential refresh and
-    /// retry (SDD §7.3), so an expired access token never reaches the user.
+    /// Invoke through the runtime with failure accounting (see [`settle`]).
+    ///
+    /// [`settle`]: Self::settle
     fn invoke(&mut self, addon_id: &str, op: AddonOp) -> Result<AddonResponse, CoreError> {
         self.ensure_enabled(addon_id)?;
+        let result = self.call(addon_id, op.clone())?;
+        self.settle(addon_id, op, result)
+    }
+
+    /// Failure accounting for a finished call: any provider error is
+    /// logged, and `QUARANTINE_THRESHOLD` consecutive failures quarantine
+    /// the add-on. An auth failure first gets one credential refresh and
+    /// retry (SDD §7.3), so an expired access token never reaches the user.
+    fn settle(
+        &mut self,
+        addon_id: &str,
+        op: AddonOp,
+        mut result: Result<AddonResponse, AddonError>,
+    ) -> Result<AddonResponse, CoreError> {
         let auth_op = op.required_capability() == Capability::Auth;
-        let mut result = self.call(addon_id, op.clone())?;
         if matches!(&result, Err(e) if e.code == AddonErrorCode::Auth)
             && !auth_op
             && self.refresh_credentials(addon_id)
@@ -236,6 +327,17 @@ impl<B: PlayerBackend> AppCore<B> {
         addon_id: &str,
         op: AddonOp,
     ) -> Result<Result<AddonResponse, AddonError>, CoreError> {
+        Ok(self.detach(addon_id, op, None)?.run())
+    }
+
+    /// `op` for `addon_id`, ready to run without the core. `found`, for a
+    /// `sources` call, receives the releases it reports early.
+    fn detach(
+        &self,
+        addon_id: &str,
+        op: AddonOp,
+        found: Option<ReleasesSink>,
+    ) -> Result<Detached, CoreError> {
         let addon = self
             .addons
             .get(addon_id)
@@ -245,40 +347,19 @@ impl<B: PlayerBackend> AppCore<B> {
             AddonOp::ResolveRelease { .. } => self.release_timeout.max(self.invoke_timeout),
             _ => self.invoke_timeout,
         };
-        let host: Arc<dyn HostApi> = match (&op, &self.releases_sink) {
-            (AddonOp::Sources { .. }, Some(sink)) => Arc::new(ReportingHost {
+        let host: Arc<dyn HostApi> = match found {
+            Some(sink) => Arc::new(ReportingHost {
                 inner: Arc::clone(&addon.host),
-                sink: Arc::clone(sink),
+                sink,
             }),
-            _ => Arc::clone(&addon.host),
+            None => Arc::clone(&addon.host),
         };
-        let ctx = InvocationCtx { timeout, host };
-        let op_name = match &op {
-            AddonOp::List { .. } => "list",
-            AddonOp::Search { .. } => "search",
-            AddonOp::Resolve { .. } => "resolve",
-            AddonOp::AccountStatus => "account_status",
-            AddonOp::AuthBegin => "auth_begin",
-            AddonOp::AuthPoll { .. } => "auth_poll",
-            AddonOp::AuthRefresh => "auth_refresh",
-            AddonOp::Details { .. } => "details",
-            AddonOp::Sources { .. } => "sources",
-            AddonOp::ResolveRelease { .. } => "resolve_release",
-            AddonOp::Scrobble { .. } => "scrobble",
-            AddonOp::Subtitles { .. } => "subtitles",
-        };
-        let started = std::time::Instant::now();
-        let result = addon.runtime.invoke(op, &ctx);
-        // Debug builds only; an add-on's error messages carry no secrets.
-        crate::debug_log!(
-            "{addon_id} {op_name}: {} in {:.3}s",
-            match &result {
-                Ok(_) => "ok".to_string(),
-                Err(e) => format!("error ({:?}: {})", e.code, e.message),
-            },
-            started.elapsed().as_secs_f64()
-        );
-        Ok(result)
+        Ok(Detached {
+            addon_id: addon_id.to_string(),
+            runtime: Arc::clone(&addon.runtime),
+            op,
+            ctx: InvocationCtx { timeout, host },
+        })
     }
 
     /// After an auth failure, let an add-on that declares `auth` trade its
@@ -546,25 +627,34 @@ impl<B: PlayerBackend> AppCore<B> {
         addon_id: &str,
         request: SourceRequest,
     ) -> Result<Vec<Release>, CoreError> {
-        match self.invoke(addon_id, AddonOp::Sources { request })? {
+        let call = self.begin_sources(addon_id, request, None)?;
+        self.finish_sources(call.run())
+    }
+
+    /// Take a `sources` call out of the core, to [`run`](SourcesCall::run)
+    /// without holding it. `found`, if given, receives the releases the
+    /// add-on reports while it searches on (each report replaces the last,
+    /// malformed and repeated info hashes dropped), so they can show before
+    /// the slowest indexer answers.
+    pub fn begin_sources(
+        &self,
+        addon_id: &str,
+        request: SourceRequest,
+        found: Option<ReleasesSink>,
+    ) -> Result<SourcesCall, CoreError> {
+        self.ensure_enabled(addon_id)?;
+        let op = AddonOp::Sources { request };
+        let call = self.detach(addon_id, op.clone(), found)?;
+        Ok(SourcesCall { op, call })
+    }
+
+    /// The releases a [`SourcesCall`] found, each once, after the same
+    /// failure accounting as any other call.
+    pub fn finish_sources(&mut self, done: SourcesDone) -> Result<Vec<Release>, CoreError> {
+        match self.settle(&done.addon_id, done.op, done.result)? {
             AddonResponse::Releases(releases) => Ok(distinct_releases(releases)),
             other => Err(unexpected_response(&other)),
         }
-    }
-
-    /// Like [`sources`](Self::sources), also handing `found` the releases
-    /// the add-on reports while it searches on (each report replaces the
-    /// last), so they can show before the slowest search is done.
-    pub fn sources_as_found(
-        &mut self,
-        addon_id: &str,
-        request: SourceRequest,
-        found: ReleasesSink,
-    ) -> Result<Vec<Release>, CoreError> {
-        self.releases_sink = Some(found);
-        let result = self.sources(addon_id, request);
-        self.releases_sink = None;
-        result
     }
 
     /// Play `release` through a `debrid` add-on. Progress is kept under
