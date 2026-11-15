@@ -206,6 +206,10 @@ mod tests {
             ]
         );
         assert_eq!(host.urls().len(), 2);
+        // The id search's release showed before the title search ran.
+        let found = host.found();
+        assert_eq!(found.len(), 1);
+        assert_eq!(names(&found[0]), ["The Matrix (1999) [1080p] [YTS]"]);
         // Each answer is read only so far.
         let sent = host.requests();
         assert_eq!(sent[0].max_bytes, Some(prowlarr::ID_ANSWER_BYTES));

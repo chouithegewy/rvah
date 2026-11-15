@@ -1033,6 +1033,69 @@ fn a_source_search_may_take_longer_than_other_calls() {
     assert!(matches!(err, CoreError::Provider(e) if e.code == AddonErrorCode::Timeout));
 }
 
+/// Reports its first release early, then answers with both.
+struct EarlyFirstProvider;
+
+impl AddonProvider for EarlyFirstProvider {
+    fn sources(
+        &self,
+        ctx: &dyn rvah_addon_sdk::HostApi,
+        _request: &rvah_addon_sdk::SourceRequest,
+    ) -> Result<Vec<rvah_addon_sdk::Release>, rvah_addon_sdk::AddonError> {
+        let first = release(
+            "Acme.Corp.S01E02.1080p",
+            "0123456789ABCDEF0123456789abcdef01234567",
+        );
+        // Malformed and repeated releases are dropped from reports too.
+        ctx.releases_found(vec![
+            first.clone(),
+            release("broken", "not-a-hash"),
+            first.clone(),
+        ]);
+        Ok(vec![
+            first,
+            release(
+                "Acme.Corp.S01E02.720p",
+                "ffffffffffffffffffffffffffffffffffffffff",
+            ),
+        ])
+    }
+}
+
+#[test]
+fn releases_found_early_reach_the_caller_before_the_answer() {
+    let mut w = World::new();
+    w.add_addon(
+        SOURCES_ID,
+        &["sources"],
+        Arc::new(EarlyFirstProvider),
+        vec![Capability::Sources],
+    );
+    let reports = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let sink = Arc::clone(&reports);
+    let found = w
+        .core
+        .sources_as_found(
+            SOURCES_ID,
+            episode_request(),
+            Arc::new(move |releases: Vec<rvah_addon_sdk::Release>| {
+                let hashes = releases.into_iter().map(|r| r.info_hash).collect();
+                sink.lock().unwrap().push(hashes);
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        *reports.lock().unwrap(),
+        [vec!["0123456789abcdef0123456789abcdef01234567".to_string()]]
+    );
+    assert_eq!(found.len(), 2);
+
+    // Without a sink, the same add-on still answers.
+    let found = w.core.sources(SOURCES_ID, episode_request()).unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(reports.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn a_release_plays_through_the_debrid_add_on_and_resumes_by_title() {
     let debrid = Arc::new(rvah_testkit::DebridProvider::new(

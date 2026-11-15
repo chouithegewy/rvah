@@ -58,6 +58,13 @@ pub trait AndroidSecretStore: Send + Sync {
     fn list(&self, prefix: String) -> Vec<String>;
 }
 
+/// Kotlin's view of a sources search still running: the releases found so
+/// far, best first, each report replacing the last.
+#[uniffi::export(callback_interface)]
+pub trait ReleasesListener: Send + Sync {
+    fn found(&self, releases: Vec<ReleaseRecord>);
+}
+
 struct KeystoreVault {
     store: Box<dyn AndroidSecretStore>,
 }
@@ -1061,6 +1068,26 @@ impl AndroidCore {
     ) -> Result<Vec<ReleaseRecord>, AndroidCoreError> {
         self.core()
             .sources(&addon_id, query.into())
+            .map(|releases| releases.into_iter().map(ReleaseRecord::from).collect())
+            .map_err(addon_error)
+    }
+
+    /// Like [`sources`](Self::sources), also handing `listener` the releases
+    /// the add-on finds while it searches on, each report replacing the
+    /// last. Reports arrive on the calling thread, before this returns; the
+    /// listener must not call back into the core.
+    pub fn sources_as_found(
+        &self,
+        addon_id: String,
+        query: SourceQuery,
+        listener: Box<dyn ReleasesListener>,
+    ) -> Result<Vec<ReleaseRecord>, AndroidCoreError> {
+        let found: rvah_core::ReleasesSink =
+            Arc::new(move |releases: Vec<rvah_addon_sdk::Release>| {
+                listener.found(releases.into_iter().map(ReleaseRecord::from).collect())
+            });
+        self.core()
+            .sources_as_found(&addon_id, query.into(), found)
             .map(|releases| releases.into_iter().map(ReleaseRecord::from).collect())
             .map_err(addon_error)
     }

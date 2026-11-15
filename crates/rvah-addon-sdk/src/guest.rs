@@ -278,6 +278,14 @@ pub fn secret_get(host: &dyn Host, name: &str) -> Result<Option<String>, AddonEr
     Ok(decode::<Answer<String>>(&resp, "secret")?.value)
 }
 
+/// Report the releases a `sources` call has found so far, best first, so
+/// the host can show them while the call searches on. A later report, and
+/// the call's answer, replace them. Best effort: a host too old for the
+/// call ignores it, and nothing here can fail the search.
+pub fn releases_found(host: &dyn Host, releases: &[crate::Release]) {
+    let _ = host.call(json!({ "fn": "releases_found", "releases": releases }));
+}
+
 /// The time in Unix seconds, or `None` from a host too old to say.
 pub fn now_unix(host: &dyn Host) -> Option<u64> {
     let resp = host.call(json!({ "fn": "now" })).ok()?;
@@ -391,6 +399,7 @@ pub struct ScriptedHost {
     /// What `now` answers; `None` acts like a host without the call.
     pub now: Option<u64>,
     requests: std::sync::Mutex<Vec<crate::HttpRequest>>,
+    found: std::sync::Mutex<Vec<Vec<crate::Release>>>,
 }
 
 impl ScriptedHost {
@@ -426,6 +435,11 @@ impl ScriptedHost {
     /// The URL of every request so far, in order.
     pub fn urls(&self) -> Vec<String> {
         self.requests().into_iter().map(|r| r.url).collect()
+    }
+
+    /// Every [`releases_found`] report so far, in order.
+    pub fn found(&self) -> Vec<Vec<crate::Release>> {
+        self.found.lock().expect("found lock").clone()
     }
 }
 
@@ -478,6 +492,13 @@ impl Host for ScriptedHost {
                 Value::Null
             }
             Some("log") => Value::Null,
+            Some("releases_found") => {
+                let releases: Vec<crate::Release> =
+                    serde_json::from_value(request["releases"].clone())
+                        .map_err(|e| internal(&format!("scripted host: {e}")))?;
+                self.found.lock().expect("found lock").push(releases);
+                Value::Null
+            }
             Some("now") => match self.now {
                 Some(now) => json!({ "value": now }),
                 None => return Err(internal("scripted host: no clock")),

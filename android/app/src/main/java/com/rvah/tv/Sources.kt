@@ -1,5 +1,7 @@
 package com.rvah.tv
 
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,6 +18,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -27,7 +30,9 @@ import uniffi.rvah_android.AndroidCoreException
 import uniffi.rvah_android.AndroidCoreInterface
 import uniffi.rvah_android.NativePreparedPlayback
 import uniffi.rvah_android.ReleaseRecord
+import uniffi.rvah_android.ReleasesListener
 import uniffi.rvah_android.ScrobbleTarget
+import kotlin.concurrent.thread
 import uniffi.rvah_android.SourceQuery
 
 /** What a Sources screen finds releases of: a film or an episode. */
@@ -41,6 +46,13 @@ internal data class SourcesTarget(
     /** How scrobbling add-ons name it, when it has a TMDB id. */
     val scrobble: ScrobbleTarget? = null,
 )
+
+private val mainThread by lazy { Handler(Looper.getMainLooper()) }
+
+/** Run [change] on the main thread, where Compose state is written. */
+internal fun postToMain(change: () -> Unit) {
+    mainThread.post(change)
+}
 
 /** A release chosen to play, through a debrid add-on. */
 internal data class ReleasePick(val debridId: String, val release: ReleaseRecord, val target: SourcesTarget)
@@ -61,11 +73,51 @@ internal class SourcesState(val target: SourcesTarget) {
     var focusIndex by mutableStateOf(0)
     /** The release playing, which may be a later one than the one chosen. */
     @Volatile var playing: ReleaseRecord? = null
+    /** True while the search runs; [releases] then holds what it found so far. */
+    var searching by mutableStateOf(false)
+        private set
+    /** The release the remote is on, so a longer list keeps it in focus. */
+    var focused: String? = null
+    private var started = false
 
-    /** List [found], the ones in [refusedBefore] last. */
+    /** List [found], the ones in [refusedBefore] last, keeping focus on the same release. */
     fun show(found: List<ReleaseRecord>, refusedBefore: Map<String, String>) {
+        val keep = focused ?: releases?.getOrNull(focusIndex)?.infoHash
         refused = refusedBefore
         releases = found.sortedBy { it.infoHash in refusedBefore }
+        releases?.indexOfFirst { it.infoHash == keep }?.takeIf { it >= 0 }?.let { focusIndex = it }
+    }
+
+    /**
+     * Search [sourceId] once for this state, listing releases as the add-on
+     * finds them. The search runs on a thread of its own and outlives the
+     * screen, so a release picked early plays while it finishes and Back
+     * finds the whole list. [post] runs a change on the main thread; [start]
+     * runs the search.
+     */
+    fun search(
+        core: AndroidCoreInterface,
+        sourceId: String,
+        debridId: String,
+        post: (() -> Unit) -> Unit = ::postToMain,
+        start: (() -> Unit) -> Unit = { thread(name = "rvah-sources") { it() } },
+    ) {
+        if (started) return
+        started = true
+        searching = true
+        start {
+            // First: the core is busy until the search ends. Only ordering;
+            // a list without it is still a list.
+            val refusedBefore = runCatching { core.refusedReleases(debridId) }.getOrDefault(emptyMap())
+            val listener = object : ReleasesListener {
+                override fun found(releases: List<ReleaseRecord>) = post { if (searching) show(releases, refusedBefore) }
+            }
+            val result = runCatching { core.sourcesAsFound(sourceId, target.query, listener) }
+            post {
+                result.onSuccess { show(it, refusedBefore) }.onFailure { failure = it }
+                searching = false
+            }
+        }
     }
 
     /**
@@ -139,40 +191,38 @@ internal fun SourcesScreen(
     onExit: () -> Unit,
 ) {
     BackHandler(onBack = onExit)
-    LaunchedEffect(state) {
-        if (state.releases != null || state.failure != null) return@LaunchedEffect
-        onIo {
-            val found = core.sources(source.id, state.target.query)
-            // Only ordering: a list without it is still a list.
-            found to runCatching { core.refusedReleases(debrid.id) }.getOrDefault(emptyMap())
-        }
-            .onSuccess { (found, refused) -> state.show(found, refused) }
-            .onFailure { state.failure = it }
-    }
+    LaunchedEffect(state) { state.search(core, source.id, debrid.id) }
     Page(state.target.heading) {
-        val releases = state.releases
+        val releases = state.releases.orEmpty()
         val failure = state.failure
         when {
-            failure != null -> Body(failure.userMessage(), ErrorText)
-            releases == null -> Body("Searching ${source.name}… this can take a while.", Secondary)
+            releases.isEmpty() && state.searching -> Body("Searching ${source.name}… this can take a while.", Secondary)
+            releases.isEmpty() && failure != null -> Body(failure.userMessage(), ErrorText)
             releases.isEmpty() -> Body(
                 "${source.name} found no releases. It searches the indexers you added to it.",
                 Secondary,
             )
             else -> {
-                val focus = rememberInitialFocus(state.focusIndex to releases.size)
+                if (state.searching) Body("Still searching ${source.name}…", Secondary)
+                // Found early, then the search failed: what it found still plays.
+                failure?.let { Body(it.userMessage(), ErrorText) }
+                // Not keyed by the list's length: a longer list, as the search
+                // goes on, leaves focus where the remote has it.
+                val focus = rememberInitialFocus(state.focusIndex)
                 LazyColumn(
                     state = rememberLazyListState(initialFirstVisibleItemIndex = state.focusIndex),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(bottom = 48.dp),
                 ) {
-                    itemsIndexed(releases) { index, release ->
+                    // Keyed by release, so a row keeps its focus as the list re-sorts.
+                    itemsIndexed(releases, key = { _, release -> release.infoHash }) { index, release ->
                         Button(
                             onClick = {
                                 state.focusIndex = index
                                 onPlay(release)
                             },
-                            modifier = if (index == state.focusIndex) Modifier.focusRequester(focus) else Modifier,
+                            modifier = (if (index == state.focusIndex) Modifier.focusRequester(focus) else Modifier)
+                                .onFocusChanged { if (it.isFocused) state.focused = release.infoHash },
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(release.name, maxLines = 2, overflow = TextOverflow.Ellipsis)

@@ -58,6 +58,10 @@ pub(crate) fn dispatch_host_call(host: &dyn HostApi, request: &[u8]) -> Vec<u8> 
         },
         /// The time, in Unix seconds: add-ons have no clock of their own.
         Now,
+        /// A `sources` call's releases so far, for the host to show early.
+        ReleasesFound {
+            releases: Vec<rvah_addon_sdk::Release>,
+        },
     }
 
     fn ok(value: Value) -> Vec<u8> {
@@ -106,6 +110,10 @@ pub(crate) fn dispatch_host_call(host: &dyn HostApi, request: &[u8]) -> Vec<u8> 
                 .unwrap_or(0);
             ok(json!({ "value": now }))
         }
+        HostCall::ReleasesFound { releases } => {
+            host.releases_found(releases);
+            ok(Value::Null)
+        }
     }
 }
 
@@ -145,5 +153,45 @@ mod tests {
         let now = answer["Ok"]["value"].as_u64().unwrap();
         // After 2026-01-01, before 2100.
         assert!((1_767_225_600..4_102_444_800).contains(&now), "{now}");
+    }
+
+    #[test]
+    fn releases_found_so_far_reach_the_host() {
+        struct Collecting(std::sync::Mutex<Vec<Vec<rvah_addon_sdk::Release>>>);
+        impl HostApi for Collecting {
+            fn http_fetch(&self, req: HttpRequest) -> Result<HttpResponse, AddonError> {
+                Silent.http_fetch(req)
+            }
+            fn setting_get(&self, _key: &str) -> Option<String> {
+                None
+            }
+            fn secret_get(&self, _name: &str) -> Result<Option<String>, AddonError> {
+                Ok(None)
+            }
+            fn storage_get(&self, _key: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn storage_set(&self, _key: &str, _value: &[u8]) -> Result<(), AddonError> {
+                Ok(())
+            }
+            fn storage_delete(&self, _key: &str) {}
+            fn log(&self, _level: LogLevel, _message: &str) {}
+            fn releases_found(&self, releases: Vec<rvah_addon_sdk::Release>) {
+                self.0.lock().unwrap().push(releases);
+            }
+        }
+        let host = Collecting(Default::default());
+        let call = br#"{"fn":"releases_found","releases":[{"name":"A 1080p","info_hash":"aa"}]}"#;
+        let answer: serde_json::Value =
+            serde_json::from_slice(&dispatch_host_call(&host, call)).unwrap();
+        assert_eq!(answer, serde_json::json!({ "Ok": null }));
+        let found = host.0.into_inner().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0][0].name, "A 1080p");
+
+        // A host that cannot show them still answers, so the guest goes on.
+        let answer: serde_json::Value =
+            serde_json::from_slice(&dispatch_host_call(&Silent, call)).unwrap();
+        assert_eq!(answer, serde_json::json!({ "Ok": null }));
     }
 }

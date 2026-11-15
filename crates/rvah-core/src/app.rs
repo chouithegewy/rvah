@@ -37,6 +37,59 @@ struct RegisteredAddon {
     host: Arc<dyn HostApi>,
 }
 
+/// Where a `sources` call's releases-so-far go while it runs.
+pub type ReleasesSink = Arc<dyn Fn(Vec<Release>) + Send + Sync>;
+
+/// An add-on's host for one `sources` call whose early releases someone
+/// shows: everything else is the add-on's own host.
+struct ReportingHost {
+    inner: Arc<dyn HostApi>,
+    sink: ReleasesSink,
+}
+
+impl HostApi for ReportingHost {
+    fn http_fetch(
+        &self,
+        req: rvah_addon_sdk::HttpRequest,
+    ) -> Result<rvah_addon_sdk::HttpResponse, AddonError> {
+        self.inner.http_fetch(req)
+    }
+    fn setting_get(&self, key: &str) -> Option<String> {
+        self.inner.setting_get(key)
+    }
+    fn secret_get(&self, name: &str) -> Result<Option<String>, AddonError> {
+        self.inner.secret_get(name)
+    }
+    fn storage_get(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.storage_get(key)
+    }
+    fn storage_set(&self, key: &str, value: &[u8]) -> Result<(), AddonError> {
+        self.inner.storage_set(key, value)
+    }
+    fn storage_delete(&self, key: &str) {
+        self.inner.storage_delete(key)
+    }
+    fn log(&self, level: rvah_addon_sdk::LogLevel, message: &str) {
+        self.inner.log(level, message)
+    }
+    fn releases_found(&self, releases: Vec<Release>) {
+        (self.sink)(distinct_releases(releases))
+    }
+}
+
+/// `releases` with well-formed info hashes (normalized to lowercase hex),
+/// each once.
+fn distinct_releases(releases: Vec<Release>) -> Vec<Release> {
+    let mut seen = std::collections::HashSet::new();
+    releases
+        .into_iter()
+        .filter_map(|mut release| {
+            release.info_hash = normalize_info_hash(&release.info_hash)?;
+            seen.insert(release.info_hash.clone()).then_some(release)
+        })
+        .collect()
+}
+
 /// What the user needs to finish a device-code sign-in (UC-04).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthPrompt {
@@ -75,6 +128,8 @@ pub struct AppCore<B: PlayerBackend> {
     failures: HashMap<String, u32>,
     playback: Arc<Mutex<PlaybackTracker>>,
     sign_ins: HashMap<String, PendingAuth>,
+    /// Set only during [`AppCore::sources_as_found`].
+    releases_sink: Option<ReleasesSink>,
 }
 
 impl<B: PlayerBackend> AppCore<B> {
@@ -98,6 +153,7 @@ impl<B: PlayerBackend> AppCore<B> {
             failures: HashMap::new(),
             playback,
             sign_ins: HashMap::new(),
+            releases_sink: None,
         }
     }
 
@@ -189,10 +245,14 @@ impl<B: PlayerBackend> AppCore<B> {
             AddonOp::ResolveRelease { .. } => self.release_timeout.max(self.invoke_timeout),
             _ => self.invoke_timeout,
         };
-        let ctx = InvocationCtx {
-            timeout,
-            host: Arc::clone(&addon.host),
+        let host: Arc<dyn HostApi> = match (&op, &self.releases_sink) {
+            (AddonOp::Sources { .. }, Some(sink)) => Arc::new(ReportingHost {
+                inner: Arc::clone(&addon.host),
+                sink: Arc::clone(sink),
+            }),
+            _ => Arc::clone(&addon.host),
         };
+        let ctx = InvocationCtx { timeout, host };
         let op_name = match &op {
             AddonOp::List { .. } => "list",
             AddonOp::Search { .. } => "search",
@@ -486,18 +546,25 @@ impl<B: PlayerBackend> AppCore<B> {
         addon_id: &str,
         request: SourceRequest,
     ) -> Result<Vec<Release>, CoreError> {
-        let releases = match self.invoke(addon_id, AddonOp::Sources { request })? {
-            AddonResponse::Releases(releases) => releases,
-            other => return Err(unexpected_response(&other)),
-        };
-        let mut seen = std::collections::HashSet::new();
-        Ok(releases
-            .into_iter()
-            .filter_map(|mut release| {
-                release.info_hash = normalize_info_hash(&release.info_hash)?;
-                seen.insert(release.info_hash.clone()).then_some(release)
-            })
-            .collect())
+        match self.invoke(addon_id, AddonOp::Sources { request })? {
+            AddonResponse::Releases(releases) => Ok(distinct_releases(releases)),
+            other => Err(unexpected_response(&other)),
+        }
+    }
+
+    /// Like [`sources`](Self::sources), also handing `found` the releases
+    /// the add-on reports while it searches on (each report replaces the
+    /// last), so they can show before the slowest search is done.
+    pub fn sources_as_found(
+        &mut self,
+        addon_id: &str,
+        request: SourceRequest,
+        found: ReleasesSink,
+    ) -> Result<Vec<Release>, CoreError> {
+        self.releases_sink = Some(found);
+        let result = self.sources(addon_id, request);
+        self.releases_sink = None;
+        result
     }
 
     /// Play `release` through a `debrid` add-on. Progress is kept under

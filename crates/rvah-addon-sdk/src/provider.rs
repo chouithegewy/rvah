@@ -67,6 +67,10 @@ pub trait HostApi: Send + Sync {
     fn storage_set(&self, key: &str, value: &[u8]) -> Result<(), AddonError>;
     fn storage_delete(&self, key: &str);
     fn log(&self, level: LogLevel, message: &str);
+    /// The releases a `sources` call still running has found so far, best
+    /// first, for the host to show while it searches on. A later report, and
+    /// the call's answer, replace them. Hosts that cannot show them ignore it.
+    fn releases_found(&self, _releases: Vec<crate::Release>) {}
 }
 
 fn unimplemented_capability(name: &str) -> AddonError {
