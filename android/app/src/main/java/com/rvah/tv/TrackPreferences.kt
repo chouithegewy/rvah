@@ -17,9 +17,24 @@ fun TrackSelectionParameters.withLanguageDefaults(): TrackSelectionParameters =
         .setPreferredTextLanguage(PREFERRED_LANGUAGE)
         .build()
 
-/** The language defaults again: no track picked by hand, subtitles back on. */
-fun TrackSelectionParameters.forNewVideo(): TrackSelectionParameters =
+/**
+ * The language defaults again: no track picked by hand, subtitles back on,
+ * and sound on unless the video is to play [silent] (no audio track at all,
+ * so nothing reaches the speakers, passed-through surround included).
+ */
+fun TrackSelectionParameters.forNewVideo(silent: Boolean = false): TrackSelectionParameters =
     buildUpon()
         .clearOverrides()
         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, silent)
         .build()
+
+/**
+ * Debug builds only: videos play without sound, for testing on a TV
+ * someone is near. Set from MainActivity's `rvah.silent` launch extra
+ * (`adb shell am start -n com.rvah.tv.debug/com.rvah.tv.MainActivity --ez rvah.silent true`);
+ * any launch without it turns sound back on.
+ */
+object DebugSilence {
+    @Volatile var on = false
+}

@@ -121,6 +121,17 @@ Debug builds send the Rust core's debug lines (each add-on call with its
 outcome and duration, credential refreshes) to logcat under the tag `rvah`,
 on a physical TV as well: `adb logcat -s rvah`.
 
+To test playback on a TV someone is near, launch a debug build silent: its
+videos then play with no audio track at all, so even surround sound passed
+straight through to the TV stays quiet (turning the volume down does not
+help there: the Shield sends full volume over HDMI and leaves volume to the
+TV). Any launch without the extra brings sound back, as does force-stopping
+the app.
+
+```sh
+adb shell am start -S -n com.rvah.tv.debug/com.rvah.tv.MainActivity --ez rvah.silent true
+```
+
 ## Verification status
 
 Rust side: `cargo test -p rvah-android` covers install preview and consent,

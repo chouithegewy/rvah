@@ -140,7 +140,8 @@ class RvahPlayerOwner(
         ui = PlayerUi(status = "Buffering…", online = if (online != null) OnlineFind.NotYet else OnlineFind.Unavailable)
         requestHeaders.set(spec.headers)
         // Each video starts from the language defaults, whatever was picked for the last.
-        player.trackSelectionParameters = player.trackSelectionParameters.forNewVideo()
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .forNewVideo(silent = BuildConfig.DEBUG && DebugSilence.on)
         report(NativePlaybackEvent.Preparing)
         player.setMediaItem(spec.toMediaItem(), spec.resumePositionMs)
         player.prepare()
