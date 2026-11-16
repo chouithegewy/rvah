@@ -76,17 +76,26 @@ fn send_raw(
         form_encode(fields).into_bytes()
     });
     let resp = host::http_send(host, method, &api_url(path), headers, body)?;
-    if resp.status == 451 {
-        return Err(refused());
-    }
     if let Err(mut err) = check_status(resp.status) {
         // Real-Debrid names the problem: {"error": "too_many_active_downloads", …}.
         #[derive(Deserialize)]
         struct Problem {
-            error: String,
+            error: Option<String>,
+            error_code: Option<i64>,
         }
         if let Ok(problem) = serde_json::from_slice::<Problem>(&resp.body) {
-            err.message = format!("{} ({})", err.message, problem.error);
+            if problem.error_code == Some(35) {
+                return Err(refused());
+            }
+            let detail = match (problem.error, problem.error_code) {
+                (Some(reason), Some(code)) => Some(format!("{reason}; API error {code}")),
+                (Some(reason), None) => Some(reason),
+                (None, Some(code)) => Some(format!("API error {code}")),
+                (None, None) => None,
+            };
+            if let Some(detail) = detail {
+                err.message = format!("{} ({detail})", err.message);
+            }
         }
         return Err(err);
     }
@@ -95,11 +104,10 @@ fn send_raw(
 
 const NOT_CACHED: &str = "not cached on Real-Debrid; pick another release";
 
-const REFUSED: &str =
-    "Real-Debrid won't serve this release (it is flagged as infringing); pick another";
+const REFUSED: &str = "Real-Debrid won't serve this release (infringing_file, API error 35)";
 
-/// Real-Debrid answers 451 for releases it has blocked: not a failure of
-/// the add-on, just a release that cannot play.
+/// Identify infringement by Real-Debrid's numeric API code. An HTTP status
+/// alone does not establish why the provider refused the request.
 fn refused() -> AddonError {
     let mut err = AddonError::new(AddonErrorCode::NotFound, REFUSED);
     err.user_visible = true;

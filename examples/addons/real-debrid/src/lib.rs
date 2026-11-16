@@ -827,4 +827,53 @@ mod tests {
             err.message
         );
     }
+
+    #[test]
+    fn too_many_requests_is_a_busy_service_not_a_broken_add_on() {
+        let mut host = rd_host();
+        host.route(
+            &format!("{REST}/torrents/addMagnet"),
+            429,
+            json!({ "error": "too_many_requests", "error_code": 34 }),
+        );
+        let err = torrents::resolve_release(&host, &chosen("Film"), None, None).unwrap_err();
+        assert_eq!(err.code, AddonErrorCode::Quota);
+        assert!(err.retryable);
+        assert!(err.user_visible);
+        assert!(err.message.contains("busy"), "{}", err.message);
+        assert_eq!(calls(&host).len(), 1);
+    }
+
+    #[test]
+    fn http_451_without_error_35_is_not_labeled_infringing() {
+        for body in [
+            json!({ "error": "fair_usage_limit", "error_code": 36 }),
+            json!({ "error": "request_blocked" }),
+            json!(null),
+        ] {
+            let mut host = rd_host();
+            host.route(&format!("{REST}/torrents/addMagnet"), 451, body);
+            let error = torrents::resolve_release(&host, &chosen("Film"), None, None).unwrap_err();
+            assert_eq!(error.code, AddonErrorCode::Network);
+            assert!(error.message.contains("451"), "{}", error.message);
+            assert!(!error.message.contains("infring"), "{}", error.message);
+            assert_eq!(calls(&host).len(), 1);
+        }
+    }
+
+    #[test]
+    fn infringement_is_classified_from_the_numeric_provider_code() {
+        let mut host = rd_host();
+        host.route(
+            &format!("{REST}/torrents/addMagnet"),
+            403,
+            json!({ "error": "provider_rejection", "error_code": 35 }),
+        );
+        let result = torrents::resolve_release(&host, &chosen("Film"), None, None).unwrap();
+        assert!(matches!(
+            result,
+            ResolveResult::Unavailable { refused: true, .. }
+        ));
+        assert_eq!(calls(&host).len(), 1);
+    }
 }
