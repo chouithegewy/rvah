@@ -1,6 +1,7 @@
 package com.rvah.tv
 
 import java.lang.reflect.Proxy
+import java.util.concurrent.CancellationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -58,16 +59,44 @@ class ReleaseChoiceTest {
         assertEquals(listOf(1, 3, 4, 6, 7, 8, 2, 5).map { "Film.$it" }, state.releases!!.map { it.name })
     }
 
-    @Test fun aChoiceTriesTheReleasesAfterItThatHaveNotFailedUpToFive() {
+    @Test fun aChoiceTriesTheReleasesAfterItThenTheOnesAboveThatHaveNotFailed() {
         val state = state(mapOf(release(4).infoHash to "blocked"))
         state.tried[release(3).infoHash] = "not cached"
         assertEquals(
-            listOf(2, 5, 6, 7, 8).map { "Film.$it" },
-            state.candidates(release(2)).map { it.name },
+            listOf(5, 6, 7, 8, 1, 2).map { "Film.$it" },
+            state.candidates(release(5)).map { it.name },
         )
         // A release chosen on purpose is tried, refused before or not.
         assertEquals("Film.4", state.candidates(release(4)).first().name)
     }
+
+    @Test fun aChoiceTriesTheOneChosenAndAtMostFortyMore() {
+        val state = SourcesState(SourcesTarget("tmdb", "movie:1", "Film", SourceQuery(null, "Film", null, null, null)))
+            .apply { show((1..60).map(::release), emptyMap()) }
+        val tries = state.candidates(release(30))
+        assertEquals(41, tries.size)
+        assertEquals((30..60).map { "Film.$it" } + (1..10).map { "Film.$it" }, tries.map { it.name })
+    }
+
+    /** A clock that only moves when the tries wait, or a release takes time. */
+    private class FakePacing : Pacing {
+        var now = 0L
+        val waits = mutableListOf<Long>()
+        override fun now() = now
+        override fun pause(millis: Long) {
+            waits += millis
+            now += millis
+        }
+    }
+
+    private fun prepare(
+        core: AndroidCoreInterface,
+        state: SourcesState,
+        n: Int,
+        pacing: Pacing = FakePacing(),
+        wanted: () -> Boolean = { true },
+        progress: (String) -> Unit = {},
+    ) = prepareFirstPlayable(core, pick(state, n), state, "Film", progress, wanted, pacing)
 
     @Test fun theFirstReleaseThatPlaysWinsAndEachFailureIsMarked() {
         val state = state()
@@ -75,7 +104,7 @@ class ReleaseChoiceTest {
             if (release.name == "Film.3") playback else throw unavailable("${release.name} not cached")
         }
         val progress = mutableListOf<String>()
-        val prepared = prepareFirstPlayable(core, pick(state, 1), state, "Film") { progress += it }
+        val prepared = prepare(core, state, 1, progress = { progress += it })
 
         assertSame(playback, prepared)
         assertEquals(listOf("Film.1", "Film.2", "Film.3"), asked)
@@ -83,28 +112,93 @@ class ReleaseChoiceTest {
         assertEquals("Film.3", state.playing?.name)
         assertEquals(2, state.focusIndex)
         assertEquals(2, progress.size)
-        assertTrue(progress.last(), progress.last().contains("3 of 5"))
+        assertTrue(progress.last(), progress.last().contains("3 of 8"))
     }
 
     @Test fun whenNoneOfTheTriesPlaysTheLastFailureIsThrown() {
         val state = state()
         val (core, asked) = core { release -> throw unavailable("${release.name} not cached") }
         try {
-            prepareFirstPlayable(core, pick(state, 4), state, "Film") {}
+            prepare(core, state, 4)
             fail("expected Unavailable")
         } catch (e: AndroidCoreException.Unavailable) {
-            assertEquals("Film.8 not cached", e.reason)
+            assertEquals("Film.3 not cached", e.reason)
         }
-        assertEquals(listOf(4, 5, 6, 7, 8).map { "Film.$it" }, asked)
-        assertEquals(5, state.tried.size)
-        assertEquals(7, state.focusIndex)
+        assertEquals(listOf(4, 5, 6, 7, 8, 1, 2, 3).map { "Film.$it" }, asked)
+        assertEquals(8, state.tried.size)
+        assertEquals(2, state.focusIndex)
+    }
+
+    @Test fun triesStartAtLeastASecondApart() {
+        val state = state()
+        val pacing = FakePacing()
+        // Refused at once, then one that takes 1.5 s to say it is not cached.
+        val (core, _) = core { release ->
+            when (release.name) {
+                "Film.1" -> throw unavailable("refused")
+                "Film.2" -> { pacing.now += 1_500; throw unavailable("not cached") }
+                else -> playback
+            }
+        }
+        prepare(core, state, 1, pacing)
+        assertEquals(listOf(TRY_SPACING_MS), pacing.waits)
+    }
+
+    @Test fun aBusyServiceIsWaitedOutAndTheSameReleaseTriedAgain() {
+        val state = state()
+        val pacing = FakePacing()
+        var busy = 2
+        val (core, asked) = core { release ->
+            when {
+                release.name == "Film.1" -> throw unavailable("refused")
+                busy-- > 0 -> throw AndroidCoreException.Busy("Real-Debrid is busy")
+                else -> playback
+            }
+        }
+        val progress = mutableListOf<String>()
+        assertSame(playback, prepare(core, state, 1, pacing, progress = { progress += it }))
+
+        assertEquals(listOf("Film.1", "Film.2", "Film.2", "Film.2"), asked)
+        assertEquals(listOf(TRY_SPACING_MS) + BUSY_WAITS_MS.take(2), pacing.waits)
+        // Busy is not a verdict on the release.
+        assertEquals(setOf(release(1).infoHash), state.tried.keys)
+        assertTrue(progress.toString(), progress.any { "busy" in it })
+    }
+
+    @Test fun aServiceStillBusyAfterEveryWaitEndsTheTries() {
+        val state = state()
+        val pacing = FakePacing()
+        val (core, asked) = core { throw AndroidCoreException.Busy("Real-Debrid is busy") }
+        try {
+            prepare(core, state, 1, pacing)
+            fail("expected Busy")
+        } catch (_: AndroidCoreException.Busy) {
+        }
+        assertEquals(List(BUSY_WAITS_MS.size + 1) { "Film.1" }, asked)
+        assertEquals(BUSY_WAITS_MS, pacing.waits)
+        assertTrue(state.tried.isEmpty())
+    }
+
+    @Test fun leavingThePlayerStopsTheTries() {
+        val state = state()
+        var wanted = true
+        val (core, asked) = core { release ->
+            wanted = false
+            throw unavailable("${release.name} not cached")
+        }
+        try {
+            prepare(core, state, 1, wanted = { wanted })
+            fail("expected the tries to stop")
+        } catch (_: CancellationException) {
+        }
+        assertEquals(listOf("Film.1"), asked)
     }
 
     @Test fun otherFailuresStopAtOnce() {
         val state = state()
         val (core, asked) = core { throw AndroidCoreException.Playback("network down") }
         try {
-            prepareFirstPlayable(core, pick(state, 1), state, "Film") {}
+            prepare(core, state, 1)
             fail("expected Playback")
         } catch (_: AndroidCoreException.Playback) {
         }

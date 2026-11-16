@@ -8,6 +8,7 @@ fun Throwable.userMessage(): String = when (this) {
     is AndroidCoreException.Addon -> reason
     is AndroidCoreException.Playback -> reason
     is AndroidCoreException.Unavailable -> reason
+    is AndroidCoreException.Busy -> reason
     is AndroidCoreException.SignInRequired -> reason
     else -> message ?: javaClass.simpleName
 }

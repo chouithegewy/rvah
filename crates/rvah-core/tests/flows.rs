@@ -8,7 +8,7 @@ use rvah_addon_host::{AddonManager, Capability, InProcessRuntime, InstallDecisio
 use rvah_addon_sdk::{AddonErrorCode, AddonProvider, PageItem};
 use rvah_auth::DeviceCodeState;
 use rvah_auth::MemoryVault;
-use rvah_core::{AppCore, CoreError, ErrorClass};
+use rvah_core::{AppCore, CoreError, ErrorClass, QUARANTINE_THRESHOLD};
 use rvah_data::{AddonStatus, Database};
 use rvah_player::{PlayerEvent, PlayerState};
 use rvah_testkit::{
@@ -255,6 +255,35 @@ fn repeated_failures_quarantine_addon() {
     // And the event trail says why.
     let events = w.core.db().recent_events(10).unwrap();
     assert!(events.iter().any(|e| e.code == "quarantined"));
+}
+
+#[test]
+fn a_busy_service_never_quarantines_its_add_on() {
+    // Asked too often, a service says so (Quota): the add-on is not at
+    // fault, and a run of releases tried in turn must not lose it.
+    let mut w = World::new();
+    let id = "com.rvah.fixtures.busy";
+    w.add_addon(
+        id,
+        &["catalog"],
+        Arc::new(FailingProvider {
+            code: AddonErrorCode::Quota,
+        }),
+        vec![Capability::Catalog],
+    );
+
+    for _ in 0..(QUARANTINE_THRESHOLD * 2) {
+        assert!(matches!(
+            w.core.browse(id, None, None),
+            Err(CoreError::Provider(e)) if e.code == AddonErrorCode::Quota
+        ));
+    }
+    let rec = w.core.db().get_addon(id).unwrap().unwrap();
+    assert_eq!(rec.status, AddonStatus::Enabled);
+    // Still in the log, for diagnosing.
+    let events = w.core.db().recent_events(10).unwrap();
+    assert!(events.iter().any(|e| e.code == "quota"));
+    assert!(!events.iter().any(|e| e.code == "quarantined"));
 }
 
 #[test]

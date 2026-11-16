@@ -64,6 +64,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.rvah_android.AccountState
@@ -435,13 +436,13 @@ private fun AppNavigation(
         is Screen.Player -> PlayerScreen(
             owner = owner,
             target = current,
-            prepare = { progress ->
+            prepare = { progress, wanted ->
                 val pick = current.release
                 if (pick == null) {
                     core.preparePlayback(current.addonId, current.itemId, current.title)
                 } else {
                     // A release that cannot play hands over to the next one listed.
-                    prepareFirstPlayable(core, pick, sources, current.title, progress)
+                    prepareFirstPlayable(core, pick, sources, current.title, progress, wanted)
                 }
             },
             // When no release plays, back to the list, each one tried marked.
@@ -759,8 +760,11 @@ private fun SearchScreen(
 private fun PlayerScreen(
     owner: RvahPlayerOwner,
     target: Screen.Player,
-    /** Resolve what to play (on an IO thread), saying what it is doing meanwhile. */
-    prepare: (progress: (String) -> Unit) -> NativePreparedPlayback,
+    /**
+     * Resolve what to play (on an IO thread), saying what it is doing
+     * meanwhile; `wanted` turns false once the player is left.
+     */
+    prepare: (progress: (String) -> Unit, wanted: () -> Boolean) -> NativePreparedPlayback,
     /** When set, a failure to prepare goes here instead of the player's status. */
     onPrepareFailed: ((String) -> Unit)?,
     /** Finds subtitles online for what plays, when an add-on can. */
@@ -772,7 +776,8 @@ private fun PlayerScreen(
     // A web source plays in the web player, not Media3.
     var web by remember(target) { mutableStateOf<NativePreparedPlayback?>(null) }
     LaunchedEffect(target) {
-        onIo { prepare { resolving = it } }.onSuccess {
+        val job = coroutineContext.job
+        onIo { prepare({ resolving = it }, { job.isActive }) }.onSuccess {
             started = true
             if (it.isWeb) {
                 web = it

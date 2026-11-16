@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Button
 import androidx.tv.material3.Text
+import java.util.concurrent.CancellationException
 import uniffi.rvah_android.AddonRecord
 import uniffi.rvah_android.AndroidCore
 import uniffi.rvah_android.AndroidCoreException
@@ -57,8 +58,29 @@ internal fun postToMain(change: () -> Unit) {
 /** A release chosen to play, through a debrid add-on. */
 internal data class ReleasePick(val debridId: String, val release: ReleaseRecord, val target: SourcesTarget)
 
-/** At most this many releases are tried for one choice. */
-internal const val RELEASES_PER_CHOICE = 5
+/**
+ * At most this many releases are tried for one choice: the one chosen and
+ * up to 40 more. Debrid services refuse many releases outright, so a short
+ * run often ends before reaching one that plays.
+ */
+internal const val RELEASES_PER_CHOICE = 41
+
+/** The least time from the start of one try to the start of the next. */
+internal const val TRY_SPACING_MS = 1_000L
+
+/** How long to wait out a busy service before asking again, in turn. */
+internal val BUSY_WAITS_MS = listOf(2_000L, 4_000L, 8_000L)
+
+/** Time, for the tries: a clock and a way to wait. */
+internal interface Pacing {
+    fun now(): Long
+    fun pause(millis: Long)
+}
+
+internal object RealPacing : Pacing {
+    override fun now() = System.nanoTime() / 1_000_000
+    override fun pause(millis: Long) = Thread.sleep(millis)
+}
 
 /** One search, kept while its player is in use, so Back finds the list as it was. */
 internal class SourcesState(val target: SourcesTarget) {
@@ -121,13 +143,15 @@ internal class SourcesState(val target: SourcesTarget) {
 
     /**
      * What choosing [pick] tries, in order: it, then the releases listed
-     * after it that have not failed, up to [RELEASES_PER_CHOICE] in all.
+     * after it, then those above it, skipping any that failed or were
+     * refused, up to [RELEASES_PER_CHOICE] in all.
      */
     fun candidates(pick: ReleaseRecord): List<ReleaseRecord> {
         val listed = releases.orEmpty()
-        val after = listed.drop(listed.indexOfFirst { it.infoHash == pick.infoHash } + 1)
+        val at = listed.indexOfFirst { it.infoHash == pick.infoHash }
+        val others = (listed.drop(at + 1) + listed.take(maxOf(at, 0)))
             .filter { it.infoHash !in tried && it.infoHash !in refused && it.infoHash != pick.infoHash }
-        return (listOf(pick) + after).take(RELEASES_PER_CHOICE)
+        return (listOf(pick) + others).take(RELEASES_PER_CHOICE)
     }
 
     /** Note why [release] did not play, and keep the list's focus on it. */
@@ -145,7 +169,12 @@ internal class SourcesState(val target: SourcesTarget) {
  * Play [pick], or when it cannot play (not cached, refused), each next
  * release from [SourcesState.candidates] in turn; [progress] hears which
  * try is under way. Every release that fails is marked in [state]; when
- * none plays, the last failure is thrown. Call off the main thread.
+ * none plays, the last failure is thrown.
+ *
+ * Tries start [TRY_SPACING_MS] apart, so a run of quick refusals does not
+ * flood the service; when it is busy anyway, the same release is asked
+ * again after each of [BUSY_WAITS_MS]. Once the player is not [wanted]
+ * any more, no further release is tried. Call off the main thread.
  */
 internal fun prepareFirstPlayable(
     core: AndroidCoreInterface,
@@ -153,27 +182,46 @@ internal fun prepareFirstPlayable(
     state: SourcesState?,
     title: String,
     progress: (String) -> Unit,
+    wanted: () -> Boolean = { true },
+    pacing: Pacing = RealPacing,
 ): NativePreparedPlayback {
     val candidates = state?.candidates(pick.release) ?: listOf(pick.release)
     var last: AndroidCoreException.Unavailable? = null
-    candidates.forEachIndexed { index, release ->
+    var lastStart: Long? = null
+    for ((index, release) in candidates.withIndex()) {
         if (index > 0) progress("That release can't play; trying another (${index + 1} of ${candidates.size})…")
-        try {
-            val prepared = core.prepareRelease(
-                pick.debridId,
-                release,
-                pick.target.query.season,
-                pick.target.query.episode,
-                pick.target.titleAddonId,
-                pick.target.titleItemId,
-                title,
-            )
-            state?.playing = release
-            state?.let { Snapshot.withMutableSnapshot { it.focusAt(release) } }
-            return prepared
-        } catch (e: AndroidCoreException.Unavailable) {
-            state?.failed(release, e.reason)
-            last = e
+        val busyWaits = BUSY_WAITS_MS.iterator()
+        while (true) {
+            if (!wanted()) throw CancellationException("the player was left")
+            lastStart?.let { start ->
+                val since = pacing.now() - start
+                if (since < TRY_SPACING_MS) pacing.pause(TRY_SPACING_MS - since)
+            }
+            lastStart = pacing.now()
+            try {
+                val prepared = core.prepareRelease(
+                    pick.debridId,
+                    release,
+                    pick.target.query.season,
+                    pick.target.query.episode,
+                    pick.target.titleAddonId,
+                    pick.target.titleItemId,
+                    title,
+                )
+                state?.playing = release
+                state?.let { Snapshot.withMutableSnapshot { it.focusAt(release) } }
+                return prepared
+            } catch (e: AndroidCoreException.Busy) {
+                // Not a verdict on the release: ask again, a little later.
+                if (!busyWaits.hasNext()) throw e
+                val wait = busyWaits.next()
+                progress("The service is busy; trying again in ${wait / 1_000} s…")
+                pacing.pause(wait)
+            } catch (e: AndroidCoreException.Unavailable) {
+                state?.failed(release, e.reason)
+                last = e
+                break
+            }
         }
     }
     throw last ?: IllegalStateException("no release to try")
