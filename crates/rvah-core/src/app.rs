@@ -294,8 +294,9 @@ impl<B: PlayerBackend> AppCore<B> {
 
     /// Failure accounting for a finished call: any provider error is
     /// logged, and `QUARANTINE_THRESHOLD` consecutive failures quarantine
-    /// the add-on. An auth failure first gets one credential refresh and
-    /// retry (SDD §7.3), so an expired access token never reaches the user.
+    /// the add-on (a busy service's Quota errors do not count). An auth
+    /// failure first gets one credential refresh and retry (SDD §7.3), so
+    /// an expired access token never reaches the user.
     fn settle(
         &mut self,
         addon_id: &str,
@@ -414,14 +415,18 @@ impl<B: PlayerBackend> AppCore<B> {
     }
 
     fn record_failure(&mut self, addon_id: &str, err: &AddonError) {
-        let count = self.failures.entry(addon_id.to_string()).or_insert(0);
-        *count += 1;
         let _ = self.db.log_event(&DiagnosticEvent {
             level: "error".into(),
             addon_id: Some(addon_id.to_string()),
             code: format!("{:?}", err.code).to_lowercase(),
             message: err.message.clone(),
         });
+        // A service asked too often (Quota) is busy, not the add-on broken.
+        if err.code == AddonErrorCode::Quota {
+            return;
+        }
+        let count = self.failures.entry(addon_id.to_string()).or_insert(0);
+        *count += 1;
         if *count >= QUARANTINE_THRESHOLD {
             let _ = self.db.set_addon_status(addon_id, AddonStatus::Quarantined);
             let _ = self.db.log_event(&DiagnosticEvent {

@@ -72,6 +72,12 @@ pub(crate) fn check_status(status: u16) -> Result<(), AddonError> {
         403 => Err(auth_error(
             "Real-Debrid account locked or not premium (403)",
         )),
+        // Asked too often: the service is fine, and answers again shortly.
+        429 => Err(AddonError::new(
+            AddonErrorCode::Quota,
+            "Real-Debrid is busy; try again in a moment",
+        )
+        .user_visible()),
         status => Err(AddonError::new(
             AddonErrorCode::Network,
             format!("Real-Debrid API returned {status}"),

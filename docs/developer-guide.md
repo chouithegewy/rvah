@@ -24,9 +24,15 @@ Pagination is cursor-based: return `cursor_next` until the last page.
 `Unavailable` carries a `reason` written for the user. Answer
 `ResolveResult::unavailable(reason)` when the item may play later (a
 release not cached yet), and `ResolveResult::refused(reason)` when the
-service will not serve it at all (Real-Debrid's HTTP 451 for a blocked
-release). For `resolve_release`, hosts remember refused releases for 30
-days, list them last, and skip them when moving on to another release.
+service will not serve it at all (Real-Debrid's error code 35,
+`infringing_file`, for a blocked release). For `resolve_release`, hosts
+remember refused releases for 30 days, list them last, and skip them when
+moving on to another release; the TV tries up to 41 releases per choice,
+one try a second at most.
+
+When the service says it is asked too often (HTTP 429), fail with
+`AddonErrorCode::Quota`. That is not the add-on's fault: it never counts
+toward quarantine, and the TV waits and asks again for the same release.
 
 Host services come through the `HostApi` context handed to every call:
 `http_fetch` (allowlisted domains only), `setting_get`, `secret_get`

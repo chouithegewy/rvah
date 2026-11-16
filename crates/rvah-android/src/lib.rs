@@ -37,6 +37,10 @@ pub enum AndroidCoreError {
     /// `refused` outright. Another release may well play.
     #[error("unavailable: {reason}")]
     Unavailable { reason: String, refused: bool },
+    /// The service was asked too often: the same call, a little later,
+    /// may well work.
+    #[error("busy: {reason}")]
+    Busy { reason: String },
     /// The add-on needs an account: the TV offers Link account here.
     #[error("sign-in required: {reason}")]
     SignInRequired { reason: String },
@@ -1266,6 +1270,13 @@ fn playback_error(error: rvah_core::CoreError) -> AndroidCoreError {
     if let rvah_core::CoreError::Unavailable { reason, refused } = error {
         return AndroidCoreError::Unavailable { reason, refused };
     }
+    if let rvah_core::CoreError::Provider(e) = &error {
+        if e.code == rvah_addon_sdk::AddonErrorCode::Quota {
+            return AndroidCoreError::Busy {
+                reason: shown(&error),
+            };
+        }
+    }
     sign_in_required(&error).unwrap_or_else(|| AndroidCoreError::Playback {
         reason: shown(&error),
     })
@@ -1634,18 +1645,31 @@ mod tests {
     }
 
     #[test]
-    fn messages_are_the_add_ons_own_words_when_meant_for_the_user() {
+    fn a_busy_service_is_told_apart_so_the_tv_can_wait_and_retry() {
         use rvah_addon_sdk::{AddonError, AddonErrorCode};
         use rvah_core::CoreError;
 
         let busy = AddonError::new(AddonErrorCode::Quota, "Real-Debrid is busy").user_visible();
+        match playback_error(CoreError::Provider(busy)) {
+            AndroidCoreError::Busy { reason } => assert_eq!(reason, "Real-Debrid is busy"),
+            other => panic!("expected Busy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn messages_are_the_add_ons_own_words_when_meant_for_the_user() {
+        use rvah_addon_sdk::{AddonError, AddonErrorCode};
+        use rvah_core::CoreError;
+
+        let offline =
+            AddonError::new(AddonErrorCode::Network, "Real-Debrid is offline").user_visible();
         for mapped in [
-            playback_error(CoreError::Provider(busy.clone())),
-            addon_error(CoreError::Provider(busy)),
+            playback_error(CoreError::Provider(offline.clone())),
+            addon_error(CoreError::Provider(offline)),
         ] {
             match mapped {
                 AndroidCoreError::Playback { reason } | AndroidCoreError::Addon { reason } => {
-                    assert_eq!(reason, "Real-Debrid is busy")
+                    assert_eq!(reason, "Real-Debrid is offline")
                 }
                 other => panic!("unexpected {other:?}"),
             }
