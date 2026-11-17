@@ -118,7 +118,10 @@ end-to-end.
 `setting_get`, `secret_get`, `storage_*`, `log`). The bridge enforces the
 manifest's allowlist (with DNS pinning), storage quota, declared secrets,
 and capability gating; memory, fuel, and wall-clock limits contain the
-guest. Packages whose `entry` is not a `.wasm` module fall back to the
+guest. Each call gets 50 M fuel (`DEFAULT_FUEL`), and a `sources` call
+250 M (`SOURCES_FUEL`), since it reads several sites' answers: reading an
+HTTP body costs about 250 fuel per byte, crossing and parsing together.
+Packages whose `entry` is not a `.wasm` module fall back to the
 fixture provider (dev simulator behavior).
 
 Write the add-on as a Rust `cdylib` for `wasm32-unknown-unknown` —

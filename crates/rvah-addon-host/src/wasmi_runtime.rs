@@ -158,7 +158,10 @@ impl AddonRuntime for WasmiRuntime {
         };
         let mut store = Store::new(&self.engine, data);
         store.limiter(|data| &mut data.limits);
-        store.set_fuel(self.limits.fuel).map_err(internal)?;
+        let fuel = ctx
+            .fuel
+            .map_or(self.limits.fuel, |f| f.min(self.limits.fuel));
+        store.set_fuel(fuel).map_err(internal)?;
         let mut linker = Linker::new(&self.engine);
         linker
             .func_wrap(

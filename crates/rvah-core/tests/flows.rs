@@ -1521,3 +1521,68 @@ fn web_source_prepared_for_declared_addon_on_android_tv() {
         vec!["cdn.example.net".to_string()]
     );
 }
+
+/// Each call's kind ("sources" or "other") and the fuel it was given.
+type FuelSeen = Arc<std::sync::Mutex<Vec<(&'static str, Option<u64>)>>>;
+
+/// A runtime that answers empty and notes the fuel each call was given.
+struct FuelRecorder(FuelSeen);
+
+const _: () = assert!(rvah_core::SOURCES_FUEL > rvah_core::DEFAULT_FUEL);
+
+impl rvah_addon_host::AddonRuntime for FuelRecorder {
+    fn invoke(
+        &self,
+        op: rvah_addon_host::AddonOp,
+        ctx: &rvah_addon_host::InvocationCtx,
+    ) -> Result<rvah_addon_host::AddonResponse, rvah_addon_sdk::AddonError> {
+        use rvah_addon_host::{AddonOp, AddonResponse};
+        let (name, answer) = match op {
+            AddonOp::Sources { .. } => ("sources", AddonResponse::Releases(Vec::new())),
+            _ => (
+                "other",
+                AddonResponse::Page(rvah_addon_sdk::Page::default()),
+            ),
+        };
+        self.0.lock().unwrap().push((name, ctx.fuel));
+        Ok(answer)
+    }
+}
+
+#[test]
+fn a_sources_search_gets_more_fuel_than_other_calls() {
+    // Releases come as large pages from several sites in one call.
+    let mut w = World::new();
+    let id = "com.rvah.fixtures.fuel";
+    w.add_addon(
+        id,
+        &["catalog", "sources"],
+        Arc::new(FailingProvider {
+            code: AddonErrorCode::Internal,
+        }),
+        vec![Capability::Catalog, Capability::Sources],
+    );
+    let seen: FuelSeen = Arc::default();
+    w.core.register_runtime(
+        id,
+        Box::new(FuelRecorder(Arc::clone(&seen))),
+        Arc::new(NoopHost::default()),
+    );
+    w.core.browse(id, None, None).unwrap();
+    let film = rvah_addon_sdk::SourceRequest {
+        kind: rvah_addon_sdk::SourceKind::Movie,
+        imdb_id: Some("tt0000001".into()),
+        title: "Film".into(),
+        year: Some(2026),
+        season: None,
+        episode: None,
+    };
+    w.core.sources(id, film).unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            ("other", Some(rvah_core::DEFAULT_FUEL)),
+            ("sources", Some(rvah_core::SOURCES_FUEL)),
+        ]
+    );
+}

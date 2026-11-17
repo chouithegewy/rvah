@@ -53,6 +53,7 @@ fn wasmtime_and_wasmi_return_identical_abi_response() {
     let ctx = InvocationCtx {
         timeout: Duration::from_secs(1),
         host: Arc::new(NullHost),
+        fuel: None,
     };
     let desktop = WasmRuntime::load(bytes.as_bytes(), WasmLimits::default())
         .unwrap()

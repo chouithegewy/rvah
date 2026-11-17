@@ -11,8 +11,9 @@ mod nav;
 mod playback;
 
 pub use app::{
-    AppCore, AuthPrompt, ReleasesSink, SourcesCall, SourcesDone, DEFAULT_INVOKE_TIMEOUT,
-    QUARANTINE_THRESHOLD, REFUSALS_KEPT_SECS, RELEASE_TIMEOUT, SOURCES_TIMEOUT,
+    AppCore, AuthPrompt, ReleasesSink, SourcesCall, SourcesDone, DEFAULT_FUEL,
+    DEFAULT_INVOKE_TIMEOUT, QUARANTINE_THRESHOLD, REFUSALS_KEPT_SECS, RELEASE_TIMEOUT,
+    SOURCES_FUEL, SOURCES_TIMEOUT,
 };
 pub use errors::{CoreError, ErrorClass};
 pub use nav::NavHistory;

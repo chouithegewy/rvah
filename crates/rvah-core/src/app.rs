@@ -32,6 +32,15 @@ pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Consecutive failures before an add-on is quarantined (NFR Reliability).
 pub const QUARANTINE_THRESHOLD: u32 = 3;
 
+/// Wasm fuel for one add-on call: enough for a page of a catalog or a
+/// resolve.
+pub const DEFAULT_FUEL: u64 = 50_000_000;
+
+/// Wasm fuel for one `sources` call, which reads several sites' answers,
+/// web pages among them (about 250 fuel per byte read, crossing and
+/// parsing together): five times [`DEFAULT_FUEL`], a few seconds on a TV.
+pub const SOURCES_FUEL: u64 = 250_000_000;
+
 struct RegisteredAddon {
     /// Its own lock: one call to an add-on at a time, without holding the
     /// core while it runs (see [`SourcesCall`]).
@@ -348,6 +357,10 @@ impl<B: PlayerBackend> AppCore<B> {
             AddonOp::ResolveRelease { .. } => self.release_timeout.max(self.invoke_timeout),
             _ => self.invoke_timeout,
         };
+        let fuel = match &op {
+            AddonOp::Sources { .. } => SOURCES_FUEL,
+            _ => DEFAULT_FUEL,
+        };
         let host: Arc<dyn HostApi> = match found {
             Some(sink) => Arc::new(ReportingHost {
                 inner: Arc::clone(&addon.host),
@@ -359,7 +372,11 @@ impl<B: PlayerBackend> AppCore<B> {
             addon_id: addon_id.to_string(),
             runtime: Arc::clone(&addon.runtime),
             op,
-            ctx: InvocationCtx { timeout, host },
+            ctx: InvocationCtx {
+                timeout,
+                host,
+                fuel: Some(fuel),
+            },
         })
     }
 

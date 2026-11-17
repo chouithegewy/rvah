@@ -1475,9 +1475,10 @@ fn load_wasmi_runtime(
     })?;
     let runtime = WasmiRuntime::load(
         &module,
-        // The ceiling; the core gives each call its own, shorter limit.
+        // The ceilings; the core gives each call its own, smaller limits.
         WasmiLimits {
             timeout: rvah_core::SOURCES_TIMEOUT,
+            fuel: rvah_core::SOURCES_FUEL,
             ..Default::default()
         },
     )
