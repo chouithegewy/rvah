@@ -79,6 +79,16 @@ fn invoke_bounded(
     ctx_timeout: Duration,
     host: Arc<dyn HostApi>,
 ) -> (Result<AddonResponse, AddonError>, Duration) {
+    invoke_with_fuel(wat, limits, ctx_timeout, None, host)
+}
+
+fn invoke_with_fuel(
+    wat: String,
+    limits: WasmiLimits,
+    ctx_timeout: Duration,
+    ctx_fuel: Option<u64>,
+    host: Arc<dyn HostApi>,
+) -> (Result<AddonResponse, AddonError>, Duration) {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let started = Instant::now();
@@ -86,6 +96,7 @@ fn invoke_bounded(
         let ctx = InvocationCtx {
             timeout: ctx_timeout,
             host,
+            fuel: ctx_fuel,
         };
         let result = runtime.invoke(list(), &ctx);
         let _ = tx.send((result, started.elapsed()));
@@ -146,6 +157,51 @@ fn pure_compute_is_bounded_by_fuel() {
             ..Default::default()
         },
         Duration::from_secs(30),
+        Arc::new(SlowHost(Duration::ZERO)),
+    );
+    assert_eq!(result.unwrap_err().code, AddonErrorCode::Timeout);
+}
+
+/// About a million steps of a counting loop, then an empty page.
+fn counting_guest() -> String {
+    module(
+        1,
+        "(local.set 0 (i32.const 1000000))
+         (loop $l
+           (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
+           (br_if $l (local.get 0)))",
+    )
+}
+
+#[test]
+fn a_call_may_get_less_fuel_than_the_ceiling() {
+    let run = |fuel| {
+        invoke_with_fuel(
+            counting_guest(),
+            WasmiLimits::default(),
+            Duration::from_secs(30),
+            fuel,
+            Arc::new(SlowHost(Duration::ZERO)),
+        )
+        .0
+    };
+    assert!(matches!(run(None), Ok(AddonResponse::Page(_))));
+    assert_eq!(
+        run(Some(100_000)).unwrap_err().code,
+        AddonErrorCode::Timeout
+    );
+}
+
+#[test]
+fn the_ceiling_wins_over_a_larger_call_fuel() {
+    let (result, _) = invoke_with_fuel(
+        counting_guest(),
+        WasmiLimits {
+            fuel: 100_000,
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+        Some(WasmiLimits::default().fuel),
         Arc::new(SlowHost(Duration::ZERO)),
     );
     assert_eq!(result.unwrap_err().code, AddonErrorCode::Timeout);

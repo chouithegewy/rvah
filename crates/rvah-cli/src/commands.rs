@@ -653,6 +653,7 @@ fn cmd_resolve(args: &[String]) -> Result<(), CliError> {
     let ctx = rvah_addon_host::InvocationCtx {
         timeout: std::time::Duration::from_secs(2),
         host: Arc::new(NoopHost::default()),
+        fuel: None,
     };
     use rvah_addon_host::{AddonOp, AddonResponse, AddonRuntime};
     let resp = runtime

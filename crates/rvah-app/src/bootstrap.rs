@@ -104,8 +104,10 @@ fn wasm_runtime_for(
         return Ok(None);
     }
     let module = std::fs::read(dir.join(&manifest.addon.entry)).map_err(|e| e.to_string())?;
+    // Fuel is a ceiling; the core gives each call its own (sources more).
     let limits = WasmLimits {
         timeout: WASM_NETWORK_TIMEOUT,
+        fuel: rvah_core::SOURCES_FUEL,
         ..Default::default()
     };
     let runtime = WasmRuntime::load(&module, limits).map_err(|e| e.message)?;

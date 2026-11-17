@@ -97,6 +97,7 @@ impl BrowserAddon {
                 &InvocationCtx {
                     timeout: Duration::from_secs(2),
                     host: Arc::new(BrowserHost { settings }),
+                    fuel: None,
                 },
             )
             .map_err(|e| e.to_string())?;

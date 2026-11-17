@@ -96,6 +96,9 @@ pub enum AddonResponse {
 pub struct InvocationCtx {
     pub timeout: Duration,
     pub host: Arc<dyn HostApi>,
+    /// The call's own fuel budget, for sandboxed runtimes; never more than
+    /// the runtime's ceiling. `None` is the runtime's own default.
+    pub fuel: Option<u64>,
 }
 
 /// Uniform boundary between the host and any add-on execution strategy:
@@ -260,6 +263,7 @@ mod tests {
         InvocationCtx {
             timeout: Duration::from_millis(timeout_ms),
             host: Arc::new(NullHost),
+            fuel: None,
         }
     }
 

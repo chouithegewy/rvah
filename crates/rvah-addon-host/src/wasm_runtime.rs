@@ -123,7 +123,10 @@ impl AddonRuntime for WasmRuntime {
         };
         let mut store = Store::new(&self.engine, data);
         store.limiter(|d| &mut d.limits);
-        store.set_fuel(self.limits.fuel).map_err(internal)?;
+        let fuel = ctx
+            .fuel
+            .map_or(self.limits.fuel, |f| f.min(self.limits.fuel));
+        store.set_fuel(fuel).map_err(internal)?;
         store.set_epoch_deadline(1);
 
         // Watchdog: bump the epoch once the wall-clock budget elapses. Firing
@@ -211,6 +214,7 @@ mod tests {
         InvocationCtx {
             timeout: Duration::from_secs(5),
             host: Arc::new(NullHost),
+            fuel: None,
         }
     }
 
@@ -437,6 +441,7 @@ mod tests {
         let ctx = InvocationCtx {
             timeout: Duration::from_secs(5),
             host: Arc::clone(&host) as Arc<dyn HostApi>,
+            fuel: None,
         };
         let resp = rt
             .invoke(
