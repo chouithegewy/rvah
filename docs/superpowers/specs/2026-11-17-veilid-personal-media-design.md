@@ -333,27 +333,38 @@ apart. **The browser path was not measured** (see below).
   Stripes of 3 and 8 reached about 51 Mbit/s at 75 offered.
 - That is four to five times the 10 Mbit/s that the 8 Mbit/s tier needs with its
   1.25 margin, so Veilid's speed is not what limits the tiers; the library node's
-  home uplink will be. Chunk size between 16,384 and 32,000 bytes made no
-  difference.
+  home uplink will be. Chunk size (16,384 against 32,000 bytes) made no
+  difference seen up to 50 Mbit/s offered; at 75 the larger chunk lost 2.7%
+  against 0.4% (one sample each).
 - A 31-minute hold at 11.3 Mbit/s over five routes delivered 10.9 Mbit/s in every
   step (at least 1.06 times the 8 Mbit/s tier's 10 Mbit/s), with 0.03% of chunks
   needing repair.
 - Route death is the cost. A single route under load failed about every 3
   minutes; stripes of three to eight, every 4 to 10 minutes (the hold: every 10).
-  At stripe 1 a failure stalls delivery for about 1 to 3.5 seconds; at stripe 5
-  and 8, 0.5 to 2.5 seconds with the other routes carrying on. The worst stall was
-  38 seconds, a status call timing out five times in a row.
+  A step with a failure ran longer than comparable steps without one by about 1
+  to 3.5 seconds at stripe 1 and 0.1 to 2.4 seconds at stripe 5 (4.5 in one
+  19-second step), the other routes carrying on; repair passes alone cost 2 to 2.5
+  seconds each for the first, so the two cannot be separated. Outliers: a status
+  call timing out five times in a row (35.7 seconds above the usual) and a
+  stripe-5 session start that needed three repair passes (17.6 seconds).
 
 **Recommended tiers and stripe count.**
 - Keep the three tiers (1.5, 4 and 8 Mbit/s). All three met the throughput and
-  repair clauses of the rule at stripe 5 and at stripe 8, and at stripe 1 up to
-  about 22 Mbit/s offered. A fourth, higher tier is not ruled out by Veilid (20
+  repair clauses of the rule at stripe 5, and the 4 and 8 Mbit/s tiers at stripe
+  8 and at stripe 1 (up to about 22 Mbit/s offered). The 1.5 Mbit/s tier at
+  stripes 3 and 8 did not hold at its own operating point: the 1.9 Mbit/s step
+  lost 2.7% and 3.2% of chunks on the first pass and delivered under the 1.875
+  needed, and stripe 8 met the rule only from 2.9 Mbit/s offered upward (cause
+  not known). A fourth, higher tier is not ruled out by Veilid (20
   Mbit/s went through with under 0.5% loss) but is not added: the home uplink and
   the entry node's load are unmeasured.
 - Stripe across **5 routes from a published pool of 8**. Stripe 1 carries the
-  throughput but stalls on every death; stripes 3 and 8 each had loss episodes
-  that stripe 5 did not (cause unknown, and one sample each, so not a controlled
-  comparison).
+  throughput but a death interrupts delivery (1 to 3.5 seconds) with no other
+  route to carry on. Stripes 3 and 8 had longer loss episodes than stripe 5 (loss
+  over 2% in eight steps up to 4.4 Mbit/s offered for stripe 3, five steps for
+  stripe 8); stripe 5 had a shorter one (its first two steps, 19.5% and 2.8%, the
+  first taking 79 seconds with three repair passes) and none after 0.6 Mbit/s.
+  Cause unknown, and one sample each, so not a controlled comparison.
 - The library node must keep the pool fresh. Three spares lasted 13 to 17 minutes
   at the failure rates seen, so the player re-reads the directory record when the
   spares fall to one, not when they run out.
@@ -367,9 +378,12 @@ Mbit/s is about 170 chunks, so 2% is three chunks, and fresh routes lost up to 2
 chunks in a session's first step; count repairs over at least 500 chunks
 (merge windows at the low tiers) and do not fail a tier on a session's first
 window alone. The deadline clause is not decided by this data: a sweep has no
-playback clock. The stalls seen (at most 2.5 seconds per failure with five
-routes, once 38) say that a player buffer of 10 seconds absorbs all but the worst
-case, so start with a buffer of at least 10 seconds.
+playback clock, and its extra time per step is only a proxy for a late chunk. The
+extra time was about 3.5 seconds for a failure on its own, up to about 10 with
+two or three repair passes, and twice more: 17.6 seconds at a stripe-5 session
+start and 35.7 in the control-timeout loop. A buffer of 10 seconds covers all but
+those two; so prebuffer about 20 seconds before playback starts and keep at
+least 10 after, and fix the control timeout as above.
 
 **Browser path: not measured.** Whether browser-bound video crosses the entry
 node, and what that costs it, is still open (the design continues to assume it
