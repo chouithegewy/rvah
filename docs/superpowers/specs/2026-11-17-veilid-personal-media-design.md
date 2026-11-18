@@ -1,6 +1,7 @@
 # Personal media over Veilid: design
 
-Status: design, not yet planned. Builds on
+Status: design, not yet planned. Browser path revised on 2026-11-18 after
+phase 0: WebRTC now, Veilid over WebTransport later. Builds on
 [portable profiles and Veilid](../../portable-profiles-and-veilid.md), which
 describes what already exists.
 
@@ -50,7 +51,9 @@ addresses private from the network.
   (`@bmv437/veilid-wasm` 0.5.6, WebSocket only, `wss://` bootstrap required
   on HTTPS), encrypted profiles in IndexedDB with WebCrypto key wrapping,
   ten-minute ECDH device pairing, DHT profile publishing, and a mock Veilid
-  network for tests.
+  network for tests. Its in-browser node cannot become ready on an HTTPS page
+  today (see Phase 0 results), so that part waits for WebTransport; the rest
+  is reused.
 - `rvah-profile`, `rvah-sync`: the encrypted profile format and its DHT
   layout (signed head, 24 KiB chunks, 512 KiB cap).
 - `rvah-stream-relay`: AES-256-GCM frames of up to 48 KiB, segment digests,
@@ -60,7 +63,9 @@ addresses private from the network.
   `app_call`, chunks by `app_message`, missing-chunk repair, a pool of routes
   published through a DHT rendezvous record).
 - `shadow-peer` (separate repo): verified piece cache (WASM verifier, OPFS),
-  MSE playback, WebRTC data-channel swarm with coordinator signalling.
+  MSE playback, WebRTC data-channel swarm with coordinator signalling. Its
+  data channel and MSE playback are the starting point for the browser's
+  WebRTC path.
 
 ## Constraints
 
@@ -69,9 +74,14 @@ addresses private from the network.
   Throughput through private routes was measured in phase 0 (see Phase 0
   results): far above the video tiers, so re-encoding and the WebRTC path are
   decided by the home uplink and by route failures, not by Veilid's speed.
-- **Browser nodes.** A browser node only connects out over WebSocket and cannot
-  accept connections. It needs a `wss://` entry node, and traffic to it is
-  relayed. If the entry node is its relay, Veilid-path video crosses that node.
+- **Browsers and Veilid.** A web page can only open outgoing WebSocket
+  connections (and, in newer browsers, WebTransport), and an HTTPS page only
+  secure ones. Almost no Veilid node offers secure WebSocket, so a browser
+  node on an HTTPS page cannot become ready (see Phase 0 results). Veilid has
+  deprecated secure WebSocket in favour of WebTransport, which is due in its
+  0.6.0 release (merged, but not released as of 2026-11-18). WebTransport
+  lets a browser reach any node by IP, using a self-signed certificate pinned
+  by its hash. Until then, browsers do not run Veilid.
 - **The website host** (an existing small VPS) is small: 1 vCPU, about 1 GB of memory with roughly
   300 MB free, and it already serves other sites behind nginx (never restart
   nginx; `nginx -t` then reload).
@@ -97,8 +107,13 @@ addresses private from the network.
 3. **Both, Veilid first** *(chosen by the owner)*. Stream over Veilid; switch
    to WebRTC when Veilid cannot keep up with the video's bitrate. Keeps
    Veilid's privacy whenever it is fast enough and still guarantees playback.
-   The browser always runs its own Veilid node for sign-in, the directory, and
-   the Veilid path.
+   *Revised on 2026-11-18 by the owner:* for browsers, **WebRTC now, Veilid
+   over WebTransport later**. Phase 0 showed that a browser on an HTTPS page
+   cannot run a Veilid node today. So the browser streams over WebRTC and
+   reaches Veilid only through a bridge on the website host (described
+   below). Native clients (the TV add-on, later) and transfers between nodes
+   use approach 3 as chosen. Browsers join it once they can run Veilid over
+   WebTransport.
 
 ## Design
 
@@ -108,11 +123,15 @@ addresses private from the network.
 |---|---|---|
 | Library node | the owner's laptop on the home LAN | stores and indexes media, prepares it for browsers, serves it |
 | Fetcher node | a Chromecast with Google TV (RVAH TV app) | fetches torrents through Tor and hands them to the library node |
-| Browser client | any browser at the website's address | signs in, finds the owner's nodes, plays |
-| Entry node | the website host | `wss://` Veilid entry point for browser nodes |
+| Browser client | any browser at the website's address | signs in, finds the owner's nodes, plays over WebRTC |
+| Bridge | the website host | lets browsers read directory records and send small encrypted messages to a library node's private route, until browsers run Veilid |
+| Entry node | the website host | a public Veilid node: the bridge's Veilid access now, the browsers' entry point later |
+| TURN relay | the website host | relays WebRTC media (ciphertext) only when a direct connection fails |
 | Website | the website host (static files only) | serves the PWA |
 
-Every node is a Veilid node. Library and fetcher nodes have no public listener.
+Every node is a Veilid node. Browsers reach Veilid through the bridge until
+they can run their own node. Library and fetcher nodes have no public
+listener.
 
 ### Sign-in, with no account server *(decided)*
 
@@ -159,6 +178,14 @@ the authorized list and accepts a session only from a listed, unexpired
 device. Revoking one device removes it from the list without touching any
 other device; rotating the owner key is only for a lost full device.
 
+**Until browsers run Veilid**, a browser reads the sign-in and directory
+records through the bridge and writes nothing to the DHT. A browser that is a
+full device signs device authorizations and revocations, then sends them
+through the bridge to the library node, which applies them at once. The
+directory's owner subkeys (the node list and the published authorizations)
+are written by a native full device: a small owner tool on the owner's
+laptop, kept apart from the library daemon. *(Call.)*
+
 ### The directory in Veilid *(the DHT holds this only)*
 
 One record per person, encrypted with the media key, with Veilid's `SMPL`
@@ -176,7 +203,7 @@ routes it publishes lead to a node that proves its key in the session
 handshake.
 
 The library index itself is not in the DHT; the browser asks the library node
-for it over a private route.
+for it over a private route (through the bridge, for now).
 
 ### Library node (laptop)
 
@@ -192,51 +219,101 @@ A Rust daemon, Linux first:
 - **Serving.** A `MediaTransport` interface with two implementations (below).
   Requests are by item and segment number; responses are segments encrypted
   with `rvah-stream-relay` frames under a per-session key agreed at session
-  start, so the entry node or a TURN server only ever carries ciphertext.
+  start, so the bridge, the entry node and the TURN relay only ever carry
+  ciphertext.
 - **Receiving fetched media** from the fetcher node into the library folder.
 
-### Transport: Veilid first, WebRTC when needed *(decided)*
+### Transport: Veilid first, WebRTC when needed *(decided; browsers on WebRTC only for now)*
+
+Browsers use only the WebRTC path until they can run Veilid (see Browser
+client). Native clients use both paths, with the switching rule.
 
 - **Veilid path.** Control (session start, index, seek, status) by `app_call`;
   segment chunks by `app_message`, striped across several of the library
   node's private routes at once, with missing-chunk repair as in `veilid-vc`.
   The browser publishes its own route only if replies need it (an `app_call`
   answer already returns along the incoming path).
-- **WebRTC path.** Offer and answer exchanged by `app_call` over Veilid; media
-  over an ordered, reliable data channel; STUN first. A TURN relay on the VPS
-  is optional, used only when a direct connection cannot be made.
+- **WebRTC path.** Offer, answer and ICE candidates are exchanged by
+  `app_call` over Veilid; a browser sends its calls through the bridge. Media
+  travels over an ordered, reliable data channel. STUN is tried first. The
+  TURN relay on the VPS is used only when a direct connection cannot be made;
+  it sees both ends' addresses, but only ciphertext.
 - **Switching rule.** The player measures delivered throughput continuously.
   The Veilid path counts as **reliable** for a tier when, over a 30-second
   window, delivered throughput is at least 1.25 times the tier's bitrate, no
   segment arrives later than its playback deadline, and fewer than 2% of
   chunks need repair; it drops a tier, then switches to WebRTC, when that fails
   for two consecutive windows. These thresholds were starting values; phase 0
-  kept them (see Phase 0 results).
+  kept them (see Phase 0 results). The rule applies wherever both paths
+  exist: native clients now, and browsers once they run Veilid over
+  WebTransport.
 - **Route death** is normal: the sender fails over to a spare route from the
   rendezvous pool without stopping playback; a stall longer than the buffer
   counts against the Veilid path.
 
-### Browser client
+### Browser client *(WebRTC now, Veilid over WebTransport later: owner, 2026-11-18)*
 
-- The existing PWA, served from the website host. On load it starts its own
-  Veilid node, bootstrapping through the entry node.
-- Sign in, read the directory, fetch the index from the library node, play
-  with MSE, choose the tier from measured throughput, seek by segment.
+- The existing PWA, served from the website host. **Now** it does not run a
+  Veilid node. It opens a secure WebSocket to the bridge, reads the sign-in
+  and directory records through it, and sends its `app_call`s to the library
+  node's private routes through it. The session handshake, and everything
+  after it, is encrypted end to end between the browser and the library node.
+- Sign in, read the directory and fetch the index from the library node. Set
+  up WebRTC (offer, answer and candidates by `app_call`), then play with MSE
+  from the data channel, choosing the tier from measured throughput and
+  seeking by segment.
 - Start a fetch: paste a magnet link, a `.torrent`, or an Internet Archive item
   address; the request goes to the owner's library node, which hands it to the
   fetcher node.
 - A status page: library node and fetcher node online, transfers, and the Tor
   monitor (below).
+- **Later, the browser runs its own Veilid node over WebTransport**,
+  bootstrapping through the entry node, once all of these hold:
+  1. Veilid 0.6.0 (the WebTransport release) is out.
+  2. Veilid's bootstrap nodes advertise WebTransport, and a real browser on an
+     HTTPS page becomes ready and allocates a private route through the entry
+     node. To check this, re-run phase 0's browser test.
+  3. The browser supports WebTransport with certificate hashes: Chromium does,
+     Firefox mostly, Safari is unverified. Browsers without it stay on the
+     bridge and WebRTC.
+
+  From then on the browser follows approach 3 (Veilid first, WebRTC when
+  needed), and the bridge is kept only as a fallback.
+
+### Bridge (website host) *(call)*
+
+A small service beside the entry node, used only while browsers cannot run
+Veilid.
+
+- Browsers connect to it with a secure WebSocket from the website's own
+  origin. It is an ordinary HTTPS endpoint and may sit behind the web server,
+  because it is not a Veilid node.
+- It reaches Veilid through the entry node's local client API, rather than
+  running a second node on the small host.
+- It has two operations only: read a DHT value (by record key and subkey), and
+  send an `app_call` to a private route and return the reply. Messages are at
+  most 32 KiB and rate-limited per connection. It makes no DHT writes.
+- It holds no keys and never sees plaintext: records are encrypted with the
+  media key, and sessions are encrypted end to end. It does see the browser's
+  address, which records and routes are used, message sizes and timing. It
+  keeps counters, not logs.
+- Its calls go out through a safety route, so the library node does not learn
+  the host's address. Through the library's private route, the host learns
+  only the route, not where the library is.
 
 ### Entry node (VPS)
 
-- A `veilid-server` configured to accept WebSocket connections and to terminate
-  TLS itself on a public port (not behind a reverse proxy: see Phase 0 results), so
-  HTTPS pages can reach it. It stores no records of its own beyond what Veilid
-  nodes normally hold.
+- A `veilid-server` that terminates secure WebSocket and TLS itself on a
+  public port (never behind a reverse proxy: see Phase 0 results), with a
+  signed bootstrap record of its own. It stores no records of its own beyond
+  what Veilid nodes normally hold.
+- **Now** it is the bridge's Veilid access. **Later** it is the browsers'
+  entry point. At Veilid 0.6.0, its browser-facing transport moves from
+  secure WebSocket (deprecated upstream) to WebTransport.
 - It must fit the VPS's memory; if it cannot, a different small host is used.
-- Whether it ends up as browser nodes' relay (carrying Veilid-path video) is
-  measured in phase 0; the TURN relay, if any, also lives here.
+- The TURN relay lives on the same host. Whether browsers will relay
+  Veilid-path video through the entry node is measured once they can run
+  Veilid.
 
 ### Fetcher node (Chromecast), through Tor *(Tor decided by the owner)*
 
@@ -281,8 +358,9 @@ probes running) or circuit failures rise.
 
 ### Several people
 
-- Each person has their own identity, directory record, and nodes. The website
-  and entry node are shared infrastructure and hold nothing per person.
+- Each person has their own identity, directory record, and nodes. The
+  website, bridge, entry node and TURN relay are shared infrastructure and
+  hold nothing per person.
 - No sharing between people in this version.
 
 ### Security and privacy
@@ -290,8 +368,9 @@ probes running) or circuit failures rise.
 - Media and index travel encrypted end to end (session key between the
   browser and the library node) inside Veilid's own encryption, or inside
   DTLS on WebRTC.
-- The VPS holds static files, the entry node, and optionally TURN; it never
-  holds keys, indexes, or media at rest.
+- The VPS holds the static files, the bridge, the entry node and the TURN
+  relay. It never holds keys, indexes, or media at rest. The bridge and the
+  TURN relay see addresses, message sizes and timing, never plaintext.
 - The library node's HTTP or debug interfaces, if any, bind to loopback only.
 - The passphrase never leaves the browser; the DHT holds only ciphertext.
 
@@ -303,16 +382,23 @@ probes running) or circuit failures rise.
    lifetime under steady load. Run between a home machine standing in for the
    library node and a remote browser-like node through the entry node.
    Output: a short report against video bitrates that sets the tiers and
-   switching thresholds. *Done 2026-11-17, except the browser path: see Phase 0
-   results.*
-1. **Library node and Veilid-path playback**, one person, signed in by pairing.
-2. **Passphrase sign-in and the directory record.**
-3. **WebRTC path** and the switching rule.
-4. **Fetcher node** on the Chromecast through Tor, handing off to the library
-   node.
-5. **Tor monitor** and the status page.
-6. **Several people**: hardening, entry-node limits.
-Later: RVAH TV add-on and a native Veilid adapter.
+   switching thresholds. *Done 2026-11-17. The browser path could not run,
+   which led to the 2026-11-18 revision: see Phase 0 results.*
+1. **Library node, bridge and WebRTC playback in the browser**, for one
+   person, signed in by pairing.
+2. **Passphrase sign-in and the directory record.** Browsers read the records
+   through the bridge; the owner tool writes the owner subkeys.
+3. **Fetcher node** on the Chromecast through Tor, handing off to the library
+   node over Veilid with phase 0's striped transfer.
+4. **Tor monitor** and the status page.
+5. **Several people**: hardening, and limits on the bridge, entry node and
+   TURN relay.
+
+Later:
+- Browsers on Veilid over WebTransport, with the switching rule, once the
+  conditions under Browser client hold.
+- The RVAH TV add-on and a native Veilid adapter (Veilid first, WebRTC when
+  needed).
 
 ## Phase 0 results
 
@@ -386,26 +472,50 @@ start and 35.7 in the control-timeout loop. A buffer of 10 seconds covers all bu
 those two; so prebuffer about 20 seconds before playback starts and keep at
 least 10 after, and fix the control timeout as above.
 
-**Browser path: not measured, and a blocker found.** Whether browser-bound video
-crosses the entry node, and what that costs it, is still open (the design continues
-to assume it does). A browser-like node (secure WebSocket only) could not become
-ready, so run 3 did not run. Two findings:
+**Browser path: could not run, and why.** A browser-like node (secure WebSocket
+only) could not become ready, so run 3 did not run. A real browser was then
+tried on 18 November. The findings:
 - The entry node must terminate WebSocket and TLS itself. Behind a reverse proxy,
   veilid-core classes every browser as a LocalNetwork peer, so the browser never
   gets public peers (it stayed at 3 live peers). Fixed on the server: with the
   entry node terminating wss itself the same client learned 40 to 46 peers.
 - It still did not become ready, even after 15 minutes. veilid-core wants about a
   quarter of its known peers to have answered it (read from the source, not
-  confirmed by counting), and a wss-only node can reach only the entry node. So a
-  browser node on an HTTPS page, through one wss entry node, may never be ready.
-  Open: more wss-terminating nodes, a different arrangement, or a veilid-core
-  change. This needs settling before phase 1 relies on the browser path.
-The owner's open question on bandwidth for the entry node stays open.
+  confirmed by counting), and a wss-only node can reach only the entry node.
+- **Real veilid-wasm in headless Chromium**, built from the same 0.5.8 source
+  with secure WebSocket enabled (the stock build leaves it out). From an HTTPS
+  page it never became ready in 10 minutes: the browser blocked every plain
+  `ws://` connection as mixed content, which left only the entry node.
+  Patching past each obstacle in turn showed three walls:
+  1. veilid-wasm rewrites a `wss://` address to the peer's IP, so the
+     certificate check fails;
+  2. confirming its own address needs at least four candidate nodes;
+  3. then comes the same `NeedsMoreTestedNodes` stall as the browser-like node.
+
+  From a plain-HTTP page (the control), it was ready in 7 to 9 seconds and
+  allocated a private route in 11 to 27, three times out of three. A stalled
+  HTTPS client also re-bootstraps against the entry node about 0.7 times a
+  second.
+- **Upstream.** veilid-wasm's own README lists running on HTTPS sites as not
+  implemented. Veilid deprecated secure WebSocket (issue 487) in favour of
+  WebTransport (issue 460). WebTransport was merged into the 0.6.0
+  pre-release branch on 2026-11-03, under the milestone "Release 0.6.0 -
+  WebTransport", and is not yet released. It connects browsers to nodes by IP,
+  using rolling self-signed certificates pinned by hash, which removes the
+  secure-WebSocket wall once the network runs it. The outbound relay the
+  README once planned is still open (issue 430).
+- **Decision (owner, 2026-11-18): WebRTC now, WebTransport later.** See
+  Browser client and Phases.
+
+The owner's open question on bandwidth now concerns the TURN relay (see Open:
+for the owner).
 
 ## Decided by the owner
 
 - Approach 3: Veilid first, WebRTC when Veilid cannot keep up.
-- The visitor's browser runs its own Veilid node.
+- Browsers: WebRTC now, Veilid over WebTransport later (2026-11-18). This
+  replaces "the visitor's browser runs its own Veilid node", which phase 0
+  showed is not possible on an HTTPS page today.
 - Sign-in with no account server.
 - Users are the owner and other people, each with their own machines.
 - The fetcher uses Tor for torrents, with no speed cap.
@@ -415,12 +525,13 @@ The owner's open question on bandwidth for the entry node stays open.
 
 ## Open: for the owner
 
-- **Who may use the shared website, entry node, and TURN relay:** anyone, or
-  only people the owner invites (an invite token the entry node and TURN
-  accept, without being an account).
-- **Bandwidth:** whether the VPS may carry Veilid-path video for everyone
-  (browser nodes very likely relay through the entry node), or a separate
-  relay host with its own transfer allowance is planned from the start.
+- **Who may use the shared website, bridge, entry node, and TURN relay:**
+  anyone, or only people the owner invites (an invite token the bridge, entry
+  node and TURN relay accept, without being an account).
+- **Bandwidth:** whether the VPS's TURN relay may carry video for everyone
+  when a direct WebRTC connection fails (and later, Veilid-path video for
+  browsers that relay through the entry node), or whether a separate relay
+  host with its own transfer allowance is planned from the start.
 
 ## Calls made in this design (open to change)
 
@@ -442,6 +553,16 @@ The owner's open question on bandwidth for the entry node stays open.
 - No per-person sharing in this version.
 - Reliability thresholds and the monitor's warning level as starting values,
   to be set from phase 0.
+- The bridge reaches Veilid through the entry node's client API. It only
+  reads DHT values and sends `app_call`s: no writes, no keys.
+- Until browsers run Veilid, the owner subkeys are written by an owner tool on
+  the owner's laptop, and browser full devices send signed authorizations and
+  revocations to the library node through the bridge.
+- Phases reordered: WebRTC playback in the browser comes first. The Veilid
+  path for playback arrives with the TV add-on and with browsers on
+  WebTransport.
+- The browser's WebRTC path starts from `shadow-peer`'s data channel and MSE
+  playback.
 
 ## Left to the builder
 
