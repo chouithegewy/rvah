@@ -230,9 +230,10 @@ A Rust daemon, Linux first:
 
 ### Entry node (VPS)
 
-- A `veilid-server` configured to accept WebSocket connections, behind nginx
-  with TLS at `wss://<website host>/veilid`, so HTTPS pages can reach it. It
-  stores no records of its own beyond what Veilid nodes normally hold.
+- A `veilid-server` configured to accept WebSocket connections and to terminate
+  TLS itself on a public port (not behind a reverse proxy: see Phase 0 results), so
+  HTTPS pages can reach it. It stores no records of its own beyond what Veilid
+  nodes normally hold.
 - It must fit the VPS's memory; if it cannot, a different small host is used.
 - Whether it ends up as browser nodes' relay (carrying Veilid-path video) is
   measured in phase 0; the TURN relay, if any, also lives here.
@@ -385,13 +386,21 @@ start and 35.7 in the control-timeout loop. A buffer of 10 seconds covers all bu
 those two; so prebuffer about 20 seconds before playback starts and keep at
 least 10 after, and fix the control timeout as above.
 
-**Browser path: not measured.** Whether browser-bound video crosses the entry
-node, and what that costs it, is still open (the design continues to assume it
-does). The entry node's DNS bootstrap record is published and signed, but the
-browser-like client has to trust the record's signing key before it can join, and
-that needs a new `--bootstrap-key` option in `veilid-vc`, a separate follow-up.
-Run 3 follows it, with the same sweep at stripe 1 and stripe 5. The owner's open
-question on bandwidth for the entry node stays open until then.
+**Browser path: not measured, and a blocker found.** Whether browser-bound video
+crosses the entry node, and what that costs it, is still open (the design continues
+to assume it does). A browser-like node (secure WebSocket only) could not become
+ready, so run 3 did not run. Two findings:
+- The entry node must terminate WebSocket and TLS itself. Behind a reverse proxy,
+  veilid-core classes every browser as a LocalNetwork peer, so the browser never
+  gets public peers (it stayed at 3 live peers). Fixed on the server: with the
+  entry node terminating wss itself the same client learned 40 to 46 peers.
+- It still did not become ready, even after 15 minutes. veilid-core wants about a
+  quarter of its known peers to have answered it (read from the source, not
+  confirmed by counting), and a wss-only node can reach only the entry node. So a
+  browser node on an HTTPS page, through one wss entry node, may never be ready.
+  Open: more wss-terminating nodes, a different arrangement, or a veilid-core
+  change. This needs settling before phase 1 relies on the browser path.
+The owner's open question on bandwidth for the entry node stays open.
 
 ## Decided by the owner
 
