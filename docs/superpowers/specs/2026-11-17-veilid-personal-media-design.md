@@ -66,8 +66,9 @@ addresses private from the network.
 
 - **Veilid messages.** `app_message` and `app_call` carry at most 32,768 bytes
   and cross the sender's safety route and the receiver's private route.
-  Throughput through private routes is unmeasured; it decides how much
-  re-encoding is needed and how often the WebRTC path is used.
+  Throughput through private routes was measured in phase 0 (see Phase 0
+  results): far above the video tiers, so re-encoding and the WebRTC path are
+  decided by the home uplink and by route failures, not by Veilid's speed.
 - **Browser nodes.** A browser node only connects out over WebSocket and cannot
   accept connections. It needs a `wss://` entry node, and traffic to it is
   relayed. If the entry node is its relay, Veilid-path video crosses that node.
@@ -209,8 +210,8 @@ A Rust daemon, Linux first:
   window, delivered throughput is at least 1.25 times the tier's bitrate, no
   segment arrives later than its playback deadline, and fewer than 2% of
   chunks need repair; it drops a tier, then switches to WebRTC, when that fails
-  for two consecutive windows. These thresholds are starting values to be set
-  from the speed test (phase 0).
+  for two consecutive windows. These thresholds were starting values; phase 0
+  kept them (see Phase 0 results).
 - **Route death** is normal: the sender fails over to a spare route from the
   rendezvous pool without stopping playback; a stall longer than the buffer
   counts against the Veilid path.
@@ -301,7 +302,8 @@ probes running) or circuit failures rise.
    lifetime under steady load. Run between a home machine standing in for the
    library node and a remote browser-like node through the entry node.
    Output: a short report against video bitrates that sets the tiers and
-   switching thresholds.
+   switching thresholds. *Done 2026-11-17, except the browser path: see Phase 0
+   results.*
 1. **Library node and Veilid-path playback**, one person, signed in by pairing.
 2. **Passphrase sign-in and the directory record.**
 3. **WebRTC path** and the switching rule.
@@ -310,6 +312,72 @@ probes running) or circuit failures rise.
 5. **Tor monitor** and the status page.
 6. **Several people**: hardening, entry-node limits.
 Later: RVAH TV add-on and a native Veilid adapter.
+
+## Phase 0 results
+
+Measured on 17 November 2026 with `veilid-vc` (its `docs/speed-report.md` has
+the method, every table and the CSVs under `measurements/2026-11-17/`). A native
+sender standing in for the library node and a native receiver standing in for the
+browser, as two Veilid nodes on one machine, on the public network, so every chunk
+crossed the internet through relay nodes (default routing: a one-hop safety route,
+the node's default private routes). Each configuration was measured once, minutes
+apart. **The browser path was not measured** (see below).
+
+**Measured ceilings.**
+- One private route delivered about 20 Mbit/s with 0.3% first-pass loss and about
+  40 Mbit/s at best (1.1% loss when offered 50); offered 75 it collapsed (35%
+  loss).
+- Five routes striped delivered 41 Mbit/s with 0.3% loss and 55 Mbit/s with 0.4%
+  loss; no loss-based ceiling was found up to 75 offered, and at 32,000-byte
+  chunks a 112 Mbit/s offer lost 0.1% (the harness's step size ran out first).
+  Stripes of 3 and 8 reached about 51 Mbit/s at 75 offered.
+- That is four to five times the 10 Mbit/s that the 8 Mbit/s tier needs with its
+  1.25 margin, so Veilid's speed is not what limits the tiers; the library node's
+  home uplink will be. Chunk size between 16,384 and 32,000 bytes made no
+  difference.
+- A 31-minute hold at 11.3 Mbit/s over five routes delivered 10.9 Mbit/s in every
+  step (at least 1.06 times the 8 Mbit/s tier's 10 Mbit/s), with 0.03% of chunks
+  needing repair.
+- Route death is the cost. A single route under load failed about every 3
+  minutes; stripes of three to eight, every 4 to 10 minutes (the hold: every 10).
+  At stripe 1 a failure stalls delivery for about 1 to 3.5 seconds; at stripe 5
+  and 8, 0.5 to 2.5 seconds with the other routes carrying on. The worst stall was
+  38 seconds, a status call timing out five times in a row.
+
+**Recommended tiers and stripe count.**
+- Keep the three tiers (1.5, 4 and 8 Mbit/s). All three met the throughput and
+  repair clauses of the rule at stripe 5 and at stripe 8, and at stripe 1 up to
+  about 22 Mbit/s offered. A fourth, higher tier is not ruled out by Veilid (20
+  Mbit/s went through with under 0.5% loss) but is not added: the home uplink and
+  the entry node's load are unmeasured.
+- Stripe across **5 routes from a published pool of 8**. Stripe 1 carries the
+  throughput but stalls on every death; stripes 3 and 8 each had loss episodes
+  that stripe 5 did not (cause unknown, and one sample each, so not a controlled
+  comparison).
+- The library node must keep the pool fresh. Three spares lasted 13 to 17 minutes
+  at the failure rates seen, so the player re-reads the directory record when the
+  spares fall to one, not when they run out.
+- Control calls should not wait for five timeouts: replace the control route on
+  the first timeout, or ask on two routes.
+
+**Thresholds.** No number changed: 1.25 times the tier's bitrate, a 30-second
+window, under 2% of chunks repaired, two consecutive failed windows. One caution
+and one gap. The repair share is noisy in a small window: 30 seconds at 1.5
+Mbit/s is about 170 chunks, so 2% is three chunks, and fresh routes lost up to 23
+chunks in a session's first step; count repairs over at least 500 chunks
+(merge windows at the low tiers) and do not fail a tier on a session's first
+window alone. The deadline clause is not decided by this data: a sweep has no
+playback clock. The stalls seen (at most 2.5 seconds per failure with five
+routes, once 38) say that a player buffer of 10 seconds absorbs all but the worst
+case, so start with a buffer of at least 10 seconds.
+
+**Browser path: not measured.** Whether browser-bound video crosses the entry
+node, and what that costs it, is still open (the design continues to assume it
+does). The entry node's DNS bootstrap record is published and signed, but the
+browser-like client has to trust the record's signing key before it can join, and
+that needs a new `--bootstrap-key` option in `veilid-vc`, a separate follow-up.
+Run 3 follows it, with the same sweep at stripe 1 and stripe 5. The owner's open
+question on bandwidth for the entry node stays open until then.
 
 ## Decided by the owner
 
