@@ -416,7 +416,8 @@ apart. **The browser path was not measured** (see below).
   loss).
 - Five routes striped delivered 41 Mbit/s with 0.3% loss and 55 Mbit/s with 0.4%
   loss; no loss-based ceiling was found up to 75 offered, and at 32,000-byte
-  chunks a 112 Mbit/s offer lost 0.1% (the harness's step size ran out first).
+  chunks a 112 Mbit/s offer lost 0.1% and delivered 57.8 (the shortfall is not
+  shown to be the path).
   Stripes of 3 and 8 reached about 51 Mbit/s at 75 offered.
 - That is four to five times the 10 Mbit/s that the 8 Mbit/s tier needs with its
   1.25 margin, so Veilid's speed is not what limits the tiers; the library node's
@@ -443,15 +444,16 @@ apart. **The browser path was not measured** (see below).
   lost 2.7% and 3.2% of chunks on the first pass and delivered under the 1.875
   needed, and stripe 8 met the rule only from 2.9 Mbit/s offered upward (cause
   not known). A fourth, higher tier is not ruled out by Veilid (20
-  Mbit/s went through with under 0.5% loss) but is not added: the home uplink and
-  the entry node's load are unmeasured.
+  Mbit/s went through with under 0.5% loss at stripes 1, 3 and 5) but is not
+  added: the home uplink and the entry node's load are unmeasured.
 - Stripe across **5 routes from a published pool of 8**. Stripe 1 carries the
-  throughput but a death interrupts delivery (1 to 3.5 seconds) with no other
-  route to carry on. Stripes 3 and 8 had longer loss episodes than stripe 5 (loss
-  over 2% in eight steps up to 4.4 Mbit/s offered for stripe 3, five steps for
-  stripe 8); stripe 5 had a shorter one (its first two steps, 19.5% and 2.8%, the
-  first taking 79 seconds with three repair passes) and none after 0.6 Mbit/s.
-  Cause unknown, and one sample each, so not a controlled comparison.
+  throughput but a death adds 1 to 3.5 seconds to a step (extra step time, not a
+  measured stall) with no other route to carry on. Stripes 3 and 8 had longer
+  loss episodes than stripe 5 (loss over 2% in eight steps up to 4.4 Mbit/s
+  offered for stripe 3, five steps for stripe 8); stripe 5 had a shorter one
+  (its first two steps, 19.5% and 2.8%, the first taking 79 seconds with three
+  repair passes) and none after 0.6 Mbit/s. Cause unknown, and one sample each,
+  so not a controlled comparison.
 - The library node must keep the pool fresh. Three spares lasted 13 to 17 minutes
   at the failure rates seen, so the player re-reads the directory record when the
   spares fall to one, not when they run out.
@@ -461,7 +463,8 @@ apart. **The browser path was not measured** (see below).
 **Thresholds.** No number changed: 1.25 times the tier's bitrate, a 30-second
 window, under 2% of chunks repaired, two consecutive failed windows. One caution
 and one gap. The repair share is noisy in a small window: 30 seconds at 1.5
-Mbit/s is about 170 chunks, so 2% is three chunks, and fresh routes lost up to 23
+Mbit/s is about 343 chunks at the 16,384 bytes measured (about 176 at 32,000), so
+2% is seven chunks (three to four at 32,000), and fresh routes lost up to 23
 chunks in a session's first step; count repairs over at least 500 chunks
 (merge windows at the low tiers) and do not fail a tier on a session's first
 window alone. The deadline clause is not decided by this data: a sweep has no
@@ -482,10 +485,11 @@ tried on 18 November. The findings:
 - It still did not become ready, even after 15 minutes. veilid-core wants about a
   quarter of its known peers to have answered it (read from the source, not
   confirmed by counting), and a wss-only node can reach only the entry node.
-- **Real veilid-wasm in headless Chromium**, built from the same 0.5.8 source
-  with secure WebSocket enabled (the stock build leaves it out). From an HTTPS
-  page it never became ready in 10 minutes: the browser blocked every plain
-  `ws://` connection as mixed content, which left only the entry node.
+- **Real veilid-wasm in headless Chromium**, built from the veilid 0.5.8 source
+  with secure WebSocket enabled (the stock build leaves it out). The speed test
+  above used veilid-core 0.5.7. From an HTTPS page it never became ready in 10
+  minutes: the browser blocked every plain `ws://` connection as mixed content,
+  which left only the entry node.
   Patching past each obstacle in turn showed three walls:
   1. veilid-wasm rewrites a `wss://` address to the peer's IP, so the
      certificate check fails;
