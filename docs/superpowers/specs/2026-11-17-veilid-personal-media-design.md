@@ -298,7 +298,8 @@ client). Native clients use both paths, with the switching rule.
     the VPS's CPU and transfer allowance.
   - The stock entry node forwards only over connections it already has open to
     other nodes. That is enough today, but depends on which nodes it is
-    connected to.
+    connected to. A patched entry node fixes this (tested; see Phase 0
+    results), at the price of maintaining a patched veilid-server too.
 
   Privacy holds: routes are still built across the public network, so the
   entry node sees encrypted traffic, not where it goes. This path would
@@ -562,6 +563,20 @@ tried on 18 November. The findings:
     that would is unused). So it forwards only over connections it already
     holds; nodes it has no connection to stay out of reach (about 14 of 43 in
     one run).
+  - **Relay allow-list fix (tested the same day on a temporary second
+    veilid-server on the VPS, since removed).** The relay allow-lists a client
+    whose signed node info names it as the client's outbound relay:
+    - Allow-listing alone made things worse. The stock relay then looks up
+      unknown nodes inline, a DHT search of about 9 seconds (up to 17), which
+      stalls the browser's connection: 7 of 18 route allocations, 30% loss.
+    - With the lookup moved off that path, it is solid. Measured side by side
+      with the stock relay:
+      - routes 18 of 18 (stock 19 of 19), at the same speed;
+      - 43 → 71 nodes answering (stock 31 → 58);
+      - 222 of 235 sends to nodes the relay had no connection to were
+        delivered.
+    - A safe version needs an opt-in, a cap on clients and rate limits, since
+      any node can name itself our client.
 
   This adds the own-relay path under Browser client as a possibility. It does
   not change phase 1.
