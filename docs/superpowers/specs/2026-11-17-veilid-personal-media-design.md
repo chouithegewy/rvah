@@ -279,6 +279,31 @@ client). Native clients use both paths, with the switching rule.
 
   From then on the browser follows approach 3 (Veilid first, WebRTC when
   needed), and the bridge is kept only as a fallback.
+- **Possible sooner: Veilid in the browser through our own relay** *(not
+  decided; tested 2026-11-19, see Phase 0 results)*. The browser runs its own
+  Veilid node on secure WebSocket and sends everything through the entry node
+  as its outbound relay. That gets past the `NeedsMoreTestedNodes` stall
+  without waiting for 0.6.0. It needs:
+  1. A patched veilid-wasm build, about 70 lines over three changes:
+     - keep the hostname in `wss://` addresses;
+     - implement the outbound-relay choice (`get_outbound_relay_peer`, a stub
+       upstream);
+     - let reachability pings go through the outbound relay.
+  2. The browser set to `ws.connect=false` and IPv4 only.
+  3. A Veilid build that includes secure WebSocket support.
+
+  What it costs:
+  - We maintain a patched build until upstream takes the change.
+  - Every browser's Veilid traffic passes through the entry node, so it uses
+    the VPS's CPU and transfer allowance.
+  - The stock entry node forwards only over connections it already has open to
+    other nodes. That is enough today, but depends on which nodes it is
+    connected to.
+
+  Privacy holds: routes are still built across the public network, so the
+  entry node sees encrypted traffic, not where it goes. This path would
+  replace the bridge for browsers that run it. Upstreaming the change, as a
+  merge request to Veilid, is the way to stop maintaining it.
 
 ### Bridge (website host) *(call)*
 
@@ -310,6 +335,8 @@ Veilid.
 - **Now** it is the bridge's Veilid access. **Later** it is the browsers'
   entry point. At Veilid 0.6.0, its browser-facing transport moves from
   secure WebSocket (deprecated upstream) to WebTransport.
+- If browsers take the own-relay path (see Browser client), the entry node is
+  also their outbound relay and carries all of their Veilid traffic.
 - It must fit the VPS's memory; if it cannot, a different small host is used.
 - The TURN relay lives on the same host. Whether browsers will relay
   Veilid-path video through the entry node is measured once they can run
@@ -396,7 +423,8 @@ probes running) or circuit failures rise.
 
 Later:
 - Browsers on Veilid over WebTransport, with the switching rule, once the
-  conditions under Browser client hold.
+  conditions under Browser client hold. Or sooner, through our own relay
+  (patched veilid-wasm, see Browser client), if the owner chooses it.
 - The RVAH TV add-on and a native Veilid adapter (Veilid first, WebRTC when
   needed).
 
@@ -510,6 +538,33 @@ tried on 18 November. The findings:
   README once planned is still open (issue 430).
 - **Decision (owner, 2026-11-18): WebRTC now, WebTransport later.** See
   Browser client and Phases.
+- **Outbound relay test (2026-11-19).** The outbound relay turned out to be
+  mostly built in veilid-core already. Only the function that chooses the
+  relay is a stub, on every upstream branch including 0.6.0-pre. A throwaway
+  patched veilid-wasm (about 70 lines) made the entry node the browser's
+  outbound relay. It was tested in headless Chromium on an HTTPS page, with
+  real certificate checks, on the public network, through the stock entry
+  node:
+  - Relay plus hostname fix alone: not ready. The relay was in place, but the
+    browser only checked nodes it could reach directly, so 1 node answered
+    against the 9 needed.
+  - With the third change, so those checks go through the relay: **ready in
+    about 5 seconds, private route in 10 to 15.**
+  - Two browser tabs messaging over each other's private routes for 10
+    minutes: 115 of 115 calls answered, median round trip about 175 ms;
+    57–58 of 58 messages arrived each way.
+  - Each browser held 1 to 2 connections to the entry node, with no reconnect
+    storm and no certificate errors. Plain HTTP still works with the patch.
+  - Both address families: not ready. IPv4 only is still required.
+  - Stock nodes worked with the patched browsers unchanged. The wire format
+    already supports outbound relays.
+  - The stock entry node never puts clients on its relay allow list (the code
+    that would is unused). So it forwards only over connections it already
+    holds; nodes it has no connection to stay out of reach (about 14 of 43 in
+    one run).
+
+  This adds the own-relay path under Browser client as a possibility. It does
+  not change phase 1.
 
 The owner's open question on bandwidth now concerns the TURN relay (see Open:
 for the owner).
@@ -519,7 +574,8 @@ for the owner).
 - Approach 3: Veilid first, WebRTC when Veilid cannot keep up.
 - Browsers: WebRTC now, Veilid over WebTransport later (2026-11-18). This
   replaces "the visitor's browser runs its own Veilid node", which phase 0
-  showed is not possible on an HTTPS page today.
+  showed is not possible with stock Veilid on an HTTPS page today. A patched
+  build, using our own relay, is possible: see Open.
 - Sign-in with no account server.
 - Users are the owner and other people, each with their own machines.
 - The fetcher uses Tor for torrents, with no speed cap.
@@ -529,6 +585,9 @@ for the owner).
 
 ## Open: for the owner
 
+- **Browsers on Veilid through our own relay:** take the patched path (see
+  Browser client) before 0.6.0, and offer the change upstream, or wait for
+  WebTransport. Either way, phase 1 is unchanged.
 - **Who may use the shared website, bridge, entry node, and TURN relay:**
   anyone, or only people the owner invites (an invite token the bridge, entry
   node and TURN relay accept, without being an account).
