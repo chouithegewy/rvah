@@ -202,7 +202,8 @@ impl SubtitleTrack {
 pub struct PlayableSource {
     pub url: String,
     pub protocol: Protocol,
-    /// Request headers; the host permits only user-agent/referer (FR-063).
+    /// Request headers; the host permits only user-agent/referer (FR-063),
+    /// or, for a web source, only the cookie its page is opened with.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -51,6 +51,14 @@ fun navigationAllowed(sourceUrl: String, targetUrl: String, isMainFrame: Boolean
     return webHost(targetUrl) == source
 }
 
+/**
+ * The cookies in a web source's `Cookie` header, one `name=value` each, for
+ * the web player to set on the page's address before it loads. Pieces with
+ * no name, or with a `;`-less attribute's worth of nothing, are dropped.
+ */
+fun cookiePairs(header: String?): List<String> =
+    header.orEmpty().split(';').map { it.trim() }.filter { it.substringBefore('=', "").isNotBlank() }
+
 /** Whether a filter list last written at [lastModifiedMs] (0: never) is due again. */
 fun listsStale(lastModifiedMs: Long, nowMs: Long): Boolean =
     lastModifiedMs == 0L || nowMs - lastModifiedMs >= LIST_MAX_AGE_MS

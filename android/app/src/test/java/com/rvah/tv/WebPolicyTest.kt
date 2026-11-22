@@ -21,6 +21,12 @@ class WebPolicyTest {
         assertEquals("other", requestType("https://b.example/i", false, null))
     }
 
+    @Test fun cookieHeaderSplitsIntoPairs() {
+        assertEquals(listOf("seen=1", "lang=en"), cookiePairs(" seen=1;lang=en ; ;=x;flag"))
+        assertEquals(listOf("empty="), cookiePairs("empty="))
+        assertEquals(emptyList<String>(), cookiePairs(null))
+    }
+
     @Test fun neverBlockedMatchesHostAndSubdomains() {
         val list = listOf("cdn.example.net")
         assertTrue(neverBlocked("cdn.example.net", list))
