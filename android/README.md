@@ -66,6 +66,12 @@ play/pause button has focus first; media keys (play/pause, fast-forward,
 rewind) work regardless of focus; Back stops playback and returns to the
 catalog.
 
+A web source (an add-on's page, opened in the web player) shows only its
+video, filling the screen with the sound on, in nested embed frames too. OK
+or Play/Pause pauses and resumes; Back leaves. A player that waits for a
+click on its own poster or play button is started for you. The page may come
+with a cookie from its add-on, set for that page's address before it loads.
+
 Home keeps discovery lightweight: search is at the top, then two columns of
 Trending & popular, Recently added, Genres, Trakt, Downloads, and any remaining
 collections. Opening one loads a poster grid; moving focus updates its synopsis
@@ -145,6 +151,11 @@ Kotlin side: `./gradlew :app:testDebugUnitTest` runs the JVM tests;
 (`connectedDebugAndroidTest`), since `MediaItem` uses `android.net.Uri`.
 First-frame rendering, D-pad focus, hardware decode, and audio sync still
 need a physical Android TV smoke test.
+
+`node --test android/test/web-player.test.mjs` checks the web player's
+video-only presentation in Chrome (sound, nested cross-origin frames,
+replacement videos, players behind a poster) with local synthetic media; set
+`CHROME_BIN` if Chrome is not on `PATH` as `google-chrome`.
 
 Browse and search grids include a "More" tile while the add-on reports another
 page. Loaded pages survive a trip to the player or into a subdirectory, and

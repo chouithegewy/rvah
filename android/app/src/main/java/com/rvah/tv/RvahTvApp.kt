@@ -792,7 +792,8 @@ private fun PlayerScreen(
     web?.let { page ->
         // However the web player is left, its session ends with it.
         DisposableEffect(page.sessionId) { onDispose { owner.endWebSession(page.sessionId) } }
-        WebPlayerScreen(page.url, page.neverBlock, onExit)
+        val cookies = cookiePairs(page.headers.firstOrNull { it.name.equals("Cookie", ignoreCase = true) }?.value)
+        WebPlayerScreen(page.url, page.neverBlock, cookies, onExit)
         return
     }
     val ui = owner.ui

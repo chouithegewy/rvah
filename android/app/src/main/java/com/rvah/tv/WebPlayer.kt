@@ -43,6 +43,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.withTimeoutOrNull
@@ -55,11 +57,13 @@ private const val BLOCKER_WAIT_MS = 5_000L
  * A web source, full screen: the page at [url] and nothing else. It cannot
  * open windows or leave its host, ads and trackers are dropped (except hosts
  * in [neverBlock]), OK taps the middle of the page (most embedded players
- * start on a click), and Back leaves.
+ * start on a click), and Back leaves. Only the page's video is shown, filling
+ * the screen with its sound on, in every embed frame too. [cookies]
+ * (`name=value` each) are set for the page's address before it loads.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-internal fun WebPlayerScreen(url: String, neverBlock: List<String>, onExit: () -> Unit) {
+internal fun WebPlayerScreen(url: String, neverBlock: List<String>, cookies: List<String>, onExit: () -> Unit) {
     BackHandler(onBack = onExit)
     val context = LocalContext.current
     val view = LocalView.current
@@ -98,7 +102,13 @@ internal fun WebPlayerScreen(url: String, neverBlock: List<String>, onExit: () -
                     player.web.webViewClient = lockedClient(url, neverBlock, blocker) { failed = true }
                 }
             },
-            update = { player -> if (ready && player.web.url == null) player.web.loadUrl(url) },
+            update = { player ->
+                if (ready && player.web.url == null) {
+                    val jar = CookieManager.getInstance()
+                    cookies.forEach { jar.setCookie(url, it) }
+                    player.web.loadUrl(url)
+                }
+            },
             modifier = Modifier.fillMaxSize().focusRequester(focus),
         )
     }
@@ -177,6 +187,13 @@ private class WebPlayerFrame(context: Context, private val onExit: () -> Unit) :
             allowContentAccess = false
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+        // Before any page script runs, in every frame: show only the video,
+        // with sound. It gives the page no bridge into the app. A WebView too
+        // old for it shows pages as they are.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            val presentation = context.assets.open("web-player.js").bufferedReader().use { it.readText() }
+            WebViewCompat.addDocumentStartJavaScript(web, presentation, setOf("*"))
+        }
         web.setDownloadListener { _, _, _, _, _ -> }
         web.webChromeClient = object : WebChromeClient() {
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {

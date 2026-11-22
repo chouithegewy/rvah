@@ -58,6 +58,12 @@ fn is_host_name(entry: &str) -> bool {
 
 const ALLOWED_HEADERS: [&str; 2] = ["user-agent", "referer"];
 
+/// The one header a web source may carry: cookies the web player sets for
+/// the page's own address before it loads (a site's "already seen" flag,
+/// say). The page is the add-on's choice already; this gives it no reach
+/// beyond that page's site.
+const WEB_HEADER: &str = "cookie";
+
 /// Accept only absolute http(s) URLs with a host. Everything a native player
 /// could otherwise open (bare paths, `file:`, ffmpeg/mpv pseudo-protocols
 /// such as `edl://` or `lavf://`) is refused; bare paths and drive letters
@@ -95,8 +101,8 @@ pub fn validate_source_opts(
 ///
 /// Allows http/https/HLS always; DASH only when the backend declares support;
 /// web pages only on a host with a web player, over https and with no
-/// headers; file/local paths never (TC-PLY-003/004/005). Header policy:
-/// only `User-Agent` and `Referer` may accompany a source (FR-063).
+/// header but `Cookie`; file/local paths never (TC-PLY-003/004/005). Header
+/// policy: only `User-Agent` and `Referer` may accompany a video (FR-063).
 pub fn validate_source_with(
     source: &PlayableSource,
     now_unix: u64,
@@ -123,7 +129,11 @@ pub fn validate_source_with(
             {
                 return Err(SourceRejection::UnsupportedProtocol("web over http".into()));
             }
-            if let Some(header) = source.headers.keys().next() {
+            if let Some(header) = source
+                .headers
+                .keys()
+                .find(|header| !header.eq_ignore_ascii_case(WEB_HEADER))
+            {
                 return Err(SourceRejection::ForbiddenHeader(header.clone()));
             }
         }
@@ -153,8 +163,9 @@ pub fn validate_source_with(
             return Err(SourceRejection::Expired);
         }
     }
+    let web = source.protocol == Protocol::Web;
     for (header, value) in &source.headers {
-        if !ALLOWED_HEADERS.contains(&header.to_ascii_lowercase().as_str()) {
+        if !web && !ALLOWED_HEADERS.contains(&header.to_ascii_lowercase().as_str()) {
             return Err(SourceRejection::ForbiddenHeader(header.clone()));
         }
         if value.chars().any(char::is_control) {
@@ -212,12 +223,32 @@ mod tests {
     }
 
     #[test]
-    fn web_must_be_https_and_headerless() {
+    fn web_must_be_https_with_no_header_but_a_cookie() {
         assert!(validate_source_with(&web("http://ex.com/p"), 0, WEB).is_err());
+        for header in ["Referer", "User-Agent", "Authorization"] {
+            let mut s = web("https://ex.com/p");
+            s.headers.insert(header.into(), "x".into());
+            assert!(
+                matches!(
+                    validate_source_with(&s, 0, WEB),
+                    Err(SourceRejection::ForbiddenHeader(_))
+                ),
+                "{header}"
+            );
+        }
         let mut s = web("https://ex.com/p");
-        s.headers.insert("Referer".into(), "https://ex.com".into());
+        s.headers.insert("Cookie".into(), "seen=1; lang=en".into());
+        assert!(validate_source_with(&s, 0, WEB).is_ok());
+        s.headers.insert("Cookie".into(), "seen=1\r\nX: y".into());
         assert!(matches!(
             validate_source_with(&s, 0, WEB),
+            Err(SourceRejection::InvalidHeaderValue(_))
+        ));
+        // A cookie is for the web player's page only, never a video request.
+        let mut hls = source(Protocol::Hls, "https://ex.com/v.m3u8");
+        hls.headers.insert("Cookie".into(), "seen=1".into());
+        assert!(matches!(
+            validate_source_with(&hls, 0, WEB),
             Err(SourceRejection::ForbiddenHeader(_))
         ));
     }
