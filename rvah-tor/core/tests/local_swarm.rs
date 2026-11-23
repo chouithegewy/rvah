@@ -9,6 +9,13 @@ use rvah_tor::{DeadReason, Engine, PrepareError, Stage, State, StreamId};
 
 const WAIT: Duration = Duration::from_secs(30);
 
+/// The retry ladder at 2 %: swaps after 0.3, 0.6 and 1.2 s without new
+/// bytes, death 2.4 s after the last.
+const FAST_LADDER: f64 = 0.02;
+
+/// An info hash nobody seeds.
+const UNSEEDED: &str = "0123456789abcdef0123456789abcdef01234567";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bare_hash_becomes_ready_from_a_local_seeder() {
     let swarm = support::Swarm::new(64 << 20).await;
@@ -51,6 +58,13 @@ async fn a_torrent_with_no_video_is_dead_no_video() {
     assert_eq!(st.stage, None);
     assert_eq!(st.file_name, None);
     assert_eq!(st.cache_cap_bytes, 0);
+    assert_eq!(st.swaps, 0);
+
+    // A dead stream leaves nothing behind, and stays readable until stopped.
+    support::wait_until_gone(&swarm.tmp("cache").join(&id.0), WAIT).await;
+    assert_eq!(engine.status(&id).unwrap().state, State::Dead);
+    engine.stop(&id);
+    assert_eq!(engine.status(&id), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -263,4 +277,97 @@ async fn stop_and_re_prepare_of_one_hash_cannot_cross() {
         let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
         assert_eq!(st.state, State::Ready, "round {round}: {st:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_seeder_is_dead_no_metadata_after_three_swaps() {
+    let silent = support::SilentPeer::start().await;
+    let transport = support::LoopbackTransport::naming(vec![silent.addr()]);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let engine = Engine::with_ladder_scale(transport.clone(), cache.clone(), None, FAST_LADDER)
+        .await
+        .unwrap();
+    let id = engine
+        .prepare(support::request_for(UNSEEDED))
+        .await
+        .unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state == State::Dead, WAIT).await;
+    assert_eq!(st.dead_reason, Some(DeadReason::NoMetadata), "{st:?}");
+    assert_eq!(st.swaps, 3);
+    assert_eq!(transport.swap_count(), 3);
+    // Each attempt reached the peer again on the new group.
+    assert!(silent.accepted() >= 4, "{}", silent.accepted());
+    support::wait_until_gone(&cache.join(&id.0), WAIT).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_peers_is_dead_no_peers() {
+    let transport = support::LoopbackTransport::naming(Vec::new());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::with_ladder_scale(
+        transport.clone(),
+        dir.path().join("cache"),
+        None,
+        FAST_LADDER,
+    )
+    .await
+    .unwrap();
+    let id = engine
+        .prepare(support::request_for(UNSEEDED))
+        .await
+        .unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state == State::Dead, WAIT).await;
+    assert_eq!(st.dead_reason, Some(DeadReason::NoPeers), "{st:?}");
+    assert_eq!((st.swaps, st.peers_found), (3, 0));
+    assert_eq!(transport.swap_count(), 3);
+    // The tracker was asked again after every swap.
+    assert!(transport.fetches.load(Ordering::SeqCst) >= 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_swap_rescues_a_start_on_a_bad_group() {
+    let swarm = support::Swarm::new(16 << 20).await;
+    let transport = support::LoopbackTransport::refusing_until_swaps(swarm.seeder_addr(), 1);
+    // 10 %: the first swap after 1.5 s, the next 1.5 s after it.
+    let engine = Engine::with_ladder_scale(transport.clone(), swarm.tmp("cache"), None, 0.1)
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Ready, "{st:?}");
+    assert_eq!(st.swaps, 1);
+    assert_eq!(transport.swap_count(), 1);
+    assert_eq!(st.peers_found, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_stream_that_stops_receiving_dies_stalled() {
+    let swarm = support::Swarm::new(64 << 20).await;
+    // Everything goes silent after 40 MiB: past the 4 MiB the stream needs
+    // to be ready, short of the whole file.
+    let transport = support::LoopbackTransport::cut_after(swarm.seeder_addr(), 40 << 20);
+    let cache = swarm.tmp("cache");
+    let engine = Engine::with_ladder_scale(transport.clone(), cache.clone(), None, 0.05)
+        .await
+        .unwrap();
+    let mut req = swarm.request();
+    // 64 MiB over 160 s: 10 s of playback is 4 MiB.
+    req.runtime_s = Some(160);
+    let id = engine.prepare(req).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Ready, "{st:?}");
+
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Ready, WAIT).await;
+    assert_eq!(st.state, State::Dead, "{st:?}");
+    assert_eq!(st.dead_reason, Some(DeadReason::Stalled));
+    assert!(st.swaps >= 3, "{st:?}");
+    assert_eq!(transport.swap_count(), st.swaps as usize);
+    assert_eq!(st.file_name, None);
+    // Its torrent and folder go; the status stays until stop.
+    support::wait_until_gone(&cache.join(&id.0), WAIT).await;
+    assert!(!support::has_files(&cache));
+    assert_eq!(engine.status(&id).unwrap().state, State::Dead);
+    engine.stop(&id);
+    assert_eq!(engine.status(&id), None);
 }

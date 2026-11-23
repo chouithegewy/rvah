@@ -28,7 +28,13 @@ serde_json = "1.0.154"
 sha2 = "0.10.9"
 getrandom = "0.3.4"
 
+[features]
+# Hidden constructors for this crate's own integration tests: a shortened
+# retry ladder. Never enabled by the app.
+test-support = []
+
 [dev-dependencies]
+rvah-tor = { path = ".", features = ["test-support"] }
 tempfile = "3.27.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net"] }

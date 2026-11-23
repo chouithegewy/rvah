@@ -10,21 +10,26 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ConnectionOptions, ManagedTorrent, PeerConnectionOptions,
-    PeerConnector, Session, SessionOptions, TrackerFetch, generate_azereus_style,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ManagedTorrent,
+    PeerConnectionOptions, PeerConnector, Session, SessionOptions, TrackerFetch,
+    generate_azereus_style,
 };
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
+use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::api::{DeadReason, PrepareError, PrepareRequest, Stage, State, StreamId, StreamStatus};
 use crate::peer_book::{InfoHash, PeerBook};
 use crate::pick::pick_file;
+use crate::retry::{Action, Retry};
 use crate::trackers;
 
 /// How the engine reaches the outside; tests supply a loopback implementation.
@@ -87,6 +92,8 @@ pub struct Engine {
     cleanups: Mutex<HashMap<StreamId, JoinHandle<()>>>,
     peers: PeerBook,
     runtime: tokio::runtime::Handle,
+    /// Multiplies every wait of the retry ladder; 1 outside tests.
+    ladder_scale: f64,
 }
 
 /// What a stream asked for, and where it is.
@@ -96,6 +103,8 @@ struct Stream {
     episode: Option<u32>,
     runtime_s: Option<u32>,
     phase: Mutex<Phase>,
+    /// Moves to a fresh isolation group so far.
+    swaps: AtomicU32,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -131,6 +140,28 @@ impl Engine {
         cache_dir: PathBuf,
         budget: Option<u64>,
     ) -> anyhow::Result<Arc<Engine>> {
+        Engine::build(transport, cache_dir, budget, 1.0).await
+    }
+
+    /// [`Engine::new`] with every wait of the retry ladder multiplied by
+    /// `scale`, for tests.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn with_ladder_scale(
+        transport: Arc<dyn Transport>,
+        cache_dir: PathBuf,
+        budget: Option<u64>,
+        scale: f64,
+    ) -> anyhow::Result<Arc<Engine>> {
+        Engine::build(transport, cache_dir, budget, scale).await
+    }
+
+    async fn build(
+        transport: Arc<dyn Transport>,
+        cache_dir: PathBuf,
+        budget: Option<u64>,
+        ladder_scale: f64,
+    ) -> anyhow::Result<Arc<Engine>> {
         std::fs::create_dir_all(&cache_dir)?;
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
@@ -149,6 +180,7 @@ impl Engine {
             cleanups: Mutex::default(),
             peers,
             runtime: tokio::runtime::Handle::current(),
+            ladder_scale,
         }))
     }
 
@@ -181,6 +213,7 @@ impl Engine {
             episode: req.episode,
             runtime_s: req.runtime_s,
             phase: Mutex::new(Phase::Starting),
+            swaps: AtomicU32::new(0),
             task: Mutex::default(),
         });
         // Cleanups first, then streams, as in `stop`: a stop of this hash is
@@ -195,14 +228,17 @@ impl Engine {
 
         let previous_cleanup = cleanups.remove(&id);
         cleanups.retain(|_, cleanup| !cleanup.is_finished());
-        let task = self.runtime.spawn(run_stream(
-            self.session.clone(),
-            self.transport.clone(),
-            stream.clone(),
+        let task = StreamTask {
+            session: self.session.clone(),
+            transport: self.transport.clone(),
+            peers: self.peers.clone(),
+            stream: stream.clone(),
             magnet,
-            id.0.clone(),
-            previous_cleanup,
-        ));
+            sub_folder: id.0.clone(),
+            folder: self.cache_dir.join(&id.0),
+            ladder_scale: self.ladder_scale,
+        };
+        let task = self.runtime.spawn(task.run(previous_cleanup));
         *lock(&stream.task) = Some(task);
         Ok(id)
     }
@@ -233,9 +269,9 @@ impl Engine {
             cache_cap_bytes: self.budget.unwrap_or(0),
             low_storage: false,
             warning: None,
-            // One tunnel, no swaps and no wasted bytes until later tasks.
+            // One tunnel and no wasted bytes until later tasks.
             tunnels: 1,
-            swaps: 0,
+            swaps: stream.swaps.load(Ordering::Relaxed),
             wasted_bytes: 0,
             dead_reason: None,
         };
@@ -248,7 +284,7 @@ impl Engine {
             Phase::Starting => {
                 status.stage = Some(if !transport_ready {
                     Stage::Tor
-                } else if status.peers_found == 0 {
+                } else if !self.peers.connected(&stream.info_hash) {
                     Stage::Peers
                 } else {
                     Stage::Metadata
@@ -309,18 +345,7 @@ impl Engine {
                 // Aborted; waiting makes sure it no longer touches the engine.
                 let _ = task.await;
             }
-            let torrent = session.with_torrents(|torrents| {
-                for (torrent_id, handle) in torrents {
-                    if handle.info_hash().0 == info_hash {
-                        return Some(torrent_id);
-                    }
-                }
-                None
-            });
-            if let Some(torrent_id) = torrent {
-                let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
-            }
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
+            remove_torrent_and_files(&session, info_hash, folder).await;
         });
         cleanups.retain(|_, cleanup| !cleanup.is_finished());
         cleanups.insert(id.clone(), cleanup);
@@ -380,7 +405,7 @@ fn session_options(transport: &dyn Transport, peers: &PeerBook) -> SessionOption
                 read_write_timeout: Some(PEER_READ_WRITE_TIMEOUT),
                 ..Default::default()
             }),
-            custom_connector: Some(transport.connector()),
+            custom_connector: Some(peers.connecting(transport.connector())),
         }),
         default_storage_factory: None,
         cancellation_token: None,
@@ -399,82 +424,226 @@ fn session_options(transport: &dyn Transport, peers: &PeerBook) -> SessionOption
     }
 }
 
-/// The life of one stream: wait for the transport, fetch the metadata (with
-/// nothing selected), pick the file, select it.
-async fn run_stream(
+/// Removes the torrent of this info hash from the session, if it is there,
+/// and deletes the stream's folder.
+async fn remove_torrent_and_files(session: &Session, info_hash: InfoHash, folder: PathBuf) {
+    let torrent = session.with_torrents(|torrents| {
+        for (torrent_id, handle) in torrents {
+            if handle.info_hash().0 == info_hash {
+                return Some(torrent_id);
+            }
+        }
+        None
+    });
+    if let Some(torrent_id) = torrent {
+        let _ = session.delete(TorrentIdOrHash::Id(torrent_id), true).await;
+    }
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
+}
+
+/// What the reader tells the retry rule: the seconds buffered ahead of it
+/// (`None` before its first read) and whether one is open.
+///
+/// The reader arrives in a later task. Until then no stream is ever playing,
+/// and this is the one place it will supply these values.
+fn reader_progress(_stream: &Stream) -> (Option<f32>, bool) {
+    (None, false)
+}
+
+/// The life of one stream, in its own task: wait for the transport, fetch
+/// the metadata (with nothing selected), pick the file, select it, and keep
+/// the retry ladder ticking. A dead stream's torrent and folder are removed
+/// before it is reported dead.
+struct StreamTask {
     session: Arc<Session>,
     transport: Arc<dyn Transport>,
+    peers: PeerBook,
     stream: Arc<Stream>,
     magnet: String,
     sub_folder: String,
-    previous_cleanup: Option<JoinHandle<()>>,
-) {
-    if let Some(cleanup) = previous_cleanup {
-        let _ = cleanup.await;
-    }
-    while !transport.ready().0 {
-        tokio::time::sleep(TRANSPORT_POLL).await;
+    folder: PathBuf,
+    ladder_scale: f64,
+}
+
+impl StreamTask {
+    async fn run(self, previous_cleanup: Option<JoinHandle<()>>) {
+        if let Some(cleanup) = previous_cleanup {
+            let _ = cleanup.await;
+        }
+        while !self.transport.ready().0 {
+            tokio::time::sleep(TRANSPORT_POLL).await;
+        }
+
+        // The ladder starts once the transport is ready: time spent waiting
+        // for Tor is not a stall.
+        let mut retry = Retry::scaled(Instant::now(), self.ladder_scale);
+        let mut ticker = tokio::time::interval(retry.tick_period());
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        let Some(handle) = self.fetch_metadata(&mut retry, &mut ticker).await else {
+            return;
+        };
+        let Some(chosen) = self.choose(handle).await else {
+            return;
+        };
+        self.stream.set(Phase::Chosen(chosen.clone()));
+        self.watch(chosen, &mut retry, &mut ticker).await;
     }
 
-    let options = AddTorrentOptions {
-        paused: false,
-        only_files: Some(Vec::new()),
-        sub_folder: Some(sub_folder),
-        overwrite: true,
-        ..Default::default()
-    };
-    // The metadata is fetched inside this call, which returns only once it
-    // has arrived. A later task bounds it in time.
-    let added = session
-        .add_torrent(AddTorrent::from_url(magnet), Some(options))
-        .await;
-    let Some(handle) = added.ok().and_then(|response| response.into_handle()) else {
-        // Placeholder until the retry rules: the engine gave up on the torrent.
-        stream.set(Phase::Dead(DeadReason::NoMetadata));
-        return;
-    };
-    if handle.wait_until_initialized().await.is_err() {
-        stream.set(Phase::Dead(DeadReason::Stalled));
-        return;
+    /// Adds the torrent; the engine returns it once the metadata has
+    /// arrived. Before that there is no torrent whose peers could be
+    /// dropped, so a swap abandons the attempt and starts another on the new
+    /// group, which asks the trackers again too.
+    async fn fetch_metadata(
+        &self,
+        retry: &mut Retry,
+        ticker: &mut Interval,
+    ) -> Option<Arc<ManagedTorrent>> {
+        let mut attempt = Some(self.add_torrent());
+        loop {
+            tokio::select! {
+                added = async { attempt.as_mut().expect("guarded").await }, if attempt.is_some() => {
+                    attempt = None;
+                    if let Some(handle) = added.ok().and_then(|added| added.into_handle()) {
+                        return Some(handle);
+                    }
+                    // An engine error counts as nothing arriving: the ladder
+                    // goes on, and the next swap tries again.
+                }
+                _ = ticker.tick() => match retry.tick(Instant::now(), 0, None, false) {
+                    Action::None => {}
+                    Action::SwapGroup => {
+                        // The old attempt ends before the group changes.
+                        drop(attempt.take());
+                        self.transport.swap_group();
+                        attempt = Some(self.add_torrent());
+                        self.stream.swaps.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Action::Dead => {
+                        let info_hash = &self.stream.info_hash;
+                        let reason = if self.peers.count(info_hash) == 0
+                            && !self.peers.connected(info_hash)
+                        {
+                            DeadReason::NoPeers
+                        } else {
+                            DeadReason::NoMetadata
+                        };
+                        self.die(reason).await;
+                        return None;
+                    }
+                },
+            }
+        }
     }
 
-    let files: Vec<(String, u64)> = handle
-        .with_metadata(|metadata| {
-            metadata
-                .file_infos
-                .iter()
-                .map(|file| {
-                    (
-                        file.relative_filename.to_string_lossy().into_owned(),
-                        file.len,
-                    )
-                })
-                .collect()
+    fn add_torrent(&self) -> BoxFuture<'_, anyhow::Result<AddTorrentResponse>> {
+        let options = AddTorrentOptions {
+            paused: false,
+            only_files: Some(Vec::new()),
+            sub_folder: Some(self.sub_folder.clone()),
+            overwrite: true,
+            ..Default::default()
+        };
+        self.session
+            .add_torrent(AddTorrent::from_url(self.magnet.clone()), Some(options))
+    }
+
+    /// Picks the file and selects it. Failures here come from local state
+    /// (storage, the engine's own bookkeeping), which no new circuit can
+    /// change, so they are not retried.
+    async fn choose(&self, handle: Arc<ManagedTorrent>) -> Option<Chosen> {
+        if handle.wait_until_initialized().await.is_err() {
+            self.die(DeadReason::Stalled).await;
+            return None;
+        }
+
+        let files: Vec<(String, u64)> = handle
+            .with_metadata(|metadata| {
+                metadata
+                    .file_infos
+                    .iter()
+                    .map(|file| {
+                        (
+                            file.relative_filename.to_string_lossy().into_owned(),
+                            file.len,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(file_id) = pick_file(&files, self.stream.season, self.stream.episode) else {
+            self.die(DeadReason::NoVideo).await;
+            return None;
+        };
+        if self
+            .session
+            .update_only_files(&handle, &HashSet::from([file_id]))
+            .await
+            .is_err()
+        {
+            self.die(DeadReason::Stalled).await;
+            return None;
+        }
+
+        let (path, file_bytes) = files[file_id].clone();
+        let file_name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+        Some(Chosen {
+            handle,
+            file_id,
+            file_name,
+            file_bytes,
+            bitrate_bps: bitrate_bps(file_bytes, self.stream.runtime_s),
         })
-        .unwrap_or_default();
-    let Some(file_id) = pick_file(&files, stream.season, stream.episode) else {
-        stream.set(Phase::Dead(DeadReason::NoVideo));
-        let _ = session.delete(TorrentIdOrHash::Id(handle.id()), true).await;
-        return;
-    };
-    if session
-        .update_only_files(&handle, &HashSet::from([file_id]))
-        .await
-        .is_err()
-    {
-        stream.set(Phase::Dead(DeadReason::Stalled));
-        return;
     }
 
-    let (path, file_bytes) = files[file_id].clone();
-    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
-    stream.set(Phase::Chosen(Chosen {
-        handle,
-        file_id,
-        file_name,
-        file_bytes,
-        bitrate_bps: bitrate_bps(file_bytes, stream.runtime_s),
-    }));
+    /// Ticks the ladder on the file's verified bytes until the stream dies.
+    /// A ready stream keeps its state while it waits; death makes it dead.
+    async fn watch(&self, chosen: Chosen, retry: &mut Retry, ticker: &mut Interval) {
+        loop {
+            ticker.tick().await;
+            let stats = chosen.handle.stats();
+            if stats.error.is_some() {
+                // The engine stopped the torrent on a local error (storage):
+                // not retried.
+                self.die(DeadReason::Stalled).await;
+                return;
+            }
+            let held = stats
+                .file_progress
+                .get(chosen.file_id)
+                .copied()
+                .unwrap_or(0);
+            if held >= chosen.file_bytes {
+                // Nothing is left to arrive: the ladder starts afresh.
+                *retry = Retry::scaled(Instant::now(), self.ladder_scale);
+                continue;
+            }
+            let (buffered_s, playing) = reader_progress(&self.stream);
+            match retry.tick(Instant::now(), held, buffered_s, playing) {
+                Action::None => {}
+                Action::SwapGroup => {
+                    self.transport.swap_group();
+                    // Pausing ends every peer connection and the tracker
+                    // announces; resuming starts both again, on the new group.
+                    let _ = self.session.pause(&chosen.handle).await;
+                    let _ = self.session.unpause(&chosen.handle).await;
+                    self.stream.swaps.fetch_add(1, Ordering::Relaxed);
+                }
+                Action::Dead => {
+                    self.die(DeadReason::Stalled).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Reports the stream dead, then removes its torrent and files. Dead
+    /// comes first so that the status never shows the torrent going away;
+    /// it stays readable until `stop`.
+    async fn die(&self, reason: DeadReason) {
+        self.stream.set(Phase::Dead(reason));
+        remove_torrent_and_files(&self.session, self.stream.info_hash, self.folder.clone()).await;
+    }
 }
 
 /// The file's bitrate from its runtime, or 8 Mbit/s when that is unknown.

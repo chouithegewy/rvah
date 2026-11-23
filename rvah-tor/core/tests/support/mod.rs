@@ -12,8 +12,10 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -23,6 +25,7 @@ use librqbit::{
 };
 use rvah_tor::{Engine, PrepareRequest, StreamId, StreamStatus, Transport};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// The tracker URL a [`Swarm::request`] carries. Its host is never contacted:
 /// the loopback tracker fetch answers every URL itself.
@@ -176,14 +179,7 @@ impl Swarm {
     /// A request for this swarm's torrent: the info hash only, plus the
     /// swarm's tracker URL.
     pub fn request(&self) -> PrepareRequest {
-        PrepareRequest {
-            info_hash: self.info_hash.clone(),
-            name: "film".into(),
-            season: None,
-            episode: None,
-            runtime_s: None,
-            trackers: vec![TRACKER_URL.into()],
-        }
+        request_for(&self.info_hash)
     }
 
     /// A path in this swarm's temporary directory (not created).
@@ -250,9 +246,10 @@ fn generate(seed: u64, range: Range<u64>) -> Vec<u8> {
 }
 
 /// A [`Transport`] for tests: plain TCP to `127.0.0.1` only, and a tracker
-/// fetch that names the seeder whatever URL it is given.
+/// fetch that names the same peers whatever URL it is given.
 pub struct LoopbackTransport {
-    seeder: SocketAddr,
+    /// The peers every tracker answer names (IPv4 only).
+    peers: Vec<SocketAddr>,
     ready: AtomicBool,
     progress: AtomicU8,
     /// Connections asked of the connector.
@@ -260,19 +257,57 @@ pub struct LoopbackTransport {
     /// Tracker requests asked of the fetch.
     pub fetches: Arc<AtomicUsize>,
     /// Calls to `swap_group`.
-    pub swaps: AtomicUsize,
+    pub swaps: Arc<AtomicUsize>,
+    /// The connector refuses every connection until `swap_group` has been
+    /// called this many times.
+    refuse_until_swaps: usize,
+    /// Once the connections have read this many bytes in all, every
+    /// connection goes silent: reads and writes never complete, as on a dead
+    /// circuit.
+    cut_after_bytes: Option<u64>,
+    read_bytes: Arc<AtomicU64>,
 }
 
 impl LoopbackTransport {
-    /// A ready transport (`(true, 100)`) leading to `seeder`.
+    /// A ready transport (`(true, 100)`) whose trackers name `seeder`.
     pub fn new(seeder: SocketAddr) -> Arc<LoopbackTransport> {
+        LoopbackTransport::build(vec![seeder], 0, None)
+    }
+
+    /// A ready transport whose trackers name `peers` (none, for a torrent
+    /// nobody seeds).
+    pub fn naming(peers: Vec<SocketAddr>) -> Arc<LoopbackTransport> {
+        LoopbackTransport::build(peers, 0, None)
+    }
+
+    /// A ready transport to `seeder` that refuses every connection until
+    /// `swaps` calls of `swap_group`.
+    pub fn refusing_until_swaps(seeder: SocketAddr, swaps: usize) -> Arc<LoopbackTransport> {
+        LoopbackTransport::build(vec![seeder], swaps, None)
+    }
+
+    /// A ready transport to `seeder` whose connections all go silent once
+    /// they have read `bytes` in all.
+    pub fn cut_after(seeder: SocketAddr, bytes: u64) -> Arc<LoopbackTransport> {
+        LoopbackTransport::build(vec![seeder], 0, Some(bytes))
+    }
+
+    fn build(
+        peers: Vec<SocketAddr>,
+        refuse_until_swaps: usize,
+        cut_after_bytes: Option<u64>,
+    ) -> Arc<LoopbackTransport> {
+        assert!(peers.iter().all(SocketAddr::is_ipv4));
         Arc::new(LoopbackTransport {
-            seeder,
+            peers,
             ready: AtomicBool::new(true),
             progress: AtomicU8::new(100),
             connects: Arc::default(),
             fetches: Arc::default(),
-            swaps: AtomicUsize::new(0),
+            swaps: Arc::default(),
+            refuse_until_swaps,
+            cut_after_bytes,
+            read_bytes: Arc::default(),
         })
     }
 
@@ -286,10 +321,19 @@ impl LoopbackTransport {
     pub fn was_used(&self) -> bool {
         self.connects.load(Ordering::SeqCst) > 0 || self.fetches.load(Ordering::SeqCst) > 0
     }
+
+    /// Calls to `swap_group` so far.
+    pub fn swap_count(&self) -> usize {
+        self.swaps.load(Ordering::SeqCst)
+    }
 }
 
 struct LoopbackConnector {
     connects: Arc<AtomicUsize>,
+    swaps: Arc<AtomicUsize>,
+    refuse_until_swaps: usize,
+    cut_after_bytes: Option<u64>,
+    read_bytes: Arc<AtomicU64>,
 }
 
 impl PeerConnector for LoopbackConnector {
@@ -298,6 +342,10 @@ impl PeerConnector for LoopbackConnector {
         addr: SocketAddr,
     ) -> futures::future::BoxFuture<'static, io::Result<BoxPeerStream>> {
         self.connects.fetch_add(1, Ordering::SeqCst);
+        let refused = self.swaps.load(Ordering::SeqCst) < self.refuse_until_swaps;
+        let cut = self
+            .cut_after_bytes
+            .map(|limit| (limit, self.read_bytes.clone()));
         async move {
             if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
                 return Err(io::Error::new(
@@ -305,10 +353,79 @@ impl PeerConnector for LoopbackConnector {
                     "the loopback transport only reaches 127.0.0.1",
                 ));
             }
+            if refused {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "refused until the group is swapped",
+                ));
+            }
             let stream = tokio::net::TcpStream::connect(addr).await?;
-            Ok(Box::new(stream) as BoxPeerStream)
+            Ok(match cut {
+                None => Box::new(stream) as BoxPeerStream,
+                Some((limit, read)) => Box::new(Cuttable {
+                    inner: stream,
+                    limit,
+                    read,
+                }),
+            })
         }
         .boxed()
+    }
+}
+
+/// A connection that goes silent, both ways, once all connections together
+/// have read `limit` bytes.
+struct Cuttable {
+    inner: tokio::net::TcpStream,
+    limit: u64,
+    read: Arc<AtomicU64>,
+}
+
+impl Cuttable {
+    fn is_cut(&self) -> bool {
+        self.read.load(Ordering::SeqCst) >= self.limit
+    }
+}
+
+impl AsyncRead for Cuttable {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.is_cut() {
+            // Never woken: a dead circuit.
+            return Poll::Pending;
+        }
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let got = (buf.filled().len() - before) as u64;
+        self.read.fetch_add(got, Ordering::SeqCst);
+        result
+    }
+}
+
+impl AsyncWrite for Cuttable {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.is_cut() {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.is_cut() {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -316,21 +433,31 @@ impl Transport for LoopbackTransport {
     fn connector(&self) -> Arc<dyn PeerConnector> {
         Arc::new(LoopbackConnector {
             connects: self.connects.clone(),
+            swaps: self.swaps.clone(),
+            refuse_until_swaps: self.refuse_until_swaps,
+            cut_after_bytes: self.cut_after_bytes,
+            read_bytes: self.read_bytes.clone(),
         })
     }
 
     fn tracker_fetch(&self) -> TrackerFetch {
         let fetches = self.fetches.clone();
-        let SocketAddr::V4(seeder) = self.seeder else {
-            panic!("the seeder listens on IPv4")
-        };
+        let mut compact = Vec::new();
+        for peer in &self.peers {
+            let SocketAddr::V4(peer) = peer else {
+                unreachable!("IPv4 only")
+            };
+            compact.extend_from_slice(&peer.ip().octets());
+            compact.extend_from_slice(&peer.port().to_be_bytes());
+        }
+        let mut body = format!("d8:intervali1800e5:peers{}:", compact.len()).into_bytes();
+        body.extend_from_slice(&compact);
+        body.push(b'e');
+        let body = bytes::Bytes::from(body);
         Arc::new(move |_url| {
             fetches.fetch_add(1, Ordering::SeqCst);
-            let mut body = b"d8:intervali1800e5:peers6:".to_vec();
-            body.extend_from_slice(&seeder.ip().octets());
-            body.extend_from_slice(&seeder.port().to_be_bytes());
-            body.push(b'e');
-            async move { Ok(bytes::Bytes::from(body)) }.boxed()
+            let body = body.clone();
+            async move { Ok(body) }.boxed()
         })
     }
 
@@ -343,6 +470,64 @@ impl Transport for LoopbackTransport {
             self.ready.load(Ordering::SeqCst),
             self.progress.load(Ordering::SeqCst),
         )
+    }
+}
+
+/// A peer that accepts connections on loopback and never sends a byte.
+pub struct SilentPeer {
+    addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SilentPeer {
+    pub async fn start() -> SilentPeer {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let task = tokio::spawn(async move {
+            // Held open, never written to.
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                held.push(socket);
+            }
+        });
+        SilentPeer {
+            addr,
+            accepted,
+            task,
+        }
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Connections accepted so far.
+    pub fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for SilentPeer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A request for a torrent by info hash alone, with the test tracker URL.
+pub fn request_for(info_hash: &str) -> PrepareRequest {
+    PrepareRequest {
+        info_hash: info_hash.into(),
+        name: "film".into(),
+        season: None,
+        episode: None,
+        runtime_s: None,
+        trackers: vec![TRACKER_URL.into()],
     }
 }
 
@@ -401,4 +586,13 @@ pub fn has_files(dir: &Path) -> bool {
             true
         }
     })
+}
+
+/// Waits until `path` no longer exists; panics after `timeout`.
+pub async fn wait_until_gone(path: &Path, timeout: Duration) {
+    let began = Instant::now();
+    while path.exists() {
+        assert!(began.elapsed() < timeout, "still there after {timeout:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

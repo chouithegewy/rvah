@@ -10,16 +10,23 @@ use std::sync::{Arc, Mutex};
 
 use bencode::BencodeValue;
 use futures::FutureExt;
-use librqbit::TrackerFetch;
+use futures::future::BoxFuture;
+use librqbit::{BoxPeerStream, PeerConnector, TrackerFetch};
 
 use crate::engine::lock;
 
 pub(crate) type InfoHash = [u8; 20];
 
-/// The distinct peer addresses trackers named, per info hash, for the
-/// streams being watched.
+/// What is known of the peers of each watched info hash: the distinct
+/// addresses trackers named, and whether a connection to one ever succeeded.
 #[derive(Clone, Default)]
-pub(crate) struct PeerBook(Arc<Mutex<HashMap<InfoHash, HashSet<SocketAddr>>>>);
+pub(crate) struct PeerBook(Arc<Mutex<HashMap<InfoHash, Peers>>>);
+
+#[derive(Default)]
+struct Peers {
+    named: HashSet<SocketAddr>,
+    connected: bool,
+}
 
 impl PeerBook {
     pub(crate) fn watch(&self, info_hash: InfoHash) {
@@ -30,15 +37,34 @@ impl PeerBook {
         lock(&self.0).remove(info_hash);
     }
 
+    /// The distinct addresses trackers named for this hash.
     pub(crate) fn count(&self, info_hash: &InfoHash) -> u32 {
         lock(&self.0)
             .get(info_hash)
-            .map_or(0, |peers| peers.len().try_into().unwrap_or(u32::MAX))
+            .map_or(0, |peers| peers.named.len().try_into().unwrap_or(u32::MAX))
+    }
+
+    /// Whether a connection to an address named for this hash ever
+    /// succeeded. Through Tor this means an exit reached the peer; it does
+    /// not mean the peer answered.
+    pub(crate) fn connected(&self, info_hash: &InfoHash) -> bool {
+        lock(&self.0)
+            .get(info_hash)
+            .is_some_and(|peers| peers.connected)
     }
 
     fn record(&self, info_hash: &InfoHash, found: Vec<SocketAddr>) {
         if let Some(peers) = lock(&self.0).get_mut(info_hash) {
-            peers.extend(found);
+            peers.named.extend(found);
+        }
+    }
+
+    /// Marks every watched hash that was named `addr` as connected.
+    fn record_connection(&self, addr: SocketAddr) {
+        for peers in lock(&self.0).values_mut() {
+            if peers.named.contains(&addr) {
+                peers.connected = true;
+            }
         }
     }
 
@@ -58,6 +84,32 @@ impl PeerBook {
             }
             .boxed()
         })
+    }
+
+    /// The transport's connector, recording every connection that succeeds.
+    pub(crate) fn connecting(&self, inner: Arc<dyn PeerConnector>) -> Arc<dyn PeerConnector> {
+        Arc::new(Connecting {
+            book: self.clone(),
+            inner,
+        })
+    }
+}
+
+struct Connecting {
+    book: PeerBook,
+    inner: Arc<dyn PeerConnector>,
+}
+
+impl PeerConnector for Connecting {
+    fn connect(&self, addr: SocketAddr) -> BoxFuture<'static, std::io::Result<BoxPeerStream>> {
+        let answer = self.inner.connect(addr);
+        let book = self.book.clone();
+        async move {
+            let stream = answer.await?;
+            book.record_connection(addr);
+            Ok(stream)
+        }
+        .boxed()
     }
 }
 
@@ -133,6 +185,24 @@ fn dict_peer(value: &Value<'_>) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_counts_for_the_hashes_that_named_its_address() {
+        let book = PeerBook::default();
+        let (named, other) = ([1u8; 20], [2u8; 20]);
+        book.watch(named);
+        book.watch(other);
+        let peer: SocketAddr = "192.0.2.1:6881".parse().unwrap();
+        book.record(&named, vec![peer]);
+        book.record_connection("192.0.2.2:6881".parse().unwrap());
+        assert!(!book.connected(&named));
+        book.record_connection(peer);
+        assert!(book.connected(&named));
+        assert!(!book.connected(&other));
+        assert_eq!((book.count(&named), book.count(&other)), (1, 0));
+        book.forget(&named);
+        assert!(!book.connected(&named));
+    }
 
     #[test]
     fn tracker_answers_give_their_peers() {

@@ -125,9 +125,9 @@ pub enum State {
 pub enum Stage {
     /// The transport (Tor) is not ready for traffic.
     Tor,
-    /// No tracker has named a peer yet.
+    /// No connection to a peer a tracker named has succeeded yet.
     Peers,
-    /// Peers are known; the file list is not.
+    /// A peer was reached; the file list has not arrived.
     Metadata,
     /// The file is chosen; the first seconds are not on disk yet.
     Buffering,
@@ -137,9 +137,14 @@ pub enum Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeadReason {
+    /// No tracker named a peer and no peer was ever reached.
     NoPeers,
+    /// Peers were named or reached, but the file list never arrived.
     NoMetadata,
+    /// The torrent holds no video file to play.
     NoVideo,
+    /// The file list arrived, then the bytes stopped (or the torrent hit a
+    /// local storage error).
     Stalled,
 }
 
