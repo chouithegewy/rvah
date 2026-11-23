@@ -142,6 +142,15 @@ impl TorrentStreams {
         self.streams.remove(&stream_id).map(|s| s.1)
     }
 
+    /// Whether an open stream is reading this piece now or will read it next: the piece
+    /// under its position, or the one after.
+    pub(crate) fn is_being_read(&self, piece: ValidPieceIndex, lengths: &Lengths) -> bool {
+        self.streams.iter().any(|s| {
+            s.current_piece(lengths)
+                .is_some_and(|c| c.id.get() == piece.get() || c.id.get() + 1 == piece.get())
+        })
+    }
+
     pub(crate) fn streamed_file_ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.streams.iter().map(|s| s.value().file_id)
     }

@@ -320,6 +320,17 @@ impl PieceTracker {
         self.chunks.mark_chunk_downloaded(piece)
     }
 
+    /// Forget held pieces (see ChunkTracker::forget_pieces). A piece in flight is not
+    /// held, so it is skipped like any other piece not held.
+    pub fn forget_pieces(
+        &mut self,
+        pieces: &[u32],
+        file_infos: &FileInfos,
+        being_read: impl Fn(ValidPieceIndex) -> bool,
+    ) -> anyhow::Result<crate::chunk_tracker::Forgotten> {
+        self.chunks.forget_pieces(pieces, file_infos, being_read)
+    }
+
     /// Update which files are selected for download.
     pub fn update_only_files(
         &mut self,

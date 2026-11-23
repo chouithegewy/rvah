@@ -5,7 +5,8 @@ use std::{
 };
 
 use anyhow::Context;
-use tracing::warn;
+use librqbit_core::lengths::ValidPieceIndex;
+use tracing::{debug, warn};
 
 use crate::{
     storage::{StorageFactoryExt, filesystem::opened_file::OurFileExt},
@@ -14,7 +15,7 @@ use crate::{
 
 use crate::storage::{StorageFactory, TorrentStorage};
 
-use super::opened_file::OpenedFile;
+use super::opened_file::{OpenedFile, punch_hole};
 
 #[derive(Default, Clone, Copy)]
 pub struct FilesystemStorageFactory {}
@@ -30,6 +31,7 @@ impl StorageFactory for FilesystemStorageFactory {
         Ok(FilesystemStorage {
             output_folder: shared.options.output_folder.clone(),
             opened_files: Default::default(),
+            file_spans: Default::default(),
         })
     }
 
@@ -41,6 +43,9 @@ impl StorageFactory for FilesystemStorageFactory {
 pub struct FilesystemStorage {
     pub(crate) output_folder: PathBuf,
     pub(crate) opened_files: Vec<OpenedFile>,
+    // Per file, as in opened_files: its offset in the torrent and length, None for
+    // padding. Set by init(); release_piece() maps a piece's bytes to files with it.
+    file_spans: Vec<Option<(u64, u64)>>,
 }
 
 impl FilesystemStorage {
@@ -53,6 +58,7 @@ impl FilesystemStorage {
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
             output_folder: self.output_folder.clone(),
+            file_spans: self.file_spans.clone(),
         })
     }
 }
@@ -106,6 +112,7 @@ impl TorrentStorage for FilesystemStorage {
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
             output_folder: self.output_folder.clone(),
+            file_spans: self.file_spans.clone(),
         }))
     }
 
@@ -164,6 +171,42 @@ impl TorrentStorage for FilesystemStorage {
         }
 
         self.opened_files = files;
+        self.file_spans = metadata
+            .file_infos
+            .iter()
+            .map(|fi| (!fi.attrs.padding).then_some((fi.offset_in_torrent, fi.len)))
+            .collect();
+        Ok(())
+    }
+
+    // Punch a hole over exactly the piece's bytes in each file it spans. A partial
+    // filesystem block at either end is zeroed within the range only, so neighbouring
+    // pieces keep their bytes.
+    fn release_piece(
+        &self,
+        piece: ValidPieceIndex,
+        offset_in_torrent: u64,
+        len: u32,
+    ) -> anyhow::Result<()> {
+        let (start, end) = (offset_in_torrent, offset_in_torrent + len as u64);
+        for (file_id, span) in self.file_spans.iter().enumerate() {
+            let Some((file_start, file_len)) = *span else {
+                continue;
+            };
+            let (from, to) = (start.max(file_start), end.min(file_start + file_len));
+            if from >= to {
+                continue;
+            }
+            let of = self.opened_files.get(file_id).context("no such file")?;
+            let punched = punch_hole(&*of.lock_read()?, from - file_start, to - from)
+                .with_context(|| format!("error releasing piece {piece} in file {file_id}"))?;
+            if !punched {
+                debug!(
+                    piece = piece.get(),
+                    file_id, "hole punching unsupported here; released 0 bytes"
+                );
+            }
+        }
         Ok(())
     }
 }

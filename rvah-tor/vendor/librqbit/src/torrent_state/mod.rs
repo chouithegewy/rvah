@@ -22,7 +22,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use librqbit_core::hash_id::Id20;
-use librqbit_core::lengths::Lengths;
+use librqbit_core::lengths::{Lengths, ValidPieceIndex};
 
 use librqbit_core::spawn_utils::spawn_with_cancel;
 use librqbit_core::torrent_metainfo::ValidatedTorrentMetaV1Info;
@@ -45,6 +45,7 @@ use crate::limits::LimitsConfig;
 use crate::session::TorrentId;
 use crate::spawn_utils::BlockingSpawner;
 use crate::storage::BoxStorageFactory;
+use crate::storage::TorrentStorage;
 use crate::stream_connect::StreamConnector;
 use crate::torrent_state::stats::LiveStats;
 use crate::type_aliases::FileInfos;
@@ -708,6 +709,56 @@ impl ManagedTorrent {
         Ok(())
     }
 
+    /// Drop verified pieces: their "have" bits are cleared, their data is released by the storage,
+    /// and they are fetched again if a later window includes them. Pieces being read by an open stream are refused.
+    ///
+    /// `pieces` are torrent piece indices. One past the torrent is an error, and then
+    /// nothing is forgotten. Pieces not held (missing, or in flight) are skipped. A
+    /// piece under an open stream's position, or the one after it, is kept: the rest are
+    /// still forgotten, and the error is a [`PiecesRefused`]. Returns the bytes of the
+    /// pieces forgotten. Works live and paused.
+    pub fn forget_pieces(&self, pieces: &[u32]) -> anyhow::Result<u64 /* bytes released */> {
+        let mut g = self.locked.write();
+        let (forgotten, released) = match &mut g.state {
+            ManagedTorrentState::Paused(p) => {
+                let lengths = p.metadata.lengths();
+                let being_read = |x| p.streams.is_being_read(x, lengths);
+                let forgotten =
+                    p.chunk_tracker
+                        .forget_pieces(pieces, &p.metadata.file_infos, being_read)?;
+                // Flushed ahead of the holes, as in TorrentStateLive::forget_pieces.
+                if !forgotten.forgotten.is_empty()
+                    && let Err(e) = p.chunk_tracker.get_have_pieces_mut().flush(true)
+                {
+                    warn!(id = self.id(), "error flushing bitfield: {e:#}");
+                }
+                let released = release_forgotten(&*p.files, lengths, &forgotten.forgotten);
+                (forgotten, released)
+            }
+            ManagedTorrentState::Live(l) => l.forget_pieces(pieces)?,
+            s => bail!(
+                "forget_pieces: torrent neither paused nor live ({})",
+                s.name()
+            ),
+        };
+        drop(g);
+        debug!(
+            id = self.id(),
+            forgotten = forgotten.forgotten.len(),
+            refused = forgotten.refused,
+            released,
+            "forgot pieces"
+        );
+        if forgotten.refused > 0 {
+            return Err(PiecesRefused {
+                refused: forgotten.refused,
+                released_bytes: released,
+            }
+            .into());
+        }
+        Ok(released)
+    }
+
     /// The pieces in `range` (torrent piece indices) that are held and verified.
     /// `None` while the torrent is neither paused nor live.
     pub fn have_pieces_in(&self, range: Range<u32>) -> Option<Vec<u32>> {
@@ -719,6 +770,49 @@ impl ManagedTorrent {
         })
         .ok()
     }
+}
+
+/// ManagedTorrent::forget_pieces() kept some pieces because open streams are reading
+/// them. The others asked for were forgotten.
+#[derive(Debug)]
+pub struct PiecesRefused {
+    /// How many pieces were kept.
+    pub refused: usize,
+    /// The bytes of the pieces that were forgotten.
+    pub released_bytes: u64,
+}
+
+impl std::fmt::Display for PiecesRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} piece(s) not forgotten: an open stream is reading them ({} bytes of the others released)",
+            self.refused, self.released_bytes
+        )
+    }
+}
+
+impl std::error::Error for PiecesRefused {}
+
+// Release forgotten pieces' storage. Returns their bytes in the torrent, whether or not
+// the storage could free them.
+fn release_forgotten(
+    files: &dyn TorrentStorage,
+    lengths: &Lengths,
+    pieces: &[ValidPieceIndex],
+) -> u64 {
+    let mut bytes = 0;
+    for piece in pieces {
+        let len = lengths.piece_length(*piece);
+        if let Err(e) = files.release_piece(*piece, lengths.piece_offset(*piece), len) {
+            warn!(
+                piece = piece.get(),
+                "error releasing a forgotten piece: {e:#}"
+            );
+        }
+        bytes += len as u64;
+    }
+    bytes
 }
 
 pub type ManagedTorrentHandle = Arc<ManagedTorrent>;

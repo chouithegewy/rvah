@@ -133,6 +133,15 @@ impl<U: TorrentStorage> TorrentStorage for SlowStorage<U> {
     fn on_piece_completed(&self, piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         self.underlying.on_piece_completed(piece_index)
     }
+
+    fn release_piece(
+        &self,
+        piece: ValidPieceIndex,
+        offset_in_torrent: u64,
+        len: u32,
+    ) -> anyhow::Result<()> {
+        self.underlying.release_piece(piece, offset_in_torrent, len)
+    }
 }
 
 #[cfg(test)]

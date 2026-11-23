@@ -86,6 +86,16 @@ impl TorrentStorage for MmapFilesystemStorage {
         self.fs.ensure_file_length(file_id, len)
     }
 
+    // A hole punched in a file shows through a shared mapping of it as zeros.
+    fn release_piece(
+        &self,
+        piece: librqbit_core::lengths::ValidPieceIndex,
+        offset_in_torrent: u64,
+        len: u32,
+    ) -> anyhow::Result<()> {
+        self.fs.release_piece(piece, offset_in_torrent, len)
+    }
+
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {
         Ok(Box::new(Self {
             opened_mmaps: self

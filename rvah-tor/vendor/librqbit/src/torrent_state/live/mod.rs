@@ -854,6 +854,50 @@ impl TorrentStateLive {
         Ok(())
     }
 
+    /// Forget held pieces and release their storage (ManagedTorrent::forget_pieces).
+    /// Returns what was forgotten and the bytes released.
+    pub(crate) fn forget_pieces(
+        &self,
+        pieces: &[u32],
+    ) -> anyhow::Result<(crate::chunk_tracker::Forgotten, u64)> {
+        let lengths = self.metadata.lengths();
+        let (forgotten, released) = {
+            let mut g = self.lock_write("forget_pieces");
+            let locked = &mut **g;
+            // Stream positions are read under the state lock, which a stream's "have"
+            // check also takes: a stream that passed that check on a piece is at it
+            // already, so the piece is refused; one that checks later sees it missing.
+            let being_read = |p| self.streams.is_being_read(p, lengths);
+            let file_infos = &self.metadata.file_infos;
+            let forgotten = locked
+                .get_pieces_mut()?
+                .forget_pieces(pieces, file_infos, being_read)?;
+            // A cleared bit is flushed like a set one, but now, ahead of the holes: a
+            // persisted bit still set over a hole would be a held piece of zeros after
+            // a restart.
+            locked.unflushed_bitv_bytes += forgotten
+                .forgotten
+                .iter()
+                .map(|p| lengths.piece_length(*p) as u64)
+                .sum::<u64>();
+            locked.try_flush_bitv(&self.shared, true);
+            // Released before the lock goes: after that a peer may take a requeued
+            // piece and write it, and a hole punched then would eat the new data.
+            let released = super::release_forgotten(&*self.files, lengths, &forgotten.forgotten);
+            self.stats.have_bytes.fetch_sub(released, Ordering::Relaxed);
+            (forgotten, released)
+        };
+        if !forgotten.forgotten.is_empty() {
+            // With the state lock released (see update_only_files): peers idle for
+            // want of pieces, or let go as not needed, may have work again.
+            self.new_pieces_notify.notify_waiters();
+            if !self.is_finished() {
+                self.reconnect_all_not_needed_peers();
+            }
+        }
+        Ok((forgotten, released))
+    }
+
     // A window is set and the caller wants the peers kept for when it moves.
     fn keeps_peers_for_window(&self, state: &TorrentStateLocked) -> bool {
         self.shared.options.keep_peers_when_window_complete

@@ -124,4 +124,14 @@ impl TorrentStorage for InMemoryExampleStorage {
     fn remove_directory_if_empty(&self, _path: &Path) -> anyhow::Result<()> {
         Ok(())
     }
+
+    fn release_piece(
+        &self,
+        piece: ValidPieceIndex,
+        _offset_in_torrent: u64,
+        _len: u32,
+    ) -> anyhow::Result<()> {
+        self.map.write().remove(&piece);
+        Ok(())
+    }
 }

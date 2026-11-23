@@ -152,6 +152,15 @@ pub(crate) fn compute_selected_pieces(
     bf
 }
 
+/// What ChunkTracker::forget_pieces() did.
+#[derive(Debug, Default)]
+pub struct Forgotten {
+    /// The pieces no longer held, each once, in the order asked.
+    pub forgotten: Vec<ValidPieceIndex>,
+    /// Held pieces kept because a stream is reading them.
+    pub refused: usize,
+}
+
 #[derive(Debug)]
 pub enum ChunkMarkingResult {
     PreviouslyCompleted,
@@ -276,6 +285,75 @@ impl ChunkTracker {
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
             s.fill(false);
         }
+    }
+
+    /// Forget a verified piece, the reverse of mark_piece_downloaded(): it is no longer
+    /// held, its blocks are not either, and it is queued again if selected and in the
+    /// window. Returns false, changing nothing, if it was not held. Releasing its data
+    /// is the caller's (TorrentStorage::release_piece).
+    pub fn mark_piece_missing(&mut self, idx: ValidPieceIndex, file_infos: &FileInfos) -> bool {
+        let id = idx.get() as usize;
+        if !self.have.as_slice().get(id).is_some_and(|b| *b) {
+            return false;
+        }
+        self.have.as_slice_mut().set(id, false);
+        let len = self.lengths.piece_length(idx) as u64;
+        self.hns.have_bytes -= len;
+        if self.selected[id] {
+            self.hns.needed_bytes += len;
+        }
+        for (slot, fi) in self.per_file_bytes.iter_mut().zip(file_infos.iter()) {
+            if fi.piece_range.contains(&idx.get()) {
+                *slot = slot.saturating_sub(self.lengths.size_of_piece_in_file(
+                    idx.get(),
+                    fi.offset_in_torrent,
+                    fi.len,
+                ));
+            }
+        }
+        if self.selected[id] {
+            // The one gate that queues a piece: only inside the window.
+            self.mark_piece_broken_if_not_have(idx);
+        } else if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(idx)) {
+            s.fill(false);
+        }
+        true
+    }
+
+    /// Forget the held ones of `pieces` (torrent piece indices). An index past the
+    /// torrent is an error, and then nothing is changed. Pieces not held are skipped;
+    /// held pieces `being_read` says yes to are kept and counted as refused.
+    pub fn forget_pieces(
+        &mut self,
+        pieces: &[u32],
+        file_infos: &FileInfos,
+        being_read: impl Fn(ValidPieceIndex) -> bool,
+    ) -> anyhow::Result<Forgotten> {
+        let valid = pieces
+            .iter()
+            .map(|p| {
+                self.lengths.validate_piece_index(*p).with_context(|| {
+                    format!(
+                        "no piece {p}: the torrent has {}",
+                        self.lengths.total_pieces()
+                    )
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut out = Forgotten::default();
+        for idx in valid {
+            if !self.is_piece_have(idx) {
+                continue;
+            }
+            if being_read(idx) {
+                out.refused += 1;
+                continue;
+            }
+            if self.mark_piece_missing(idx, file_infos) {
+                out.forgotten.push(idx);
+            }
+        }
+        Ok(out)
     }
 
     pub fn mark_piece_downloaded(&mut self, idx: ValidPieceIndex) {
@@ -481,7 +559,10 @@ impl ChunkTracker {
 // One-range windows are spelled `&[a..b]`.
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
-    use librqbit_core::{constants::CHUNK_SIZE, lengths::Lengths};
+    use librqbit_core::{
+        constants::CHUNK_SIZE,
+        lengths::{Lengths, ValidPieceIndex},
+    };
     use std::collections::HashSet;
 
     use crate::{
@@ -888,5 +969,182 @@ mod tests {
         ct.set_window(&[0..2]);
         ct.mark_piece_broken_if_not_have(p);
         assert_eq!(queued(&ct), vec![0, 1]);
+    }
+
+    fn piece_len() -> u64 {
+        (CHUNK_SIZE * 2) as u64
+    }
+
+    // Only the index matters to the tracker; any lengths long enough validate it.
+    fn piece(id: u32) -> ValidPieceIndex {
+        Lengths::new(piece_len() * 1000, CHUNK_SIZE * 2)
+            .unwrap()
+            .validate_piece_index(id)
+            .unwrap()
+    }
+
+    fn mark_have(ct: &mut ChunkTracker, id: u32) {
+        hold(ct, id)
+    }
+
+    fn is_have(ct: &ChunkTracker, id: u32) -> bool {
+        ct.get_have_pieces().as_slice()[id as usize]
+    }
+
+    #[test]
+    fn a_forgotten_piece_is_missing_and_queued_again() {
+        let mut ct = tracker_with_pieces(10);
+        ct.set_window(&[0..10]);
+        mark_have(&mut ct, 3);
+        let before = ct.get_hns().have_bytes;
+        ct.mark_piece_missing(piece(3), &files_of(&[10]));
+        assert!(!is_have(&ct, 3));
+        assert!(queued(&ct).contains(&3));
+        assert_eq!(ct.get_hns().have_bytes, before - piece_len());
+        // Selected, so needed again; and its file is one piece short.
+        assert_eq!(ct.get_hns().needed_bytes, 10 * piece_len());
+        assert_eq!(ct.per_file_have_bytes(), &[0]);
+        // Its blocks are not held either: the next download starts from scratch.
+        assert!(!ct.chunk_status[ct.lengths.chunk_range(piece(3))].any());
+    }
+
+    #[test]
+    fn forgetting_a_piece_we_do_not_have_changes_nothing() {
+        let mut ct = tracker_with_pieces(10);
+        mark_have(&mut ct, 2);
+        // Piece 3 is not held; it is queued already.
+        let (hns, queue, files) = (
+            *ct.get_hns(),
+            queued(&ct),
+            ct.per_file_have_bytes().to_vec(),
+        );
+        assert!(!ct.mark_piece_missing(piece(3), &files_of(&[10])));
+        assert_eq!(*ct.get_hns(), hns);
+        assert_eq!(queued(&ct), queue);
+        assert_eq!(ct.per_file_have_bytes(), files);
+        // In flight (reserved, so out of the queue): not held, so not touched.
+        ct.reserve_needed_piece(piece(4));
+        let queue = queued(&ct);
+        assert!(!ct.mark_piece_missing(piece(4), &files_of(&[10])));
+        assert_eq!(queued(&ct), queue);
+        assert_eq!(*ct.get_hns(), hns);
+    }
+
+    #[test]
+    fn a_piece_outside_the_window_is_forgotten_but_not_queued() {
+        let mut ct = tracker_with_pieces(10);
+        mark_have(&mut ct, 7);
+        ct.set_window(&[0..2]);
+        let before = ct.get_hns().have_bytes;
+        assert!(ct.mark_piece_missing(piece(7), &files_of(&[10])));
+        assert!(!is_have(&ct, 7));
+        assert_eq!(queued(&ct), vec![0, 1]);
+        assert_eq!(ct.get_hns().have_bytes, before - piece_len());
+        // The window coming over it queues it again.
+        ct.set_window(&[0..10]);
+        assert!(queued(&ct).contains(&7));
+    }
+
+    #[test]
+    fn a_piece_not_selected_is_forgotten_but_not_queued() {
+        // File 0 is pieces 0..5 and selected; file 1 is pieces 5..10 and not.
+        let mut ct = tracker_with_files(&[5, 5], &[0]);
+        mark_have(&mut ct, 6);
+        let hns = *ct.get_hns();
+        assert!(ct.mark_piece_missing(piece(6), &files_of(&[5, 5])));
+        assert!(!queued(&ct).contains(&6));
+        assert_eq!(ct.get_hns().have_bytes, hns.have_bytes - piece_len());
+        assert_eq!(ct.get_hns().needed_bytes, hns.needed_bytes);
+        assert_eq!(ct.per_file_have_bytes(), &[0, 0]);
+    }
+
+    #[test]
+    fn a_piece_spanning_two_files_adjusts_both_files_bytes() {
+        // Three pieces; file 0 is the first piece and a half, file 1 the rest, so
+        // piece 1 is half in each.
+        let pl = piece_len();
+        let l = Lengths::new(pl * 3, CHUNK_SIZE * 2).unwrap();
+        let files = vec![
+            FileInfo {
+                relative_filename: "0".into(),
+                offset_in_torrent: 0,
+                piece_range: 0..2,
+                len: pl + pl / 2,
+                attrs: Default::default(),
+            },
+            FileInfo {
+                relative_filename: "1".into(),
+                offset_in_torrent: pl + pl / 2,
+                piece_range: 1..3,
+                len: pl + pl / 2,
+                attrs: Default::default(),
+            },
+        ];
+        let selected = super::compute_selected_pieces(&l, |_| true, &files);
+        let have = BF::from_boxed_slice(vec![0u8; l.piece_bitfield_bytes()].into_boxed_slice());
+        let mut ct = ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap();
+        for p in 0..3 {
+            mark_have(&mut ct, p);
+            for (id, fi) in files.iter().enumerate() {
+                if fi.piece_range.contains(&p) {
+                    ct.update_file_have_on_piece_completed(piece(p), id, fi);
+                }
+            }
+        }
+        assert_eq!(ct.per_file_have_bytes(), &[pl + pl / 2, pl + pl / 2]);
+        assert!(ct.mark_piece_missing(piece(1), &files));
+        assert_eq!(ct.per_file_have_bytes(), &[pl, pl]);
+        assert!(!ct.is_file_finished(&files[0]));
+        assert!(!ct.is_file_finished(&files[1]));
+    }
+
+    #[test]
+    fn forgetting_twice_is_idempotent() {
+        let mut ct = tracker_with_pieces(10);
+        mark_have(&mut ct, 3);
+        mark_have(&mut ct, 4);
+        assert!(ct.mark_piece_missing(piece(3), &files_of(&[10])));
+        let (hns, queue, files) = (
+            *ct.get_hns(),
+            queued(&ct),
+            ct.per_file_have_bytes().to_vec(),
+        );
+        assert!(!ct.mark_piece_missing(piece(3), &files_of(&[10])));
+        assert_eq!(*ct.get_hns(), hns);
+        assert_eq!(queued(&ct), queue);
+        assert_eq!(ct.per_file_have_bytes(), files);
+        assert!(is_have(&ct, 4));
+    }
+
+    #[test]
+    fn forgetting_out_of_range_is_an_error_and_changes_nothing() {
+        let mut ct = tracker_with_pieces(10);
+        mark_have(&mut ct, 3);
+        let (hns, queue) = (*ct.get_hns(), queued(&ct));
+        let files = files_of(&[10]);
+        assert!(ct.forget_pieces(&[3, 10], &files, |_| false).is_err());
+        assert!(is_have(&ct, 3));
+        assert_eq!(*ct.get_hns(), hns);
+        assert_eq!(queued(&ct), queue);
+    }
+
+    #[test]
+    fn forgetting_skips_missing_pieces_and_refuses_pieces_being_read() {
+        let mut ct = tracker_with_pieces(10);
+        for p in [1, 2, 3, 4] {
+            mark_have(&mut ct, p);
+        }
+        // 2 and 3 are under a stream; 5 is not held; 1 is listed twice.
+        let f = ct
+            .forget_pieces(&[1, 1, 2, 3, 4, 5], &files_of(&[10]), |p| {
+                matches!(p.get(), 2 | 3)
+            })
+            .unwrap();
+        assert_eq!(
+            f.forgotten.iter().map(|p| p.get()).collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+        assert_eq!(f.refused, 2);
+        assert!(!is_have(&ct, 1) && is_have(&ct, 2) && is_have(&ct, 3) && !is_have(&ct, 4));
     }
 }

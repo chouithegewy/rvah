@@ -180,6 +180,19 @@ pub trait TorrentStorage: Send + Sync {
     fn on_piece_completed(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Called when a verified piece is forgotten: the torrent no longer holds it and will
+    /// not read it again before writing it anew. `offset_in_torrent` and `len` are the
+    /// piece's bytes in the whole torrent. A storage may free them; the files keep their
+    /// length. The default keeps them.
+    fn release_piece(
+        &self,
+        _piece: ValidPieceIndex,
+        _offset_in_torrent: u64,
+        _len: u32,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
@@ -226,6 +239,15 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn on_piece_completed(&self, piece_id: ValidPieceIndex) -> anyhow::Result<()> {
         (**self).on_piece_completed(piece_id)
+    }
+
+    fn release_piece(
+        &self,
+        piece: ValidPieceIndex,
+        offset_in_torrent: u64,
+        len: u32,
+    ) -> anyhow::Result<()> {
+        (**self).release_piece(piece, offset_in_torrent, len)
     }
 }
 

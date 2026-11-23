@@ -130,6 +130,54 @@ fn pwrite_all_unvectored(
     Ok(bufs[0].len() + bufs[1].len())
 }
 
+/// Free the filesystem blocks of `len` bytes at `offset`, keeping the file's length;
+/// reads there then return zeros. Ok(false) where the platform or the filesystem
+/// cannot, with nothing changed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<bool> {
+    use nix::libc;
+    use std::os::fd::AsRawFd;
+
+    let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    let too_large = |_| std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    loop {
+        // fallocate64 takes 64-bit offsets where off_t is 32 bits (32-bit Android).
+        // musl has no *64 functions; its off_t is 64 bits everywhere.
+        #[cfg(not(target_env = "musl"))]
+        let r = unsafe {
+            libc::fallocate64(
+                file.as_raw_fd(),
+                mode,
+                libc::off64_t::try_from(offset).map_err(too_large)?,
+                libc::off64_t::try_from(len).map_err(too_large)?,
+            )
+        };
+        #[cfg(target_env = "musl")]
+        let r = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                mode,
+                libc::off_t::try_from(offset).map_err(too_large)?,
+                libc::off_t::try_from(len).map_err(too_large)?,
+            )
+        };
+        if r == 0 {
+            return Ok(true);
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(false),
+            _ => return Err(e),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn punch_hole(_file: &File, _offset: u64, _len: u64) -> std::io::Result<bool> {
+    Ok(false)
+}
+
 #[derive(Default, Debug)]
 struct OpenedFileLocked {
     #[allow(unused)]
@@ -290,6 +338,46 @@ mod tests {
             1u64 << 31,
             |f, offset, bufs| f.pwrite_all_vectored(offset, bufs),
         );
+    }
+
+    // Three "pieces" whose edges are not on any filesystem block boundary: punching the
+    // middle one frees its whole blocks and zeroes it, and its neighbours keep every byte.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn test_punch_hole_keeps_neighbours_and_length() {
+        use std::os::unix::fs::MetadataExt;
+
+        const PIECE: usize = 300_001;
+        let td = TempDir::with_prefix("test_punch_hole").unwrap();
+        let path = td.path().join("file");
+        let mut data = vec![0u8; PIECE * 3];
+        rand::fill(&mut data[..]);
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.sync_all().unwrap();
+        let blocks_before = file.metadata().unwrap().blocks();
+
+        if !super::punch_hole(&file, PIECE as u64, PIECE as u64).unwrap() {
+            eprintln!("hole punching unsupported on this filesystem, skipping");
+            return;
+        }
+
+        assert_eq!(file.metadata().unwrap().len(), data.len() as u64);
+        assert!(
+            file.metadata().unwrap().blocks() < blocks_before,
+            "no blocks were freed"
+        );
+        let got = std::fs::read(&path).unwrap();
+        assert!(got[..PIECE] == data[..PIECE], "the previous piece changed");
+        assert!(
+            got[PIECE * 2..] == data[PIECE * 2..],
+            "the next piece changed"
+        );
+        assert!(got[PIECE..PIECE * 2].iter().all(|b| *b == 0));
     }
 
     // The fallback itself, at an offset a 32-bit off_t cannot hold: the path a 32-bit
