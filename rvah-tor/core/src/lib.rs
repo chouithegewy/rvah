@@ -5,6 +5,7 @@
 
 pub mod tor;
 pub mod tor_http;
+pub mod trackers;
 
 pub use tor::{Group, Tor, TorConnector, TorStatus};
 pub use tor_http::{HttpTarget, http_target, tor_http_get};
