@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-use tracker_comms::{TrackerComms, UdpTrackerClient};
+use tracker_comms::{TrackerComms, TrackerFetch};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -117,8 +117,7 @@ pub struct Session {
     listen_addr: Option<SocketAddr>,
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
-    reqwest_client: reqwest::Client,
-    udp_tracker_client: UdpTrackerClient,
+    tracker_fetch: Option<TrackerFetch>,
     disable_trackers: bool,
 
     // Lifecycle management
@@ -158,25 +157,6 @@ pub struct Session {
 /// https://nyaa.si/download/1234567.torrent.
 fn is_bare_info_hash(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-async fn torrent_from_url(
-    reqwest_client: &reqwest::Client,
-    url: &str,
-) -> anyhow::Result<ParsedTorrentFile> {
-    let response = reqwest_client
-        .get(url)
-        .send()
-        .await
-        .context("error downloading torrent metadata")?;
-    if !response.status().is_success() {
-        bail!("GET {} returned {}", url, response.status())
-    }
-    let b = response
-        .bytes()
-        .await
-        .with_context(|| format!("error reading response body from {url}"))?;
-    torrent_from_bytes(b).context("error decoding torrent")
 }
 
 fn compute_only_files_regex<ByteBuf: AsRef<[u8]>>(
@@ -434,6 +414,11 @@ pub struct SessionOptions {
     /// Disable tracker communication
     pub disable_trackers: bool,
 
+    /// Performs every tracker request (HTTP(S) announces only; UDP trackers are
+    /// not supported). It receives the complete announce URL and returns the raw
+    /// response body. `None` means trackers are not used at all.
+    pub tracker_fetch: Option<TrackerFetch>,
+
     /// Enable fastresume, to restore state quickly after restart.
     pub fastresume: bool,
 
@@ -494,6 +479,7 @@ impl Default for SessionOptions {
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
             disable_trackers: false,
+            tracker_fetch: None,
             fastresume: false,
             persistence: None,
             peer_id: None,
@@ -710,27 +696,6 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
-            let reqwest_client = {
-                let builder = if let Some(proxy_url) = proxy_url {
-                    let proxy = reqwest::Proxy::all(proxy_url)
-                        .context("error creating socks5 proxy for HTTP")?;
-                    reqwest::Client::builder().proxy(proxy)
-                } else {
-                    #[allow(unused_mut)]
-                    let mut b = reqwest::Client::builder();
-                    #[cfg(not(windows))]
-                    if let Some(bd) = opts.bind_device_name.as_ref() {
-                        b = b.interface(bd);
-                    }
-                    b
-                };
-
-                builder
-                    .user_agent(&client_name_and_version)
-                    .build()
-                    .context("error building HTTP(S) client")?
-            };
-
             let stream_connector = Arc::new(
                 StreamConnector::new(StreamConnectorArgs {
                     enable_tcp: opts.connect.as_ref().map(|c| c.enable_tcp).unwrap_or(true),
@@ -747,31 +712,15 @@ impl Session {
                 .context("error creating stream connector")?,
             );
 
-            let blocklist = if let Some(blocklist_url) = opts.blocklist_url {
-                info!(url = blocklist_url, "loading p2p blocklist");
-                let bl = IpRanges::load_from_url(&reqwest_client, &blocklist_url)
-                    .await
-                    .with_context(|| format!("error reading blocklist from {blocklist_url}"))?;
-                info!(len = bl.len(), "loaded blocklist");
-                bl
-            } else {
-                IpRanges::default()
-            };
+            if opts.blocklist_url.is_some() {
+                bail!("blocklist_url is not supported in this fork");
+            }
+            let blocklist = IpRanges::default();
 
-            let allowlist = if let Some(allowlist_url) = opts.allowlist_url {
-                info!(url = allowlist_url, "loading p2p allowlist");
-                let al = IpRanges::load_from_url(&reqwest_client, &allowlist_url)
-                    .await
-                    .with_context(|| format!("error reading allowlist from {allowlist_url}"))?;
-                info!(len = al.len(), "loaded allowlist");
-                Some(al)
-            } else {
-                None
-            };
-
-            let udp_tracker_client = UdpTrackerClient::new(token.clone(), bind_device.as_ref())
-                .await
-                .context("error creating UDP tracker client")?;
+            if opts.allowlist_url.is_some() {
+                bail!("allowlist_url is not supported in this fork");
+            }
+            let allowlist = None;
 
             let lsd = {
                 if opts.disable_local_service_discovery {
@@ -803,14 +752,13 @@ impl Session {
                 announce_port: listen_result.as_ref().and_then(|l| l.announce_port),
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
-                reqwest_client,
+                tracker_fetch: opts.tracker_fetch,
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
                 concurrent_initialize_semaphore: Arc::new(tokio::sync::Semaphore::new(
                     opts.concurrent_init_limit.unwrap_or(3),
                 )),
-                udp_tracker_client,
                 ratelimits: Limits::new(opts.ratelimits),
                 ipv4_only: opts.ipv4_only,
                 trackers: opts.trackers,
@@ -1138,7 +1086,10 @@ impl Session {
                         AddTorrent::Url(url)
                             if url.starts_with("http://") || url.starts_with("https://") =>
                         {
-                            torrent_from_url(&self.reqwest_client, &url).await?
+                            bail!(
+                                "fetching a .torrent over HTTP is not supported in this fork: {:?}",
+                                url
+                            )
                         }
                         AddTorrent::Url(url) => {
                             bail!(
@@ -1273,7 +1224,13 @@ impl Session {
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(
+                            info_hash,
+                            peer_rx,
+                            &trackers,
+                            opts.peer_opts,
+                            opts.peer_limit.or(self.peer_limit),
+                        )
                         .await?;
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
@@ -1586,16 +1543,17 @@ impl Session {
             info_hash,
             session: self.clone(),
         };
-        let tracker_rx = TrackerComms::start(
-            info_hash,
-            self.peer_id,
-            trackers.into_iter().collect(),
-            Box::new(tracker_rx_stats),
-            force_tracker_interval,
-            self.announce_port().unwrap_or(4240),
-            self.reqwest_client.clone(),
-            self.udp_tracker_client.clone(),
-        );
+        let tracker_rx = self.tracker_fetch.clone().and_then(|fetch| {
+            TrackerComms::start(
+                info_hash,
+                self.peer_id,
+                trackers.into_iter().collect(),
+                Box::new(tracker_rx_stats),
+                force_tracker_interval,
+                self.announce_port().unwrap_or(4240),
+                fetch,
+            )
+        });
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None
@@ -1656,6 +1614,7 @@ impl Session {
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
+        peer_limit: Option<usize>,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
             self.peer_id,
@@ -1665,6 +1624,7 @@ impl Session {
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
             self.client_name_and_version.clone(),
+            peer_limit.unwrap_or(128),
         )
         .await
         {
@@ -1830,6 +1790,19 @@ mod tests {
 
     use super::{is_bare_info_hash, torrent_file_from_info_bytes};
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use futures::FutureExt;
+    use futures::future::BoxFuture;
+    use tracker_comms::TrackerFetch;
+
+    use crate::{
+        AddTorrent, AddTorrentOptions, BoxPeerStream, ConnectionOptions, PeerConnector, Session,
+        SessionOptions,
+    };
+
     #[test]
     fn test_is_bare_info_hash() {
         assert!(is_bare_info_hash(
@@ -1867,5 +1840,234 @@ mod tests {
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+    }
+
+    const MAGNET: &str = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    const MAGNET_WITH_TRACKERS: &str = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\
+        &tr=udp%3A%2F%2Ft.example%3A1337%2Fannounce&tr=http%3A%2F%2Ft.example%2Fannounce";
+
+    // Counts calls and refuses every connection.
+    struct CountingFailingConnector {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl PeerConnector for CountingFailingConnector {
+        fn connect(
+            &self,
+            _addr: std::net::SocketAddr,
+        ) -> BoxFuture<'static, std::io::Result<BoxPeerStream>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "tunnel refused",
+                ))
+            })
+        }
+    }
+
+    fn counting_failing_connector() -> (Arc<dyn PeerConnector>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let connector = CountingFailingConnector {
+            calls: calls.clone(),
+        };
+        (Arc::new(connector), calls)
+    }
+
+    // No DHT, LSD, listener or persistence; peers only through `connector`.
+    fn closed_opts(
+        connector: Arc<dyn PeerConnector>,
+        tracker_fetch: Option<TrackerFetch>,
+    ) -> SessionOptions {
+        SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            listen: None,
+            persistence: None,
+            tracker_fetch,
+            connect: Some(ConnectionOptions {
+                custom_connector: Some(connector),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    async fn closed_session(dir: &tempfile::TempDir, opts: SessionOptions) -> Arc<Session> {
+        Session::new_with_opts(dir.path().to_owned(), opts)
+            .await
+            .unwrap()
+    }
+
+    /// Runs the named test alone in a child process, so that sockets opened by
+    /// tests running in parallel do not show up in its `/proc/self/fd` counts.
+    /// Returns true in the child, where the test body runs.
+    #[cfg(target_os = "linux")]
+    fn run_alone(name: &str) -> bool {
+        const VAR: &str = "LIBRQBIT_TEST_RUN_ALONE";
+        if std::env::var(VAR).as_deref() == Ok(name) {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1", "--nocapture"])
+            .env(VAR, name)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{name} failed in its own process:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    fn socket_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .filter(|target| target.to_string_lossy().starts_with("socket:"))
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_without_tracker_fetch_opens_no_sockets() {
+        if !run_alone("session::tests::session_without_tracker_fetch_opens_no_sockets") {
+            return;
+        }
+        runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (connector, _) = counting_failing_connector();
+            let before = socket_fds();
+            let session = closed_session(&dir, closed_opts(connector, None)).await;
+            assert_eq!(socket_fds(), before);
+            drop(session);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trackers_go_only_through_the_fetch_and_open_no_sockets() {
+        if !run_alone("session::tests::trackers_go_only_through_the_fetch_and_open_no_sockets") {
+            return;
+        }
+        runtime().block_on(async {
+            let seen = Arc::new(Mutex::new(Vec::<url::Url>::new()));
+            let fetch: TrackerFetch = {
+                let seen = seen.clone();
+                Arc::new(move |url| {
+                    seen.lock().unwrap().push(url);
+                    async { anyhow::bail!("no tracker in this test") }.boxed()
+                })
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let (connector, _) = counting_failing_connector();
+            let before = socket_fds();
+            let session = closed_session(&dir, closed_opts(connector, Some(fetch))).await;
+            assert_eq!(socket_fds(), before);
+
+            let add = tokio::spawn({
+                let session = session.clone();
+                async move {
+                    session
+                        .add_torrent(AddTorrent::from_url(MAGNET_WITH_TRACKERS), None)
+                        .await
+                        .map(|_| ())
+                }
+            });
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(socket_fds(), before);
+
+            let seen = seen.lock().unwrap().clone();
+            assert!(!seen.is_empty(), "the HTTP tracker was never asked");
+            assert!(seen.iter().all(|u| u.scheme() != "udp"), "{seen:?}");
+            assert!(seen.iter().all(|u| u.scheme() == "http"), "{seen:?}");
+            add.abort();
+        });
+    }
+
+    #[tokio::test]
+    async fn session_forwards_the_custom_connector() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = listener.local_addr().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (connector, calls) = counting_failing_connector();
+        let session = closed_session(&dir, closed_opts(connector, None)).await;
+        let add = tokio::spawn({
+            let session = session.clone();
+            async move {
+                let opts = AddTorrentOptions {
+                    initial_peers: Some(vec![peer]),
+                    ..Default::default()
+                };
+                session
+                    .add_torrent(AddTorrent::from_url(MAGNET), Some(opts))
+                    .await
+                    .map(|_| ())
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(calls.load(Ordering::SeqCst) >= 1, "connector never called");
+        // A direct connection would have reached the listener by now.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        add.abort();
+    }
+
+    #[tokio::test]
+    async fn torrent_over_http_is_not_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (connector, _) = counting_failing_connector();
+        let session = closed_session(&dir, closed_opts(connector, None)).await;
+        let err = session
+            .add_torrent(AddTorrent::from_url("http://t.example/a.torrent"), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn blocklist_and_allowlist_urls_are_not_supported() {
+        for blocklist in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (connector, _) = counting_failing_connector();
+            let list = Some("http://t.example/list".to_owned());
+            let opts = if blocklist {
+                SessionOptions {
+                    blocklist_url: list,
+                    ..closed_opts(connector, None)
+                }
+            } else {
+                SessionOptions {
+                    allowlist_url: list,
+                    ..closed_opts(connector, None)
+                }
+            };
+            let err = Session::new_with_opts(dir.path().to_owned(), opts)
+                .await
+                .err()
+                .unwrap();
+            assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+        }
     }
 }

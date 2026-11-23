@@ -48,7 +48,7 @@ package = "librqbit-bencode"
 version = "9.1.0"
 package = "librqbit-buffers"
 
-[dependencies.byteorder]
+[dependencies.bytes]
 version = "1"
 
 [dependencies.futures]
@@ -61,19 +61,8 @@ version = "0.15"
 version = "9.1.0"
 default-features = false
 
-[dependencies.librqbit-dualstack-sockets]
-version = "0.7"
-
-[dependencies.parking_lot]
-version = "0.12"
-
 [dependencies.rand]
 version = "0.10"
-
-[dependencies.reqwest]
-version = "0.13"
-features = ["json"]
-default-features = false
 
 [dependencies.serde]
 version = "1"
@@ -87,9 +76,6 @@ version = "3"
 [dependencies.tokio]
 version = "1"
 
-[dependencies.tokio-util]
-version = "0.7"
-
 [dependencies.tracing]
 version = "0.1"
 
@@ -99,3 +85,10 @@ default-features = false
 
 [dependencies.urlencoding]
 version = "2"
+
+[dev-dependencies.tokio]
+version = "1"
+features = [
+    "macros",
+    "rt",
+]

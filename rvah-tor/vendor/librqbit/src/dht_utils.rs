@@ -27,6 +27,7 @@ pub enum ReadMetainfoResult<Rx> {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unpin>(
     peer_id: Id20,
     info_hash: Id20,
@@ -35,11 +36,12 @@ pub async fn read_metainfo_from_peer_receiver<A: Stream<Item = SocketAddr> + Unp
     peer_connection_options: Option<PeerConnectionOptions>,
     connector: Arc<StreamConnector>,
     client_name_and_version: String,
+    max_parallel: usize,
 ) -> ReadMetainfoResult<A> {
     let mut seen = HashSet::<SocketAddr>::new();
     let mut addrs = addrs_stream;
 
-    let semaphore = tokio::sync::Semaphore::new(128);
+    let semaphore = tokio::sync::Semaphore::new(max_parallel);
 
     let read_info_guarded = |addr| {
         let semaphore = &semaphore;
@@ -146,11 +148,55 @@ mod tests {
             None,
             Arc::new(StreamConnector::new(Default::default()).await.unwrap()),
             crate::client_name_and_version().to_owned(),
+            128,
         )
         .await
         {
             ReadMetainfoResult::Found { info, .. } => dbg!(info),
             ReadMetainfoResult::ChannelClosed { .. } => todo!("should not have happened"),
         };
+    }
+
+    // Counts calls and never connects.
+    struct HangingConnector {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::PeerConnector for HangingConnector {
+        fn connect(
+            &self,
+            _addr: SocketAddr,
+        ) -> futures::future::BoxFuture<'static, std::io::Result<crate::BoxPeerStream>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(futures::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_attempts_are_limited_by_max_parallel() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connector = StreamConnector::new(crate::stream_connect::StreamConnectorArgs {
+            custom_connector: Some(Arc::new(HangingConnector {
+                calls: calls.clone(),
+            })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addrs = (1..=10)
+            .map(|i| SocketAddr::from(([198, 51, 100, i], 6881)))
+            .collect::<Vec<_>>();
+        let read = read_metainfo_from_peer_receiver(
+            Id20::new([1; 20]),
+            Id20::new([2; 20]),
+            Vec::new(),
+            futures::stream::iter(addrs),
+            None,
+            Arc::new(connector),
+            crate::client_name_and_version().to_owned(),
+            3,
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), read).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 }

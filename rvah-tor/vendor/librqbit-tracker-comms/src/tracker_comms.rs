@@ -1,30 +1,29 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::net::SocketAddrV4;
-use std::net::SocketAddrV6;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use anyhow::bail;
 use backon::ExponentialBuilder;
 use backon::Retryable;
-use futures::FutureExt;
 use futures::StreamExt;
-use futures::future::Either;
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::stream::FuturesUnordered;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::debug_span;
 use tracing::trace;
-use tracing::trace_span;
 use url::Url;
 
 use crate::tracker_comms_http;
-use crate::tracker_comms_udp;
-use crate::tracker_comms_udp::UdpTrackerClient;
 use librqbit_core::hash_id::Id20;
+
+/// Performs one tracker request. It receives the complete announce URL (query
+/// string included) and returns the raw response body, which the caller parses.
+/// Transport, name resolution and timeouts are entirely up to the function.
+pub type TrackerFetch =
+    Arc<dyn Fn(Url) -> BoxFuture<'static, anyhow::Result<bytes::Bytes>> + Send + Sync>;
 
 pub struct TrackerComms {
     info_hash: Id20,
@@ -34,7 +33,7 @@ pub struct TrackerComms {
     tx: Sender,
     // This MUST be set as trackers don't work with 0 port.
     announce_port: u16,
-    reqwest_client: reqwest::Client,
+    fetch: TrackerFetch,
     key: u32,
 }
 
@@ -83,58 +82,15 @@ impl TorrentStatsProvider for () {
 type Sender = tokio::sync::mpsc::Sender<SocketAddr>;
 
 enum SupportedTracker {
-    Udp(Url),
     Http(Url),
 }
 
 impl std::fmt::Debug for SupportedTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SupportedTracker::Udp(u) => std::fmt::Display::fmt(u, f),
             SupportedTracker::Http(u) => std::fmt::Display::fmt(u, f),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum UdpTrackerResolveResult {
-    One(SocketAddr),
-    Two(SocketAddrV4, SocketAddrV6),
-}
-
-async fn udp_tracker_to_socket_addrs(
-    host: url::Host<&str>,
-    port: u16,
-) -> anyhow::Result<UdpTrackerResolveResult> {
-    let res = match host {
-        url::Host::Domain(name) => {
-            // Use the first IPv4 and the first IPv6 addresses only.
-
-            let mut v4: Option<SocketAddrV4> = None;
-            let mut v6: Option<SocketAddrV6> = None;
-            for addr in tokio::net::lookup_host((name, port))
-                .await
-                .with_context(|| format!("error looking up hostname {name}"))?
-            {
-                match (v4, v6, addr) {
-                    (None, _, SocketAddr::V4(addr)) => v4 = Some(addr),
-                    (_, None, SocketAddr::V6(addr)) => v6 = Some(addr),
-                    _ => continue,
-                }
-            }
-            let res = match (v4, v6) {
-                (Some(v4), Some(v6)) => UdpTrackerResolveResult::Two(v4, v6),
-                (Some(v4), None) => UdpTrackerResolveResult::One(v4.into()),
-                (None, Some(v6)) => UdpTrackerResolveResult::One(v6.into()),
-                _ => anyhow::bail!("zero addresses returned looking up {name}"),
-            };
-            trace!(?res, "resolved");
-            res
-        }
-        url::Host::Ipv4(addr) => UdpTrackerResolveResult::One((addr, port).into()),
-        url::Host::Ipv6(addr) => UdpTrackerResolveResult::One((addr, port).into()),
-    };
-    Ok(res)
 }
 
 impl TrackerComms {
@@ -147,14 +103,16 @@ impl TrackerComms {
         stats: Box<dyn TorrentStatsProvider>,
         force_interval: Option<Duration>,
         announce_port: u16,
-        reqwest_client: reqwest::Client,
-        udp_client: UdpTrackerClient,
+        fetch: TrackerFetch,
     ) -> Option<BoxStream<'static, SocketAddr>> {
         let trackers = trackers
             .into_iter()
             .filter_map(|t| match t.scheme() {
                 "http" | "https" => Some(SupportedTracker::Http(t)),
-                "udp" => Some(SupportedTracker::Udp(t)),
+                "udp" => {
+                    debug!("UDP trackers are not supported, ignoring {}", t);
+                    None
+                }
                 _ => {
                     debug!("unsupported tracker URL: {}", t);
                     None
@@ -179,12 +137,12 @@ impl TrackerComms {
                 force_tracker_interval: force_interval,
                 tx,
                 announce_port,
-                reqwest_client,
+                fetch,
                 key: rand::random(),
             });
             let mut futures = FuturesUnordered::new();
             for tracker in trackers {
-                futures.push(comms.add_tracker(tracker, &udp_client))
+                futures.push(comms.add_tracker(tracker))
             }
             while !(futures.is_empty()) {
                 tokio::select! {
@@ -208,19 +166,9 @@ impl TrackerComms {
     fn add_tracker(
         &self,
         url: SupportedTracker,
-        client: &UdpTrackerClient,
-    ) -> Either<
-        impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send,
-        impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send,
-    > {
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + '_ + Send {
         let info_hash = self.info_hash;
         match url {
-            SupportedTracker::Udp(url) => {
-                let span = debug_span!(parent: None, "udp_tracker", tracker = %url, info_hash = ?info_hash);
-                self.task_single_tracker_monitor_udp(url, client.clone())
-                    .instrument(span)
-                    .right_future()
-            }
             SupportedTracker::Http(url) => {
                 let span = debug_span!(
                     parent: None,
@@ -228,9 +176,7 @@ impl TrackerComms {
                     tracker = %url,
                     info_hash = ?info_hash
                 );
-                self.task_single_tracker_monitor_http(url)
-                    .instrument(span)
-                    .left_future()
+                self.task_single_tracker_monitor_http(url).instrument(span)
             }
         }
     }
@@ -290,11 +236,7 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
-        if !response.status().is_success() {
-            anyhow::bail!("tracker responded with {:?}", response.status());
-        }
-        let bytes = response.bytes().await?;
+        let bytes = (self.fetch)(url).await?;
         if let Ok((error, _)) =
             bencode::from_bytes_with_rest::<tracker_comms_http::TrackerError>(&bytes)
         {
@@ -317,122 +259,163 @@ impl TrackerComms {
             response.min_interval.unwrap_or(response.interval),
         ))
     }
+}
 
-    async fn task_single_tracker_monitor_udp(
-        &self,
-        url: Url,
-        client: UdpTrackerClient,
-    ) -> anyhow::Result<()> {
-        if url.scheme() != "udp" {
-            bail!("expected UDP scheme in {}", url);
-        }
-        let (host, port) = (
-            url.host().context("missing host")?,
-            url.port().context("missing port")?,
-        );
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+    use std::net::SocketAddrV4;
+    use std::sync::Mutex;
 
-        let mut sleep_interval: Option<Duration> = None;
-        let mut prev_addrs: Option<UdpTrackerResolveResult> = None;
-        loop {
-            if let Some(i) = sleep_interval {
-                trace!(interval=?sleep_interval, "sleeping");
-                tokio::time::sleep(i).await;
-            }
+    use bytes::Bytes;
 
-            // This should retry forever until the addrs are resolved.
-            let addrs = (async || {
-                udp_tracker_to_socket_addrs(host.clone(), port)
-                    .instrument(trace_span!("resolve", ?host))
-                    .await
-                    .or_else(|err| prev_addrs.ok_or(err))
-            })
-            .retry(
-                ExponentialBuilder::new()
-                    .without_max_times()
-                    .with_max_delay(Duration::from_secs(60))
-                    .with_jitter(),
-            )
-            .notify(|err, retry| debug!(retry_in=?retry, "error resolving tracker: {err:#}"))
-            .await
-            .context("this shouldn't happen: failed resolving tracker addrs")?;
-
-            prev_addrs = Some(addrs);
-
-            match addrs {
-                UdpTrackerResolveResult::One(addr) => {
-                    match self
-                        .tracker_one_request_udp(addr, &client)
-                        .instrument(trace_span!("udp request", ?addr))
-                        .await
-                    {
-                        Ok(sleep) => sleep_interval = Some(sleep),
-                        Err(_) => {
-                            sleep_interval = Some(sleep_interval.unwrap_or(Duration::from_secs(60)))
-                        }
-                    }
-                }
-                UdpTrackerResolveResult::Two(v4, v6) => {
-                    let (r4, r6) = tokio::join!(
-                        self.tracker_one_request_udp(v4.into(), &client)
-                            .instrument(trace_span!("udp request", addr=?v4)),
-                        self.tracker_one_request_udp(v6.into(), &client)
-                            .instrument(trace_span!("udp request", addr=?v6))
-                    );
-                    sleep_interval = Some(
-                        r4.or(r6)
-                            .ok()
-                            .or(sleep_interval)
-                            .unwrap_or(Duration::from_secs(60)),
-                    )
-                }
-            }
-        }
+    fn ih() -> Id20 {
+        Id20::new([1; 20])
     }
 
-    async fn tracker_one_request_udp(
-        &self,
-        addr: SocketAddr,
-        client: &UdpTrackerClient,
-    ) -> anyhow::Result<Duration> {
-        use tracker_comms_udp::*;
+    fn pid() -> Id20 {
+        Id20::new([2; 20])
+    }
 
-        let stats = self.stats.get();
-        let request = AnnounceFields {
-            info_hash: self.info_hash,
-            peer_id: self.peer_id,
-            downloaded: stats.downloaded_bytes,
-            left: stats.get_left_to_download_bytes(),
-            uploaded: stats.uploaded_bytes,
-            event: match stats.torrent_state {
-                TrackerCommsStatsState::None => EVENT_NONE,
-                TrackerCommsStatsState::Initializing => EVENT_STARTED,
-                TrackerCommsStatsState::Paused => EVENT_STOPPED,
-                TrackerCommsStatsState::Live => {
-                    if stats.is_completed() {
-                        EVENT_COMPLETED
-                    } else {
-                        EVENT_STARTED
-                    }
-                }
-            },
-            key: self.key,
-            port: self.announce_port,
+    fn urls(urls: &[&str]) -> HashSet<Url> {
+        urls.iter().map(|u| u.parse().unwrap()).collect()
+    }
+
+    fn stats() -> Box<dyn TorrentStatsProvider> {
+        Box::new(())
+    }
+
+    /// A compact announce response listing the given IPv4 peers.
+    fn bencoded_peers(peers: &[&str]) -> Bytes {
+        let mut compact = Vec::new();
+        for p in peers {
+            let addr: SocketAddrV4 = p.parse().unwrap();
+            compact.extend_from_slice(&addr.ip().octets());
+            compact.extend_from_slice(&addr.port().to_be_bytes());
+        }
+        let mut body = format!("d8:intervali1800e5:peers{}:", compact.len()).into_bytes();
+        body.extend_from_slice(&compact);
+        body.push(b'e');
+        body.into()
+    }
+
+    /// A fetch that answers every request with `body` and records the URLs.
+    fn recording_fetch(body: Bytes) -> (TrackerFetch, Arc<Mutex<Vec<Url>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fetch: TrackerFetch = {
+            let seen = seen.clone();
+            Arc::new(move |url| {
+                seen.lock().unwrap().push(url);
+                let body = body.clone();
+                async move { Ok(body) }.boxed()
+            })
         };
+        (fetch, seen)
+    }
 
-        match client.announce(addr, request).await {
-            Ok(response) => {
-                trace!(len = response.addrs.len(), "received announce response");
-                for addr in response.addrs {
-                    self.tx.send(addr).await.context("rx closed")?;
-                }
-                let sleep = response.interval.max(5);
-                let sleep = Duration::from_secs(sleep as u64);
-                Ok(sleep)
-            }
-            Err(e) => {
-                debug!(?addr, "error reading announce response: {e:#}");
-                Err(e)
+    fn noop_fetch() -> TrackerFetch {
+        Arc::new(|_| async { anyhow::bail!("no fetch in this test") }.boxed())
+    }
+
+    #[tokio::test]
+    async fn udp_trackers_are_ignored() {
+        let (fetch, seen) = recording_fetch(bencoded_peers(&["198.51.100.4:51413"]));
+        let rx = TrackerComms::start(
+            ih(),
+            pid(),
+            urls(&[
+                "udp://t.example:1337/announce",
+                "http://t.example:1337/announce",
+            ]),
+            stats(),
+            None,
+            0,
+            fetch,
+        )
+        .unwrap();
+        let first = rx.take(1).collect::<Vec<_>>().await;
+        assert_eq!(first, vec!["198.51.100.4:51413".parse().unwrap()]);
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|u: &Url| u.scheme() == "http")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_udp_trackers_means_no_trackers() {
+        assert!(
+            TrackerComms::start(
+                ih(),
+                pid(),
+                urls(&["udp://t.example:1337"]),
+                stats(),
+                None,
+                0,
+                noop_fetch()
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_gets_the_full_announce_url() {
+        let (fetch, seen) = recording_fetch(bencoded_peers(&["203.0.113.9:6881"]));
+        let rx = TrackerComms::start(
+            ih(),
+            pid(),
+            urls(&["https://t.example/announce?passkey=abc"]),
+            stats(),
+            None,
+            6881,
+            fetch,
+        )
+        .unwrap();
+        let first = rx.take(1).collect::<Vec<SocketAddr>>().await;
+        assert_eq!(first, vec!["203.0.113.9:6881".parse().unwrap()]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let url = &seen[0];
+        assert_eq!(url.host_str(), Some("t.example"));
+        assert_eq!(url.path(), "/announce");
+        let query = url.query().unwrap();
+        assert!(query.contains("info_hash="), "{query}");
+        assert!(query.contains("port=6881"), "{query}");
+        assert!(query.contains("passkey=abc"), "{query}");
+    }
+
+    #[test]
+    fn the_crate_has_no_udp_socket_code() {
+        // Built with concat! so that this file does not match itself.
+        let needles = [
+            concat!("Udp", "Socket"),
+            concat!("lookup", "_host"),
+            concat!("tokio", "::net"),
+            concat!("tracker_comms", "_udp"),
+        ];
+        for (name, src) in [
+            ("lib.rs", include_str!("lib.rs")),
+            ("tracker_comms.rs", include_str!("tracker_comms.rs")),
+            (
+                "tracker_comms_http.rs",
+                include_str!("tracker_comms_http.rs"),
+            ),
+        ] {
+            for needle in needles {
+                assert!(!src.contains(needle), "{name} contains {needle}");
             }
         }
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = std::fs::read_dir(src_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        files.sort();
+        assert_eq!(
+            files,
+            ["lib.rs", "tracker_comms.rs", "tracker_comms_http.rs"]
+        );
     }
 }
