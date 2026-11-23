@@ -281,9 +281,14 @@ tunnels is allowed; see Decided)*.
   cleared, so a later seek back fetches it again, and a peer asking for it
   is refused. The test only deleted behind the engine's back, which is safe
   only while nothing reads the hole.
-- Budget: a setting. Default `min(256 MiB, 20% of free storage)`, never
-  below 96 MiB; below that the companion refuses to start a stream and says
-  why.
+- Budget: a setting. Default `min(256 MiB, 20% of free storage)`.
+- **When storage is nearly full, the cache shrinks and the person is
+  warned** *(owner, 2026-11-23)*: the stream still starts, with a smaller
+  window (see the order below), and both RVAH's waiting screen and the
+  companion say "Low storage: playing with a small cache; expect more
+  buffering and slower seeking". Only below 32 MiB, where one segment and
+  the pieces in flight no longer fit, does the companion refuse, and say
+  why *(the 32 MiB floor is a call)*.
 - The window is sized in bytes from the bitrate: the file's size divided by
   the runtime RVAH passes, else measured from the player's reads, else
   8 Mbit/s. At 9 Mbit/s the full window is about 170 MiB, which fits the
@@ -401,6 +406,8 @@ player's normal buffering state.
 - Keep rated pools out of the playback path; replace tunnels by a rule
   relative to the other tunnels, never an absolute speed.
 - The companion is named **rvah-tor** (2026-11-23).
+- When storage is nearly full: a smaller cache with a warning, not a
+  refusal (2026-11-23).
 - **Many tunnels are allowed, in powers of two** (2026-11-23). This
   replaces the anti-goal "many Tor clients or circuits used to multiply
   speed or to appear as many peers", which the owner first kept and then
@@ -436,8 +443,6 @@ player's normal buffering state.
 
 ## Open: for the owner
 
-- **Where the cache lives when storage is nearly full**: refuse to play, or
-  allow a smaller cache with a warning.
 - **A stream that is too slow for its bitrate**: keep playing with stalls,
   or stop and offer a smaller release.
 
