@@ -9,12 +9,10 @@
 //! and errors handed to callers carry none of them.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use futures::FutureExt;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
@@ -25,6 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 
 use crate::api::{DeadReason, PrepareError, PrepareRequest, Stage, State, StreamId, StreamStatus};
+use crate::peer_book::{InfoHash, PeerBook};
 use crate::pick::pick_file;
 use crate::trackers;
 
@@ -66,11 +65,9 @@ const PEER_LIMIT: usize = 60;
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PEER_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-type InfoHash = [u8; 20];
-
 /// Locks a mutex, ignoring poisoning: every value behind these locks stays
 /// consistent between statements.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -499,177 +496,6 @@ fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The distinct peer addresses trackers named, per info hash, for the
-/// streams being watched. Before the metadata arrives the engine exposes
-/// nothing per torrent, so the tracker answers are counted here.
-#[derive(Clone, Default)]
-struct PeerBook(Arc<Mutex<HashMap<InfoHash, HashSet<SocketAddr>>>>);
-
-impl PeerBook {
-    fn watch(&self, info_hash: InfoHash) {
-        lock(&self.0).entry(info_hash).or_default();
-    }
-
-    fn forget(&self, info_hash: &InfoHash) {
-        lock(&self.0).remove(info_hash);
-    }
-
-    fn count(&self, info_hash: &InfoHash) -> u32 {
-        lock(&self.0)
-            .get(info_hash)
-            .map_or(0, |peers| peers.len().try_into().unwrap_or(u32::MAX))
-    }
-
-    fn record(&self, info_hash: &InfoHash, found: Vec<SocketAddr>) {
-        if let Some(peers) = lock(&self.0).get_mut(info_hash) {
-            peers.extend(found);
-        }
-    }
-
-    /// The transport's tracker fetch, recording the peers of every answer.
-    fn counting(&self, inner: TrackerFetch) -> TrackerFetch {
-        let book = self.clone();
-        Arc::new(move |url: url::Url| {
-            let info_hash = announce_info_hash(&url);
-            let answer = inner(url);
-            let book = book.clone();
-            async move {
-                let body = answer.await?;
-                if let Some(info_hash) = info_hash {
-                    book.record(&info_hash, tracker_peers(&body));
-                }
-                Ok(body)
-            }
-            .boxed()
-        })
-    }
-}
-
-/// The `info_hash` parameter of an announce URL (raw bytes, percent-encoded).
-fn announce_info_hash(url: &url::Url) -> Option<InfoHash> {
-    let value = url
-        .query()?
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("info_hash="))?;
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(20);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out.try_into().ok()
-}
-
-/// A bencoded value, as far as peer lists need one.
-enum Bencode<'a> {
-    Int(i64),
-    Bytes(&'a [u8]),
-    List(Vec<Bencode<'a>>),
-    Dict(Vec<(&'a [u8], Bencode<'a>)>),
-}
-
-/// Parses the bencoded value at the start of `b`; returns it and the rest.
-fn bdecode(b: &[u8], depth: u8) -> Option<(Bencode<'_>, &[u8])> {
-    if depth > 16 {
-        return None;
-    }
-    match *b.first()? {
-        b'i' => {
-            let end = b.iter().position(|&c| c == b'e')?;
-            let value = std::str::from_utf8(&b[1..end]).ok()?.parse().ok()?;
-            Some((Bencode::Int(value), &b[end + 1..]))
-        }
-        b'l' => {
-            let mut rest = &b[1..];
-            let mut items = Vec::new();
-            while *rest.first()? != b'e' {
-                let (item, next) = bdecode(rest, depth + 1)?;
-                items.push(item);
-                rest = next;
-            }
-            Some((Bencode::List(items), &rest[1..]))
-        }
-        b'd' => {
-            let mut rest = &b[1..];
-            let mut items = Vec::new();
-            while *rest.first()? != b'e' {
-                let (Bencode::Bytes(key), next) = bdecode(rest, depth + 1)? else {
-                    return None;
-                };
-                let (value, next) = bdecode(next, depth + 1)?;
-                items.push((key, value));
-                rest = next;
-            }
-            Some((Bencode::Dict(items), &rest[1..]))
-        }
-        b'0'..=b'9' => {
-            let colon = b.iter().position(|&c| c == b':')?;
-            let len: usize = std::str::from_utf8(&b[..colon]).ok()?.parse().ok()?;
-            let start = colon + 1;
-            let end = start.checked_add(len)?;
-            Some((Bencode::Bytes(b.get(start..end)?), &b[end..]))
-        }
-        _ => None,
-    }
-}
-
-/// The peer addresses of a tracker answer: `peers` (compact IPv4, or a list
-/// of `{ip, port}` dictionaries) and `peers6` (compact IPv6). An unreadable
-/// answer names none.
-fn tracker_peers(body: &[u8]) -> Vec<SocketAddr> {
-    let Some((Bencode::Dict(items), _)) = bdecode(body, 0) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (key, value) in &items {
-        match (*key, value) {
-            (b"peers", Bencode::Bytes(data)) => {
-                out.extend(data.as_chunks::<6>().0.iter().map(|c| {
-                    let ip = Ipv4Addr::new(c[0], c[1], c[2], c[3]);
-                    SocketAddr::new(IpAddr::V4(ip), u16::from_be_bytes([c[4], c[5]]))
-                }));
-            }
-            (b"peers", Bencode::List(list)) => out.extend(list.iter().filter_map(dict_peer)),
-            (b"peers6", Bencode::Bytes(data)) => {
-                out.extend(data.as_chunks::<18>().0.iter().map(|c| {
-                    let mut octets = [0u8; 16];
-                    octets.copy_from_slice(&c[..16]);
-                    let port = u16::from_be_bytes([c[16], c[17]]);
-                    SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)
-                }));
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// A peer given as a `{ip, port}` dictionary.
-fn dict_peer(value: &Bencode<'_>) -> Option<SocketAddr> {
-    let Bencode::Dict(items) = value else {
-        return None;
-    };
-    let mut ip = None;
-    let mut port = None;
-    for (key, value) in items {
-        match (*key, value) {
-            (b"ip", Bencode::Bytes(text)) => {
-                ip = std::str::from_utf8(text).ok()?.parse::<IpAddr>().ok();
-            }
-            (b"port", Bencode::Int(number)) => port = u16::try_from(*number).ok(),
-            _ => {}
-        }
-    }
-    Some(SocketAddr::new(ip?, port?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,58 +520,5 @@ mod tests {
         assert_eq!(bitrate_bps(1_000_000, Some(8)), 1_000_000);
         assert_eq!(bitrate_bps(1_000_000, None), 8_000_000);
         assert_eq!(bitrate_bps(1_000_000, Some(0)), 8_000_000);
-    }
-
-    #[test]
-    fn tracker_answers_give_their_peers() {
-        let mut body = b"d8:intervali1800e5:peers12:".to_vec();
-        body.extend_from_slice(&[127, 0, 0, 1, 0x1a, 0xe1, 192, 0, 2, 7, 0, 80]);
-        body.extend_from_slice(b"6:peers618:");
-        body.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
-        body.extend_from_slice(&[0, 81]);
-        body.push(b'e');
-        assert_eq!(
-            tracker_peers(&body),
-            [
-                "127.0.0.1:6881".parse::<SocketAddr>().unwrap(),
-                "192.0.2.7:80".parse().unwrap(),
-                "[::1]:81".parse().unwrap(),
-            ]
-        );
-
-        let dicts = b"d8:intervali60e5:peersld2:ip9:192.0.2.14:porti6881eed2:ip3:bad4:porti1eeee";
-        assert_eq!(
-            tracker_peers(dicts),
-            ["192.0.2.1:6881".parse::<SocketAddr>().unwrap()]
-        );
-
-        assert!(tracker_peers(b"d14:failure reason3:nope").is_empty());
-        assert!(tracker_peers(b"5:peers").is_empty());
-        assert!(tracker_peers(b"d5:peers999:").is_empty());
-        assert!(tracker_peers(b"").is_empty());
-    }
-
-    #[test]
-    fn the_info_hash_is_read_from_an_announce_url() {
-        let hash: InfoHash = core::array::from_fn(|i| if i == 0 { b'A' } else { i as u8 * 13 });
-        let encoded: String = hash.iter().map(|b| format!("%{b:02X}")).collect();
-        let url: url::Url =
-            format!("http://t.example/announce?info_hash={encoded}&peer_id=x&port=1&passkey=abc")
-                .parse()
-                .unwrap();
-        assert_eq!(announce_info_hash(&url), Some(hash));
-
-        // Unreserved bytes may be left unencoded.
-        let url: url::Url = format!("http://t.example/a?info_hash=AAAAAAAAAAAAAAAAAAA{}", "%00")
-            .parse()
-            .unwrap();
-        let mut expected = [b'A'; 20];
-        expected[19] = 0;
-        assert_eq!(announce_info_hash(&url), Some(expected));
-
-        let short: url::Url = "http://t.example/a?info_hash=%01".parse().unwrap();
-        assert_eq!(announce_info_hash(&short), None);
-        let none: url::Url = "http://t.example/a?x=1".parse().unwrap();
-        assert_eq!(announce_info_hash(&none), None);
     }
 }

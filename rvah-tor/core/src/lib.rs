@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod engine;
+mod peer_book;
 pub mod pick;
 pub mod tor;
 pub mod tor_http;

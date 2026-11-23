@@ -4788,6 +4788,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "librqbit",
+ "librqbit-bencode",
  "rcgen",
  "rustls",
  "serde",
