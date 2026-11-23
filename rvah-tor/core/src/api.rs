@@ -1,0 +1,302 @@
+//! The types the app (and, later, RVAH) exchanges with the core, as JSON.
+//!
+//! The JSON shapes are a contract: enums are snake_case strings, and optional
+//! fields are `null` when absent, never left out.
+
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// What to play: a torrent by its info hash, and which episode of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepareRequest {
+    /// 40 hexadecimal characters (any case).
+    pub info_hash: String,
+    /// The release name, for display only.
+    pub name: String,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    /// The runtime in seconds, when known; it sets the assumed bitrate.
+    pub runtime_s: Option<u32>,
+    /// The release's own trackers, as listed (any scheme; see `trackers`).
+    pub trackers: Vec<String>,
+}
+
+/// A stream's id: 16 lowercase hexadecimal characters that do not reveal the
+/// info hash.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StreamId(pub String);
+
+impl fmt::Display for StreamId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why `prepare` refused.
+///
+/// JSON: `{"error":{"code":"tor_down"|"low_storage"|"bad_request","message":"…"}}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareError {
+    TorDown,
+    LowStorage,
+    BadRequest(String),
+}
+
+impl PrepareError {
+    /// The machine-readable code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            PrepareError::TorDown => "tor_down",
+            PrepareError::LowStorage => "low_storage",
+            PrepareError::BadRequest(_) => "bad_request",
+        }
+    }
+
+    /// A human-readable message. It never carries an address or a URL.
+    pub fn message(&self) -> String {
+        match self {
+            PrepareError::TorDown => "Tor is not connected".to_owned(),
+            PrepareError::LowStorage => "not enough free storage".to_owned(),
+            PrepareError::BadRequest(message) => message.clone(),
+        }
+    }
+}
+
+impl fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code(), self.message())
+    }
+}
+
+impl std::error::Error for PrepareError {}
+
+#[derive(Serialize, Deserialize)]
+struct ErrorBody {
+    code: String,
+    message: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ErrorEnvelope {
+    error: ErrorBody,
+}
+
+impl Serialize for PrepareError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ErrorEnvelope {
+            error: ErrorBody {
+                code: self.code().to_owned(),
+                message: self.message(),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PrepareError {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let ErrorEnvelope { error } = ErrorEnvelope::deserialize(deserializer)?;
+        match error.code.as_str() {
+            "tor_down" => Ok(PrepareError::TorDown),
+            "low_storage" => Ok(PrepareError::LowStorage),
+            "bad_request" => Ok(PrepareError::BadRequest(error.message)),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["tor_down", "low_storage", "bad_request"],
+            )),
+        }
+    }
+}
+
+/// Where a stream is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Starting,
+    Ready,
+    Dead,
+}
+
+/// What a starting stream is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// The transport (Tor) is not ready for traffic.
+    Tor,
+    /// No tracker has named a peer yet.
+    Peers,
+    /// Peers are known; the file list is not.
+    Metadata,
+    /// The file is chosen; the first seconds are not on disk yet.
+    Buffering,
+}
+
+/// Why a stream died.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadReason {
+    NoPeers,
+    NoMetadata,
+    NoVideo,
+    Stalled,
+}
+
+/// A stream's progress, as reported to the app.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamStatus {
+    pub stream_id: String,
+    pub state: State,
+    pub stage: Option<Stage>,
+    pub tor_progress: u8,
+    pub peers_found: u32,
+    pub peers_live: u32,
+    pub buffered_s: f32,
+    pub needed_s: f32,
+    pub file_name: Option<String>,
+    pub file_bytes: Option<u64>,
+    pub bitrate_bps: Option<u64>,
+    pub cache_bytes: u64,
+    pub cache_cap_bytes: u64,
+    pub low_storage: bool,
+    pub warning: Option<String>,
+    pub tunnels: u32,
+    pub swaps: u32,
+    pub wasted_bytes: u64,
+    pub dead_reason: Option<DeadReason>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn status() -> StreamStatus {
+        StreamStatus {
+            stream_id: "0123456789abcdef".into(),
+            state: State::Starting,
+            stage: Some(Stage::Buffering),
+            tor_progress: 100,
+            peers_found: 3,
+            peers_live: 1,
+            buffered_s: 2.5,
+            needed_s: 10.0,
+            file_name: Some("film.mkv".into()),
+            file_bytes: Some(1000),
+            bitrate_bps: None,
+            cache_bytes: 500,
+            cache_cap_bytes: 2000,
+            low_storage: false,
+            warning: None,
+            tunnels: 1,
+            swaps: 0,
+            wasted_bytes: 0,
+            dead_reason: None,
+        }
+    }
+
+    #[test]
+    fn stream_status_json_is_pinned() {
+        let expected = json!({
+            "stream_id": "0123456789abcdef",
+            "state": "starting",
+            "stage": "buffering",
+            "tor_progress": 100,
+            "peers_found": 3,
+            "peers_live": 1,
+            "buffered_s": 2.5,
+            "needed_s": 10.0,
+            "file_name": "film.mkv",
+            "file_bytes": 1000,
+            "bitrate_bps": null,
+            "cache_bytes": 500,
+            "cache_cap_bytes": 2000,
+            "low_storage": false,
+            "warning": null,
+            "tunnels": 1,
+            "swaps": 0,
+            "wasted_bytes": 0,
+            "dead_reason": null
+        });
+        let st = status();
+        assert_eq!(serde_json::to_value(&st).unwrap(), expected);
+        let back: StreamStatus = serde_json::from_value(expected).unwrap();
+        assert_eq!(back, st);
+    }
+
+    #[test]
+    fn dead_status_and_enums_are_snake_case() {
+        let mut st = status();
+        st.state = State::Dead;
+        st.stage = None;
+        st.dead_reason = Some(DeadReason::NoVideo);
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(v["state"], "dead");
+        assert_eq!(v["stage"], Value::Null);
+        assert_eq!(v["dead_reason"], "no_video");
+        for (reason, text) in [
+            (DeadReason::NoPeers, "no_peers"),
+            (DeadReason::NoMetadata, "no_metadata"),
+            (DeadReason::NoVideo, "no_video"),
+            (DeadReason::Stalled, "stalled"),
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), text);
+        }
+        for (stage, text) in [
+            (Stage::Tor, "tor"),
+            (Stage::Peers, "peers"),
+            (Stage::Metadata, "metadata"),
+            (Stage::Buffering, "buffering"),
+        ] {
+            assert_eq!(serde_json::to_value(stage).unwrap(), text);
+        }
+        assert_eq!(serde_json::to_value(State::Ready).unwrap(), "ready");
+    }
+
+    #[test]
+    fn errors_json_is_pinned_and_round_trips() {
+        for (err, expected) in [
+            (
+                PrepareError::TorDown,
+                json!({"error": {"code": "tor_down", "message": "Tor is not connected"}}),
+            ),
+            (
+                PrepareError::LowStorage,
+                json!({"error": {"code": "low_storage", "message": "not enough free storage"}}),
+            ),
+            (
+                PrepareError::BadRequest("the info hash must be 40 hexadecimal characters".into()),
+                json!({"error": {"code": "bad_request",
+                                  "message": "the info hash must be 40 hexadecimal characters"}}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&err).unwrap(), expected);
+            let back: PrepareError = serde_json::from_value(expected).unwrap();
+            assert_eq!(back, err);
+        }
+        assert!(
+            serde_json::from_value::<PrepareError>(json!({"error": {"code": "x", "message": ""}}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn stream_id_and_request_json() {
+        assert_eq!(
+            serde_json::to_value(StreamId("00112233aabbccdd".into())).unwrap(),
+            "00112233aabbccdd"
+        );
+        let req = PrepareRequest {
+            info_hash: "ab".repeat(20),
+            name: "Show".into(),
+            season: Some(1),
+            episode: None,
+            runtime_s: None,
+            trackers: vec![],
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["episode"], Value::Null);
+        assert_eq!(serde_json::from_value::<PrepareRequest>(v).unwrap(), req);
+    }
+}

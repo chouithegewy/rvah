@@ -1,0 +1,227 @@
+//! The engine against a local seeder: no Tor, no internet.
+
+mod support;
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use rvah_tor::{DeadReason, Engine, PrepareError, Stage, State, StreamId};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_hash_becomes_ready_from_a_local_seeder() {
+    let swarm = support::Swarm::new(64 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Ready);
+    assert_eq!(st.stage, None);
+    assert_eq!(st.file_bytes, Some(64 << 20));
+    assert_eq!(st.file_name.as_deref(), Some("film.mkv"));
+    assert_eq!(st.bitrate_bps, Some(8_000_000));
+    assert!(st.buffered_s >= 10.0, "{st:?}");
+    assert_eq!(st.needed_s, 10.0);
+    assert_eq!(st.peers_found, 1);
+    assert_eq!(st.tor_progress, 100);
+    assert_eq!(st.cache_cap_bytes, 256 << 20);
+    assert!(st.cache_bytes > 0);
+    assert_eq!((st.tunnels, st.swaps, st.wasted_bytes), (1, 0, 0));
+    assert_eq!(st.dead_reason, None);
+
+    // The buffered start of the file on disk is the seeder's.
+    let on_disk = swarm.tmp("cache").join(&id.0).join("film.mkv");
+    let mut start = std::fs::read(on_disk).unwrap();
+    start.truncate(4 << 20);
+    assert_eq!(start, swarm.bytes(0, 0..4 << 20));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_with_no_video_is_dead_no_video() {
+    let swarm = support::Swarm::with_files(&[("readme.txt", 3 << 20), ("notes.nfo", 1000)]).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Dead);
+    assert_eq!(st.dead_reason, Some(DeadReason::NoVideo));
+    assert_eq!(st.stage, None);
+    assert_eq!(st.file_name, None);
+    assert_eq!(st.cache_cap_bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn picks_the_requested_episode_from_a_pack() {
+    let swarm = support::Swarm::with_files(&[
+        ("Show.S01E01.mkv", 5 << 20),
+        ("Show.S01E02.mkv", 3 << 20),
+        ("Show.S01E02.sample.mkv", 1 << 20),
+    ])
+    .await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let mut req = swarm.request();
+    req.season = Some(1);
+    req.episode = Some(2);
+    // Five seconds long: shorter than the buffer target, so it is ready once
+    // the whole file is held.
+    req.runtime_s = Some(5);
+    let id = engine.prepare(req).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Ready);
+    assert_eq!(st.file_name.as_deref(), Some("Show.S01E02.mkv"));
+    assert_eq!(st.file_bytes, Some(3 << 20));
+    assert_eq!(st.bitrate_bps, Some((3u64 << 20) * 8 / 5));
+    assert!((st.buffered_s - 5.0).abs() < 0.01, "{st:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_hash_twice_is_one_stream() {
+    let swarm = support::Swarm::new(4 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let first = engine.prepare(swarm.request()).await.unwrap();
+    let mut upper = swarm.request();
+    upper.info_hash = upper.info_hash.to_ascii_uppercase();
+    let second = engine.prepare(upper).await.unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.0.len(), 16);
+    assert!(
+        first
+            .0
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    assert!(!swarm.info_hash().contains(&first.0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_hash_is_bad_request() {
+    let swarm = support::Swarm::new(1 << 20).await;
+    let loopback = swarm.loopback();
+    let engine = Engine::new(loopback.clone(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    for hash in [
+        "xyz",
+        "",
+        "0123456789abcdef0123456789abcdef0123456",   // 39
+        "0123456789abcdef0123456789abcdef012345678", // 41
+        "g123456789abcdef0123456789abcdef01234567",
+        "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U", // base32
+    ] {
+        let mut req = swarm.request();
+        req.info_hash = hash.into();
+        match engine.prepare(req).await {
+            Err(PrepareError::BadRequest(message)) => {
+                assert!(!message.contains(hash) || hash.is_empty())
+            }
+            other => panic!("{hash:?}: {other:?}"),
+        }
+    }
+    assert!(!loopback.was_used());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tor_not_ready_is_tor_down_within_6_seconds() {
+    let swarm = support::Swarm::new(1 << 20).await;
+    let loopback = swarm.loopback();
+    loopback.set_ready(false, 0);
+    let engine = Engine::new(loopback.clone(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let began = Instant::now();
+    let result = engine.prepare(swarm.request()).await;
+    let took = began.elapsed();
+    assert_eq!(result, Err(PrepareError::TorDown));
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert!(
+        took >= Duration::from_secs(4),
+        "it should wait for Tor first: {took:?}"
+    );
+    assert_eq!(loopback.connects.load(Ordering::SeqCst), 0);
+    assert_eq!(loopback.fetches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tor_bootstrapping_is_stage_tor_and_then_proceeds() {
+    let swarm = support::Swarm::new(4 << 20).await;
+    let loopback = swarm.loopback();
+    loopback.set_ready(false, 40);
+    let engine = Engine::new(loopback.clone(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = engine.status(&id).unwrap();
+    assert_eq!(
+        (st.state, st.stage, st.tor_progress),
+        (State::Starting, Some(Stage::Tor), 40)
+    );
+    assert!(!loopback.was_used());
+
+    loopback.set_ready(true, 100);
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Ready);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_removes_the_stream_and_its_files() {
+    let swarm = support::Swarm::new(8 << 20).await;
+    let cache = swarm.tmp("cache");
+    let engine = Engine::new(swarm.transport(), cache.clone(), None)
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    assert!(support::bytes_under(&cache) > 0);
+
+    engine.stop(&id);
+    assert_eq!(engine.status(&id), None);
+    let began = Instant::now();
+    while support::has_files(&cache) {
+        assert!(
+            began.elapsed() < WAIT,
+            "the stream's files were not deleted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Stopping again, or an id never seen, does nothing.
+    engine.stop(&id);
+    engine.stop(&StreamId("0000000000000000".into()));
+
+    // The same hash can be prepared again afterwards.
+    let again = engine.prepare(swarm.request()).await.unwrap();
+    assert_eq!(again, id);
+    support::wait_for(&engine, &again, |s| s.state == State::Ready, WAIT).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_while_metadata_is_pending_cancels_it() {
+    let swarm = support::Swarm::new(1 << 20).await;
+    let loopback = swarm.loopback();
+    let engine = Engine::new(loopback.clone(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let mut req = swarm.request();
+    // A hash nobody seeds: the metadata never arrives.
+    req.info_hash = "0123456789abcdef0123456789abcdef01234567".into();
+    let id = engine.prepare(req).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.stage == Some(Stage::Metadata), WAIT).await;
+    engine.stop(&id);
+    assert_eq!(engine.status(&id), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_of_an_unknown_stream_is_none() {
+    let swarm = support::Swarm::new(1 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    assert_eq!(engine.status(&StreamId("0123456789abcdef".into())), None);
+}

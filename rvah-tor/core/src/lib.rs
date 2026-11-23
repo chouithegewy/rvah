@@ -3,10 +3,16 @@
 //! Nothing in this crate opens a network connection except through the Tor
 //! client in [`tor`]; names are never resolved locally.
 
+pub mod api;
+pub mod engine;
+pub mod pick;
 pub mod tor;
 pub mod tor_http;
 pub mod trackers;
 
+pub use api::{DeadReason, PrepareError, PrepareRequest, Stage, State, StreamId, StreamStatus};
+pub use engine::{Engine, Transport};
+pub use pick::pick_file;
 pub use tor::{Group, Tor, TorConnector, TorStatus};
 pub use tor_http::{HttpTarget, http_target, tor_http_get};
 

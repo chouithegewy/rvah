@@ -1,0 +1,404 @@
+//! A local test swarm: a seeder in this process, reached over loopback TCP,
+//! and a [`Transport`] that leads the engine to it. No Tor, no internet.
+//!
+//! The seeder is a second engine session listening on `127.0.0.1` (an
+//! ephemeral port) with upload enabled. Its files hold deterministic
+//! pseudo-random bytes, so [`Swarm::bytes`] recomputes them instead of storing
+//! them twice.
+
+#![allow(dead_code)] // Each test binary uses a different part of this module.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use futures::FutureExt;
+use librqbit::{
+    BoxPeerStream, CreateTorrentOptions, ListenerMode, ListenerOptions, PeerConnector, Session,
+    SessionOptions, TrackerFetch,
+};
+use rvah_tor::{Engine, PrepareRequest, StreamId, StreamStatus, Transport};
+use sha2::{Digest, Sha256};
+
+/// The tracker URL a [`Swarm::request`] carries. Its host is never contacted:
+/// the loopback tracker fetch answers every URL itself.
+pub const TRACKER_URL: &str = "http://t.example:6969/announce";
+
+/// The piece length of the generated torrents.
+pub const PIECE_LENGTH: u32 = 1 << 20;
+
+/// One generated file of the swarm.
+struct SeedFile {
+    /// The path inside the torrent, as the engine lists it.
+    path: String,
+    len: u64,
+    /// The seed of the file's byte generator.
+    seed: u64,
+}
+
+/// A seeder session and the torrent it serves.
+pub struct Swarm {
+    dir: tempfile::TempDir,
+    seeder: Arc<Session>,
+    addr: SocketAddr,
+    info_hash: String,
+    /// In the torrent's file order.
+    files: Vec<SeedFile>,
+}
+
+impl Swarm {
+    /// A swarm seeding one generated video file, `film.mkv`, of `len` bytes.
+    pub async fn new(len: u64) -> Swarm {
+        Swarm::build(&[("film.mkv", len)], true).await
+    }
+
+    /// A swarm seeding one torrent with several generated files (in a folder
+    /// named `pack`), for file choice tests.
+    pub async fn with_files(files: &[(&str, u64)]) -> Swarm {
+        Swarm::build(files, false).await
+    }
+
+    async fn build(files: &[(&str, u64)], single: bool) -> Swarm {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_root = dir.path().join("seed");
+        let content = if single {
+            seed_root.clone()
+        } else {
+            seed_root.join("pack")
+        };
+        std::fs::create_dir_all(&content).unwrap();
+        for (name, len) in files {
+            let path = content.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, generate(seed_of(name), 0..*len)).unwrap();
+        }
+
+        let seeder = Session::new_with_opts(
+            dir.path().join("seeder-default"),
+            SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                    enable_upnp_port_forwarding: false,
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                persistence: None,
+                tracker_fetch: None,
+                disable_upload: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = seeder.listen_addr().expect("the seeder listens");
+        assert!(addr.ip().is_loopback() && addr.port() != 0);
+
+        let source = if single {
+            content.join(files[0].0)
+        } else {
+            content.clone()
+        };
+        let (torrent, handle) = seeder
+            .create_and_serve_torrent(
+                &source,
+                CreateTorrentOptions {
+                    piece_length: Some(PIECE_LENGTH),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle.wait_until_initialized().await.unwrap();
+        assert!(handle.stats().finished, "the seeder holds every piece");
+
+        let ordered = handle
+            .with_metadata(|m| {
+                m.file_infos
+                    .iter()
+                    .map(|fi| {
+                        let path = fi.relative_filename.to_string_lossy().into_owned();
+                        let name = files
+                            .iter()
+                            .find(|(name, _)| Path::new(name) == fi.relative_filename)
+                            .map(|(name, _)| *name)
+                            .unwrap_or_else(|| panic!("unknown file {path}"));
+                        SeedFile {
+                            path,
+                            len: fi.len,
+                            seed: seed_of(name),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+
+        Swarm {
+            dir,
+            seeder,
+            addr,
+            info_hash: torrent.info_hash().as_string(),
+            files: ordered,
+        }
+    }
+
+    /// The seeder's loopback address.
+    pub fn seeder_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// The torrent's info hash: 40 lowercase hex characters.
+    pub fn info_hash(&self) -> &str {
+        &self.info_hash
+    }
+
+    /// The torrent's files, in torrent order, as the engine lists them.
+    pub fn files(&self) -> Vec<(String, u64)> {
+        self.files.iter().map(|f| (f.path.clone(), f.len)).collect()
+    }
+
+    /// A transport to this swarm: ready, loopback only.
+    pub fn transport(&self) -> Arc<dyn Transport> {
+        self.loopback()
+    }
+
+    /// The same transport with its counters and readiness reachable.
+    pub fn loopback(&self) -> Arc<LoopbackTransport> {
+        LoopbackTransport::new(self.addr)
+    }
+
+    /// A request for this swarm's torrent: the info hash only, plus the
+    /// swarm's tracker URL.
+    pub fn request(&self) -> PrepareRequest {
+        PrepareRequest {
+            info_hash: self.info_hash.clone(),
+            name: "film".into(),
+            season: None,
+            episode: None,
+            runtime_s: None,
+            trackers: vec![TRACKER_URL.into()],
+        }
+    }
+
+    /// A path in this swarm's temporary directory (not created).
+    pub fn tmp(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// The source bytes of file `file` (torrent order) in `range`.
+    pub fn bytes(&self, file: usize, range: Range<u64>) -> Vec<u8> {
+        let f = &self.files[file];
+        assert!(range.end <= f.len, "range past the end of the file");
+        generate(f.seed, range)
+    }
+
+    /// The SHA-256 of the first file's whole content.
+    pub fn sha256(&self) -> [u8; 32] {
+        let f = &self.files[0];
+        let mut hasher = Sha256::new();
+        let mut at = 0;
+        while at < f.len {
+            let end = (at + (4 << 20)).min(f.len);
+            hasher.update(generate(f.seed, at..end));
+            at = end;
+        }
+        hasher.finalize().into()
+    }
+}
+
+impl Drop for Swarm {
+    fn drop(&mut self) {
+        self.seeder.cancellation_token().cancel();
+    }
+}
+
+/// The generator seed of a file, from its name.
+fn seed_of(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// SplitMix64: a counter-based generator, so any byte can be recomputed alone.
+fn splitmix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// The generated bytes of a file with this seed, in `range`.
+fn generate(seed: u64, range: Range<u64>) -> Vec<u8> {
+    let mut out = Vec::with_capacity((range.end - range.start) as usize);
+    let mut block = range.start / 8;
+    let mut skip = (range.start % 8) as usize;
+    while (out.len() as u64) < range.end - range.start {
+        let word = splitmix(seed ^ block.wrapping_mul(0x2545_f491_4f6c_dd1d)).to_le_bytes();
+        let want = (range.end - range.start) as usize - out.len();
+        let take = (8 - skip).min(want);
+        out.extend_from_slice(&word[skip..skip + take]);
+        skip = 0;
+        block += 1;
+    }
+    out
+}
+
+/// A [`Transport`] for tests: plain TCP to `127.0.0.1` only, and a tracker
+/// fetch that names the seeder whatever URL it is given.
+pub struct LoopbackTransport {
+    seeder: SocketAddr,
+    ready: AtomicBool,
+    progress: AtomicU8,
+    /// Connections asked of the connector.
+    pub connects: Arc<AtomicUsize>,
+    /// Tracker requests asked of the fetch.
+    pub fetches: Arc<AtomicUsize>,
+    /// Calls to `swap_group`.
+    pub swaps: AtomicUsize,
+}
+
+impl LoopbackTransport {
+    /// A ready transport (`(true, 100)`) leading to `seeder`.
+    pub fn new(seeder: SocketAddr) -> Arc<LoopbackTransport> {
+        Arc::new(LoopbackTransport {
+            seeder,
+            ready: AtomicBool::new(true),
+            progress: AtomicU8::new(100),
+            connects: Arc::default(),
+            fetches: Arc::default(),
+            swaps: AtomicUsize::new(0),
+        })
+    }
+
+    /// What `ready()` answers from now on.
+    pub fn set_ready(&self, ready: bool, progress: u8) {
+        self.ready.store(ready, Ordering::SeqCst);
+        self.progress.store(progress, Ordering::SeqCst);
+    }
+
+    /// Whether the connector or the tracker fetch was ever called.
+    pub fn was_used(&self) -> bool {
+        self.connects.load(Ordering::SeqCst) > 0 || self.fetches.load(Ordering::SeqCst) > 0
+    }
+}
+
+struct LoopbackConnector {
+    connects: Arc<AtomicUsize>,
+}
+
+impl PeerConnector for LoopbackConnector {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+    ) -> futures::future::BoxFuture<'static, io::Result<BoxPeerStream>> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the loopback transport only reaches 127.0.0.1",
+                ));
+            }
+            let stream = tokio::net::TcpStream::connect(addr).await?;
+            Ok(Box::new(stream) as BoxPeerStream)
+        }
+        .boxed()
+    }
+}
+
+impl Transport for LoopbackTransport {
+    fn connector(&self) -> Arc<dyn PeerConnector> {
+        Arc::new(LoopbackConnector {
+            connects: self.connects.clone(),
+        })
+    }
+
+    fn tracker_fetch(&self) -> TrackerFetch {
+        let fetches = self.fetches.clone();
+        let SocketAddr::V4(seeder) = self.seeder else {
+            panic!("the seeder listens on IPv4")
+        };
+        Arc::new(move |_url| {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+            body.extend_from_slice(&seeder.ip().octets());
+            body.extend_from_slice(&seeder.port().to_be_bytes());
+            body.push(b'e');
+            async move { Ok(bytes::Bytes::from(body)) }.boxed()
+        })
+    }
+
+    fn swap_group(&self) {
+        self.swaps.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn ready(&self) -> (bool, u8) {
+        (
+            self.ready.load(Ordering::SeqCst),
+            self.progress.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// Polls `engine.status(id)` until `pred` holds, and returns that status.
+/// Panics with the last status after `timeout`.
+pub async fn wait_for(
+    engine: &Engine,
+    id: &StreamId,
+    pred: impl Fn(&StreamStatus) -> bool,
+    timeout: Duration,
+) -> StreamStatus {
+    let began = Instant::now();
+    loop {
+        let status = engine.status(id);
+        if let Some(status) = &status
+            && pred(status)
+        {
+            return status.clone();
+        }
+        assert!(
+            began.elapsed() < timeout,
+            "condition not met after {timeout:?}; last status: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The total length of the regular files under `dir` (0 if it does not exist).
+pub fn bytes_under(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                bytes_under(&path)
+            } else {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            }
+        })
+        .sum()
+}
+
+/// Whether any regular file exists under `dir`.
+pub fn has_files(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            has_files(&path)
+        } else {
+            true
+        }
+    })
+}
