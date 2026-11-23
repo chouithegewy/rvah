@@ -227,48 +227,65 @@ nothing else.
   connector, replacing the engine's own, which can only be pointed at a
   proxy address.
 
-**Tunnels: counts in powers of two** *(owner, 2026-11-23: using many
-tunnels is allowed; see Decided)*.
+**Tunnels: a pool, at least four on the window** *(owner, 2026-11-24;
+replaces the single start tunnel and the doubling rule of 2026-11-23)*.
+
+Start-up from a bare info hash was measured on 2026-11-24 with one tunnel
+and no window: the file list arrives in about 5 s (20 s with Tor cold), but
+the first 10 seconds of video took a median of 42 s, and only 4 of 6 runs on
+healthy swarms were ready within 60 s. The first piece the player needed
+could sit with one peer that neither delivered nor timed out, and the engine
+reassigns a piece only to a peer that has already finished one. The rules
+below are the owner's answer.
+
 - A tunnel is one peer identity for the torrent: its own peer id and its own
   Tor isolation group, so its own circuits and usually its own exit. Tunnels
   share one piece store and one window.
-- The count is always 1, 2, 4, 8, 16, 32, 64, 128, and so on. There is no
-  limit from policy; the limits are a setting and what helps.
-- **Segments from a shared queue.** The window ahead of the play position is
-  cut into 16 MiB segments. Each tunnel takes the next unclaimed one when it
-  is free, so faster tunnels do more. A tunnel's unfinished segment goes
-  back on the queue if the tunnel is replaced.
-- **Playback starts on 2 tunnels** *(call)*, the measured best start.
-- **Doubling.** Every 15 s, if what arrives is under 1.5× the video's
-  bitrate, or the read-ahead is under half full, the count doubles, up to
-  the setting's maximum. If a doubling adds less than 10% it is undone and
-  no more are tried for this stream. If the device's CPU is above about 80%
-  across its cores, it does not double.
-- **Halving.** When the read-ahead has been full for a minute, the count
-  halves, down to 2, so a stream that is keeping up does not hold tunnels it
-  does not need.
-- **Maximum (setting):** a power of two. Default 4 on devices with four
-  cores or fewer (the Shield reached its CPU limit at 4 tunnels and
-  8 Mbit/s), 8 elsewhere *(call)*. It can be set as high as the person
-  wants; the measurements say speed stops rising at 32–64 and falls after.
-- **A dead tunnel is replaced, relative to the others.** A tunnel that has
-  delivered under a quarter of the median of the other tunnels for 30 s is
-  moved to a fresh isolation group. With every tunnel idle, nothing is
-  replaced: the swarm is slow or dead. Never more than a quarter of the
-  tunnels at once, never the best one. If replacements do no better than
-  what they replaced, replacing stops.
-- **With one tunnel** (the maximum set to 1) there is nothing to compare
-  with: nothing for 15 s means a fresh isolation group, at most 3 times
-  (waiting 15, 30, 60 s), then the stream is `dead`.
-- No rated pool before playback: it delayed the start in every test.
+- **A pool opens at once.** The pool size is a power of two: 8, 16, 32, and
+  so on *(setting; call: default 8 on devices with four cores or fewer, 16
+  elsewhere)*. Every tunnel in it asks the trackers and starts fetching the
+  first pieces the player needs from the first second. There is no rating
+  phase before playback: rating happens while they deliver.
+- **At least four tunnels work on the window at all times.** The pieces the
+  player needs next are shared out block by block across peers on at least
+  four different tunnels, so no piece waits on one circuit or one peer.
+- **Rating.** Each tunnel is rated by what it delivered over the last 10 s,
+  relative to the other tunnels. There is no absolute speed threshold.
+- **Ejecting and rotating.** A tunnel that does not pull its weight is closed
+  and a fresh one (new isolation group, new peer id) takes its place:
+  - at start-up, once the first buffer is ready (or after 15 s, whichever
+    comes first), every tunnel that has delivered nothing is ejected;
+  - after that, a tunnel that delivers under a quarter of the median of the
+    others for 30 s is ejected;
+  - never more than a quarter of the tunnels in one step (the start-up
+    ejection excepted), never the best one, and a slot is refilled at most
+    once per 20 s;
+  - if the replacements do no better than what they replaced, rotation
+    stops: the swarm is the limit.
+- **How many stay.** Once the read-ahead has been full for a minute, the
+  pool shrinks toward four, weakest first. When playback falls behind (the
+  read-ahead under half, or arrival under 1.5× the bitrate, for 15 s), it
+  doubles again, up to the setting's maximum. A doubling that adds under
+  10% is undone.
+- **Everything silent.** If no tunnel receives anything for 15 s, all are
+  replaced at once; again after 15, 30 and 60 s more of silence; then the
+  stream is `dead`.
 - The Tor client cannot hold an idle circuit for a group without opening a
-  stream on it, so there are no pre-built spares; it keeps a few circuits
-  ready on its own, which keeps replacements quick.
+  stream on it, so there are no idle spares; a fresh tunnel builds its
+  circuits when it opens.
+- **What this costs.** More circuits through Tor's volunteer relays, and a
+  tracker sees one peer per tunnel. On a four-core TV box, four tunnels at
+  8 Mbit/s each reached the CPU limit in earlier tests; here the total
+  download is held to what playback needs (see Window), so the pool costs
+  circuits and connections, not throughput. That is to be measured on the
+  Shield.
 
-**When the stream falls behind: focus and overlap** *(owner, 2026-11-23)*.
-When data arrives slower than the video plays, the tunnels stop spreading
-over the window and converge on the data the player needs next. The aim is
-that the next piece is never waiting on one slow circuit.
+**Focus and overlap on what the player needs next** *(owner, 2026-11-23;
+made the normal mode for the next pieces on 2026-11-24)*.
+The tunnels converge on the data the player needs next. The aim is that the
+next piece is never waiting on one slow circuit. The pieces covering the
+next 10 s of playback are always handled this way; when data arrives slower
+than the video plays, more of the window is.
 - **Urgency** is how close the player is to running dry: seconds buffered
   against seconds needed, with the video's bitrate setting the pace. The
   higher the bitrate for the same arrival rate, the higher the urgency.
@@ -292,9 +309,12 @@ that the next piece is never waiting on one slow circuit.
   duplicate factor is bounded *(call: at most 2 copies when the buffer is
   under 10 s, 3 under 4 s)*, cancelled copies stop quickly, and the wasted
   bytes are counted and shown in the companion's status.
+- **A block that does not arrive.** A block of one of the next pieces that
+  has been asked for and has not arrived within 5 s may be asked for again
+  on another tunnel at once, whatever the buffer level.
 - **Order with doubling.** Focus comes first, because it costs no new
-  circuits; doubling the tunnel count follows if the stream is still
-  behind after 15 s.
+  circuits; doubling the pool follows if the stream is still behind after
+  15 s.
 - **When it cannot help.** Focus and racing fix a slow or stalled circuit
   or peer, which is what caused most stalls in the measurements. They do
   not create data a swarm cannot supply: if every tunnel together delivers
@@ -304,10 +324,12 @@ that the next piece is never waiting on one slow circuit.
   4 and 8 Mbit/s on the Shield.
 
 **Window and cache.**
-- The engine fetches a window around the play position: read-ahead of about
-  90 s of playback (at least 32 MiB), a rewind buffer of about 60 s, and the
-  pieces holding the file's head and tail (container index), which stay
-  pinned.
+- **Only what continuous playback needs** *(owner, 2026-11-24)*. The engine
+  fetches a window around the play position: a read-ahead of 30 s of
+  playback (at least 8 MiB), and the pieces holding the file's head and
+  tail (container index), which stay pinned. Nothing further ahead is
+  fetched. Data already played is kept for rewinding (about 30 s) while the
+  cache has room; keeping it costs no download.
 - The file ahead is taken in segments of 16 MiB; when the read-ahead is
   full, fetching pauses until the player advances.
 - **A hard cap inside the engine.** Before a piece is requested, space for
@@ -329,11 +351,11 @@ that the next piece is never waiting on one slow circuit.
   why *(the 32 MiB floor is a call)*.
 - The window is sized in bytes from the bitrate: the file's size divided by
   the runtime RVAH passes, else measured from the player's reads, else
-  8 Mbit/s. At 9 Mbit/s the full window is about 170 MiB, which fits the
-  default with room for pieces in flight.
+  8 Mbit/s. At 9 Mbit/s the full window is about 68 MiB (34 MiB ahead, 34
+  behind), which fits the default with room for pieces in flight.
 - When the budget is smaller than the window, things give way in this
   order: the rewind buffer (down to none), then the read-ahead (down to
-  20 s), then pieces in flight (the reservation already limits them, so
+  10 s), then pieces in flight (the reservation already limits them, so
   fewer peers are asked at once). The pinned head and tail are a few MiB and
   are never dropped.
 - Storage is the app's private directory, sparse files, deleted when a
@@ -450,6 +472,12 @@ player's normal buffering state.
   place in the video, overlapping more tightly the higher the bitrate, and
   build each piece from blocks downloaded on different circuits
   (2026-11-23).
+- **A pool of tunnels from the start** (2026-11-24): begin with a large pool
+  (8, 16, 32…), keep at least 4 tunnels downloading the same window, eject
+  and rotate out the ones not pulling their weight, and download only the
+  minimum continuous playback needs. This is the owner's answer to the
+  60-second start problem, and it replaces "start on 2, double when
+  behind".
 - **Many tunnels are allowed, in powers of two** (2026-11-23). This
   replaces the anti-goal "many Tor clients or circuits used to multiply
   speed or to appear as many peers", which the owner first kept and then
@@ -461,9 +489,12 @@ player's normal buffering state.
 - **The focus defaults:** the urgency steps, the duplicate limits, focus
   before doubling, and "keep playing and offer a smaller release" when the
   swarm itself is too slow.
-- **The tunnel defaults:** start on 2, double every 15 s while behind,
-  undo a doubling that adds under 10%, halve when comfortably ahead, default
-  maximum 4 on small devices and 8 elsewhere.
+- **The pool defaults:** 8 tunnels on small devices and 16 elsewhere, at
+  least 4 kept, start-up ejection at first buffer or 15 s, the quarter-of-
+  the-median rule over 30 s, shrinking after a minute of full read-ahead,
+  doubling when behind.
+- **The window defaults:** 30 s read-ahead (at least 8 MiB), about 30 s kept
+  behind, 10 s to become ready.
 - **One engine, several identities per torrent.** The test ran one torrent
   client per tunnel. The design has one engine and one piece store, with
   each tunnel a separate peer id and isolation group inside it; this is
@@ -477,7 +508,7 @@ player's normal buffering state.
 - RVAH waits and polls; the add-on answers at once. The companion picks the
   file.
 - `Release` gains optional trackers.
-- No pre-built spare circuits; a replacement is a fresh isolation group.
+- No idle spare circuits; a replacement is a fresh isolation group.
 - Web seeds are left out.
 - The companion's code lives in the public repo (it is generic); the
   streaming add-on lives in the private add-ons repo.
