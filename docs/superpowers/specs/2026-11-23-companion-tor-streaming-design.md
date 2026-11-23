@@ -265,6 +265,44 @@ tunnels is allowed; see Decided)*.
   stream on it, so there are no pre-built spares; it keeps a few circuits
   ready on its own, which keeps replacements quick.
 
+**When the stream falls behind: focus and overlap** *(owner, 2026-11-23)*.
+When data arrives slower than the video plays, the tunnels stop spreading
+over the window and converge on the data the player needs next. The aim is
+that the next piece is never waiting on one slow circuit.
+- **Urgency** is how close the player is to running dry: seconds buffered
+  against seconds needed, with the video's bitrate setting the pace. The
+  higher the bitrate for the same arrival rate, the higher the urgency.
+- **Focus.** Normally each tunnel works on its own 16 MiB segment. As
+  urgency rises, the range the tunnels may work in narrows: from the whole
+  read-ahead, to the next few segments, to the very next pieces. The higher
+  the urgency, the tighter the overlap.
+- **One piece from many circuits.** A torrent piece (1–4 MiB) is made of
+  16 KiB blocks. In focus, the blocks of the next pieces are dealt out
+  across all tunnels, so one piece is assembled from blocks that arrived on
+  different circuits, and completes at the speed of all of them together.
+- **Racing.** At the highest urgency the same missing block is asked for on
+  two or more tunnels at once. The first copy to arrive is kept and the
+  other requests are cancelled. This is BitTorrent's end-game method, used
+  at the play position instead of at the end of the download.
+- **Checked as always.** The piece is verified against the torrent's hash
+  before the player sees it, so mixing blocks from different peers and
+  circuits is safe. If the hash fails, the piece's blocks are fetched again
+  from different tunnels than before.
+- **What it costs.** Racing downloads some blocks more than once. The
+  duplicate factor is bounded *(call: at most 2 copies when the buffer is
+  under 10 s, 3 under 4 s)*, cancelled copies stop quickly, and the wasted
+  bytes are counted and shown in the companion's status.
+- **Order with doubling.** Focus comes first, because it costs no new
+  circuits; doubling the tunnel count follows if the stream is still
+  behind after 15 s.
+- **When it cannot help.** Focus and racing fix a slow or stalled circuit
+  or peer, which is what caused most stalls in the measurements. They do
+  not create data a swarm cannot supply: if every tunnel together delivers
+  less than the bitrate, the stream keeps playing with stalls, and RVAH
+  offers a smaller release on screen *(call)*.
+- This is not measured yet. Phase 1 measures stalls with and without it at
+  4 and 8 Mbit/s on the Shield.
+
 **Window and cache.**
 - The engine fetches a window around the play position: read-ahead of about
   90 s of playback (at least 32 MiB), a rewind buffer of about 60 s, and the
@@ -408,6 +446,10 @@ player's normal buffering state.
 - The companion is named **rvah-tor** (2026-11-23).
 - When storage is nearly full: a smaller cache with a warning, not a
   refusal (2026-11-23).
+- When a stream is too slow for its bitrate: point many tunnels at the same
+  place in the video, overlapping more tightly the higher the bitrate, and
+  build each piece from blocks downloaded on different circuits
+  (2026-11-23).
 - **Many tunnels are allowed, in powers of two** (2026-11-23). This
   replaces the anti-goal "many Tor clients or circuits used to multiply
   speed or to appear as many peers", which the owner first kept and then
@@ -416,6 +458,9 @@ player's normal buffering state.
 
 ## Calls made in this design (open to change)
 
+- **The focus defaults:** the urgency steps, the duplicate limits, focus
+  before doubling, and "keep playing and offer a smaller release" when the
+  swarm itself is too slow.
 - **The tunnel defaults:** start on 2, double every 15 s while behind,
   undo a doubling that adds under 10%, halve when comfortably ahead, default
   maximum 4 on small devices and 8 elsewhere.
@@ -443,13 +488,13 @@ player's normal buffering state.
 
 ## Open: for the owner
 
-- **A stream that is too slow for its bitrate**: keep playing with stalls,
-  or stop and offer a smaller release.
+- Nothing is open at present.
 
 ## Left to the builder
 
 - The exact shape of the engine fork: how several peer identities for one
-  torrent, the shared segment queue, the window, the reservation against
+  torrent, the shared segment queue, block-level requests across tunnels
+  with racing and cancelling, the window, the reservation against
   the cache budget, clearing a deleted piece, and the Tor connector and
   tracker client fit into `librqbit` (the test drove a patched `rqbit`
   binary from outside).
