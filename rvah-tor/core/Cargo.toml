@@ -1,0 +1,12 @@
+[package]
+name = "rvah-tor"
+description = "Streams a torrent through Tor into a capped cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
+arti-client = { version = "0.47", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

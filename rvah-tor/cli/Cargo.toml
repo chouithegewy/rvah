@@ -1,0 +1,10 @@
+[package]
+name = "rvah-tor-cli"
+description = "Command line front end for rvah-tor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rvah-tor = { path = "../core" }

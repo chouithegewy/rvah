@@ -1,0 +1,16 @@
+# rvah-tor is its own Cargo workspace. It is deliberately not a member of the
+# repository root workspace, which stays on its own toolchain floor.
+[workspace]
+resolver = "3"
+members = ["core", "cli", "ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+
+# The torrent engine is vendored and patched; see vendor/UPSTREAM.md.
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
