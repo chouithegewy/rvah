@@ -1,3 +1,189 @@
-fn main() {
-    println!("rvah-tor {}", rvah_tor::version());
+//! `rvah-tor-cli start`: prepares one stream from a bare info hash through
+//! Tor, prints its progress, and measures how long the start takes.
+//!
+//! Output: one JSON line per second (the stream's status plus `t_s`, the
+//! seconds since the start), then one final line with the result and the
+//! timings. Exit code: 0 ready, 2 dead, 3 timeout, 1 usage or start error.
+//!
+//! No log subscriber is installed, so the engine's logs (which carry torrent
+//! names) go nowhere; nothing is written to disk but the cache and the Tor
+//! state, and the cache is emptied on the way out.
+
+mod args;
+mod timings;
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use rvah_tor::{Engine, PrepareRequest, State, StreamId, Tor, TorTransport, Transport as _};
+use serde_json::json;
+
+use args::StartArgs;
+use timings::{Timings, status_line, tenths};
+
+/// How often the status is sampled for the timings.
+const POLL: Duration = Duration::from_millis(100);
+/// How often a status line is printed.
+const PRINT_EVERY: Duration = Duration::from_secs(1);
+/// How long to wait for a stopped stream's files to go before deleting them.
+const CLEANUP_WAIT: Duration = Duration::from_secs(10);
+
+fn main() -> ExitCode {
+    let args = match args::parse(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("rvah-tor-cli: {message}\n{}", args::USAGE);
+            return ExitCode::from(1);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("rvah-tor-cli: no async runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let code = runtime.block_on(run(args));
+    // Everything is cleaned up; do not wait for background tasks to finish.
+    std::process::exit(code);
+}
+
+async fn run(args: StartArgs) -> i32 {
+    let began = Instant::now();
+    let tor = match Tor::start(&args.state.join("state"), &args.state.join("cache")).await {
+        Ok(tor) => tor,
+        Err(e) => {
+            eprintln!("rvah-tor-cli: could not start Tor: {e:#}");
+            return 1;
+        }
+    };
+    let transport = TorTransport::new(tor);
+    let engine = match Engine::new(transport.clone(), args.cache.clone(), None).await {
+        Ok(engine) => engine,
+        Err(e) => {
+            eprintln!("rvah-tor-cli: could not start the engine: {e:#}");
+            return 1;
+        }
+    };
+    let request = PrepareRequest {
+        info_hash: args.info_hash.clone(),
+        name: String::new(),
+        season: None,
+        episode: None,
+        runtime_s: args.runtime_s,
+        trackers: args.trackers.clone(),
+    };
+
+    let mut timings = Timings::default();
+    let mut id: Option<StreamId> = None;
+    let mut swaps = 0;
+    let mut last_print: Option<Instant> = None;
+    let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
+    let timeout = Duration::from_secs(args.timeout_s);
+
+    let (result, code) = loop {
+        let now = Instant::now();
+        let t_s = now.duration_since(began).as_secs_f64();
+        let (tor_ready, tor_progress) = transport.ready();
+
+        // Prepare once Tor has moved, so that `prepare` itself never waits.
+        if id.is_none() && (tor_ready || tor_progress > 0) {
+            match engine.prepare(request.clone()).await {
+                Ok(new_id) => id = Some(new_id),
+                Err(e) => {
+                    eprintln!("rvah-tor-cli: {e}");
+                    break ("error", 1);
+                }
+            }
+        }
+        let status = id.as_ref().and_then(|id| engine.status(id));
+        timings.observe(t_s, tor_ready, status.as_ref());
+        if let Some(status) = &status {
+            swaps = status.swaps;
+        }
+
+        let outcome = match status.as_ref().map(|s| s.state) {
+            Some(State::Ready) => Some(("ready", 0)),
+            Some(State::Dead) => Some(("dead", 2)),
+            _ if now.duration_since(began) >= timeout => Some(("timeout", 3)),
+            _ => None,
+        };
+        if outcome.is_some() || last_print.is_none_or(|at| now.duration_since(at) >= PRINT_EVERY) {
+            last_print = Some(now);
+            let line = match &status {
+                Some(status) => status_line(status, tenths(t_s)),
+                None => json!({
+                    "t_s": tenths(t_s),
+                    "state": "starting",
+                    "stage": "tor",
+                    "tor_progress": tor_progress,
+                }),
+            };
+            println!("{line}");
+        }
+        if let Some(outcome) = outcome {
+            break outcome;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(POLL) => {}
+            _ = &mut interrupt => break ("interrupted", 1),
+        }
+    };
+
+    clean_up(engine, id, &args.cache).await;
+    let rounded = Timings {
+        tor_ready: timings.tor_ready.map(tenths),
+        first_peer: timings.first_peer.map(tenths),
+        metadata: timings.metadata.map(tenths),
+        ready: timings.ready.map(tenths),
+    };
+    println!("{}", rounded.final_line(result, swaps, peak_rss_kb()));
+    code
+}
+
+/// Stops the stream, waits for its files to go, and empties the cache
+/// directory, so that a run leaves nothing behind.
+async fn clean_up(engine: std::sync::Arc<Engine>, id: Option<StreamId>, cache: &Path) {
+    if let Some(id) = &id {
+        engine.stop(id);
+        let folder = cache.join(&id.0);
+        let began = Instant::now();
+        while folder.exists() && began.elapsed() < CLEANUP_WAIT {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    drop(engine);
+
+    let emptied = std::fs::read_dir(cache).is_ok_and(|entries| {
+        entries.flatten().fold(true, |all_gone, entry| {
+            let path = entry.path();
+            let removed = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            all_gone && removed.is_ok()
+        })
+    });
+    if !emptied && cache.exists() {
+        eprintln!("rvah-tor-cli: could not delete everything in the cache directory");
+    }
+}
+
+/// The peak resident memory of this process in kB (`VmHWM`), where the
+/// system reports it.
+fn peak_rss_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }

@@ -61,7 +61,7 @@ impl Tor {
     }
 
     /// Creates the client without bootstrapping it.
-    fn create(state_dir: &Path, cache_dir: &Path) -> anyhow::Result<Tor> {
+    pub(crate) fn create(state_dir: &Path, cache_dir: &Path) -> anyhow::Result<Tor> {
         // Both ring and aws-lc-rs are compiled in, so rustls has no default
         // provider of its own. An error means one is already installed.
         let _ = rustls::crypto::ring::default_provider().install_default();

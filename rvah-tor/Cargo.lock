@@ -4808,6 +4808,8 @@ name = "rvah-tor-cli"
 version = "0.1.0"
 dependencies = [
  "rvah-tor",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Measures how long rvah-tor-cli takes to go from a bare info hash to a stream
+# that is ready (10 s of video buffered), and prints a table.
+#
+# Usage: scripts/measure-start.sh [-n RUNS] [-t TIMEOUT_S] [-b CLI] [-l LOGDIR] [-a] FILM=HASH...
+#
+#   FILM=HASH  a title for the table and the 40-hex-digit info hash. Hashes are
+#              only ever read from the command line; they are never printed,
+#              stored or written to a log. A bare HASH is labelled "film N".
+#   -n RUNS    runs per film (default 3). The first run of each film starts
+#              with a fresh Tor state directory (cold); the rest reuse it (warm).
+#   -t SECONDS the CLI's --timeout-s (default 180).
+#   -b CLI     the binary to run (default: release build of rvah-tor-cli in
+#              $CARGO_TARGET_DIR, or target/). With -a it is pushed to the device.
+#   -l LOGDIR  keep each run's raw output (status lines, which carry file names).
+#   -a         run on an Android device over adb instead of on this computer.
+#              The device is the one named by $ANDROID_SERIAL, which must be set;
+#              every adb call passes it with -s. Before each run the device must
+#              be awake and not playing media, or the remaining runs are skipped.
+#              Everything is deleted from the device when the script ends.
+#
+# Prints one row per run, then medians and the share of runs ready within 60 s.
+set -u
+
+runs=3
+timeout_s=180
+cli=""
+logdir=""
+use_adb=0
+while getopts "n:t:b:l:ah" opt; do
+    case $opt in
+        n) runs=$OPTARG ;;
+        t) timeout_s=$OPTARG ;;
+        b) cli=$OPTARG ;;
+        l) logdir=$OPTARG ;;
+        a) use_adb=1 ;;
+        *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    esac
+done
+shift $((OPTIND - 1))
+[[ $runs =~ ^[1-9][0-9]*$ && $timeout_s =~ ^[1-9][0-9]*$ ]] || { echo "-n and -t need positive numbers" >&2; exit 1; }
+[[ $# -gt 0 ]] || { echo "no films given (FILM=HASH ...)" >&2; exit 1; }
+command -v jq >/dev/null || { echo "jq is needed" >&2; exit 1; }
+
+titles=()
+hashes=()
+for arg in "$@"; do
+    if [[ $arg == *=* ]]; then
+        title=${arg%%=*}
+        hash=${arg#*=}
+    else
+        title="film $((${#titles[@]} + 1))"
+        hash=$arg
+    fi
+    [[ $hash =~ ^[0-9a-fA-F]{40}$ ]] || { echo "an argument has no valid 40-digit hex info hash" >&2; exit 1; }
+    titles+=("$title")
+    hashes+=("$hash")
+done
+
+work=$(mktemp -d) || exit 1
+dev_dir=/data/local/tmp/rvah-tor-cli
+dev_touched=0
+results=$work/results.jsonl
+: >"$results"
+[[ -n $logdir ]] && mkdir -p "$logdir"
+
+adb_shell() { adb -s "$ANDROID_SERIAL" shell "$@"; }
+
+cleanup() {
+    rm -rf "$work"
+    # Only a device that was written to is cleaned; a sleeping one is not touched.
+    if ((use_adb && dev_touched)); then
+        adb_shell "rm -rf $dev_dir" >/dev/null 2>&1
+        if adb_shell "[ -e $dev_dir ] && echo present" 2>/dev/null | grep -q present; then
+            echo "WARNING: $dev_dir is still on the device" >&2
+        else
+            echo "device folder removed" >&2
+        fi
+    fi
+}
+trap cleanup EXIT
+
+if ((use_adb)); then
+    [[ -n ${ANDROID_SERIAL:-} ]] || { echo "ANDROID_SERIAL must be set for -a" >&2; exit 1; }
+    [[ -f $cli ]] || { echo "-a needs -b with the device binary" >&2; exit 1; }
+else
+    cli=${cli:-${CARGO_TARGET_DIR:-target}/release/rvah-tor-cli}
+    [[ -x $cli ]] || { echo "no binary at the given path (build with: cargo build --release -p rvah-tor-cli)" >&2; exit 1; }
+fi
+
+# The device must be awake (never woken by us) and not playing anything.
+device_free() {
+    local wake
+    wake=$(adb_shell 'dumpsys power | grep mWakefulness=' | tr -d '\r ')
+    if [[ $wake != mWakefulness=Awake ]]; then
+        echo "device is not awake (${wake:-unknown}): not touching it" >&2
+        return 1
+    fi
+    if adb_shell 'dumpsys media_session' | grep -q 'PlaybackState {state=3'; then
+        echo "a video is playing on the device: not touching it" >&2
+        return 1
+    fi
+}
+
+# run_one STATE_NAME HASH -> the CLI's output on stdout
+run_one() {
+    local state=$1 hash=$2
+    if ((use_adb)); then
+        adb_shell "umask 077; cd $dev_dir && rm -rf cache && timeout -s KILL $((timeout_s + 45)) ./rvah-tor-cli start --state $dev_dir/$state --cache $dev_dir/cache --info-hash $hash --timeout-s $timeout_s" | tr -d '\r'
+    else
+        rm -rf "$work/cache"
+        timeout -s KILL $((timeout_s + 45)) "$cli" start --state "$work/$state" --cache "$work/cache" --info-hash "$hash" --timeout-s "$timeout_s"
+    fi
+}
+
+if ((use_adb)); then
+    device_free || { echo "skipped: every run"; exit 0; }
+    dev_touched=1
+    adb_shell "umask 077; mkdir -p $dev_dir" || exit 1
+    adb -s "$ANDROID_SERIAL" push "$cli" "$dev_dir/rvah-tor-cli" >/dev/null || exit 1
+    adb_shell "chmod 700 $dev_dir/rvah-tor-cli"
+fi
+
+skipped=0
+for i in "${!titles[@]}"; do
+    title=${titles[$i]}
+    state=state-$i
+    for ((run = 1; run <= runs; run++)); do
+        if ((run == 1)); then
+            temp=cold
+            if ((use_adb)); then adb_shell "rm -rf $dev_dir/$state"; else rm -rf "${work:?}/$state"; fi
+        else
+            temp=warm
+        fi
+        if ((use_adb)) && ! device_free; then
+            skipped=1
+            jq -nc --arg film "$title" --argjson run "$run" --arg temp "$temp" \
+                '{film:$film, run:$run, temp:$temp, result:"skipped"}' >>"$results"
+            continue
+        fi
+        out=$(run_one "$state" "${hashes[$i]}")
+        [[ -n $logdir ]] && printf '%s\n' "$out" >"$logdir/$(printf '%s' "$title" | tr -c 'A-Za-z0-9' _)-$run.jsonl"
+        last=$(printf '%s\n' "$out" | tail -n 1)
+        if ! jq -e '.result' >/dev/null 2>&1 <<<"$last"; then
+            last='{"result":"crashed"}'
+        fi
+        jq -c --arg film "$title" --argjson run "$run" --arg temp "$temp" \
+            '{film:$film, run:$run, temp:$temp} + .' <<<"$last" >>"$results"
+    done
+done
+
+jq -s -r '
+  def f: if . == null then "-" else tostring end;
+  def mb: if . == null then "-" else ((. / 1024 | floor) | tostring) end;
+  "| film | run | tor | result | t_tor_ready_s | t_first_peer_s | t_metadata_s | t_ready_s | swaps | peak RSS MB |",
+  "|---|---|---|---|---|---|---|---|---|---|",
+  (.[] | "| \(.film) | \(.run) | \(.temp) | \(.result) | \(.t_tor_ready_s | f) | \(.t_first_peer_s | f) | \(.t_metadata_s | f) | \(.t_ready_s | f) | \(.swaps | f) | \(.peak_rss_kb | mb) |")
+' "$results"
+
+echo
+jq -s -r '
+  def median: map(select(. != null)) | sort | if length == 0 then "-"
+      elif length % 2 == 1 then .[length / 2 | floor]
+      else ((.[length / 2 - 1] + .[length / 2]) / 2) end | tostring;
+  def share(rs): (rs | map(select(.result == "ready" and .t_ready_s < 60)) | length) as $n
+      | "\($n)/\(rs | length)";
+  ([.[] | select(.result != "skipped")]) as $done
+  | "runs: \($done | length) (skipped: \(length - ($done | length)))",
+    "medians: tor ready \($done | map(.t_tor_ready_s) | median) s, first peer \($done | map(.t_first_peer_s) | median) s, metadata \($done | map(.t_metadata_s) | median) s, ready \($done | map(.t_ready_s) | median) s (over runs that reached each step)",
+    "ready within 60 s: \(share($done)); ready at all: \($done | map(select(.result == "ready")) | length)/\($done | length)"
+' "$results"
+exit 0

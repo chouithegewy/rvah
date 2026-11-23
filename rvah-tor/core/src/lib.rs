@@ -11,12 +11,14 @@ pub mod retry;
 pub mod tor;
 pub mod tor_http;
 pub mod trackers;
+pub mod transport_tor;
 
 pub use api::{DeadReason, PrepareError, PrepareRequest, Stage, State, StreamId, StreamStatus};
 pub use engine::{Engine, Transport};
 pub use pick::pick_file;
 pub use tor::{Group, Tor, TorConnector, TorStatus};
 pub use tor_http::{HttpTarget, http_target, tor_http_get};
+pub use transport_tor::TorTransport;
 
 /// The crate version, as reported to the app and the command line.
 pub fn version() -> &'static str {
