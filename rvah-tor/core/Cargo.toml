@@ -9,4 +9,20 @@ license.workspace = true
 [dependencies]
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
 arti-client = { version = "0.47", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tor-rtcompat = { version = "0.47", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1.54.1", features = ["rt", "time", "io-util"] }
+hyper = { version = "1.12.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+http-body-util = "0.1.5"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.12"
+url = "2.5.9"
+bytes = "1.12.2"
+anyhow = "1.0.105"
+futures = "0.3.34"
+arc-swap = "1.9.5"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }

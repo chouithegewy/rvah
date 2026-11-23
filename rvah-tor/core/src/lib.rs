@@ -1,4 +1,13 @@
 //! The rvah-tor core: a torrent engine whose every connection goes through Tor.
+//!
+//! Nothing in this crate opens a network connection except through the Tor
+//! client in [`tor`]; names are never resolved locally.
+
+pub mod tor;
+pub mod tor_http;
+
+pub use tor::{Group, Tor, TorConnector, TorStatus};
+pub use tor_http::{HttpTarget, http_target, tor_http_get};
 
 /// The crate version, as reported to the app and the command line.
 pub fn version() -> &'static str {
