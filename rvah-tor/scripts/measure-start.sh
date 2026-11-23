@@ -2,17 +2,23 @@
 # Measures how long rvah-tor-cli takes to go from a bare info hash to a stream
 # that is ready (10 s of video buffered), and prints a table.
 #
-# Usage: scripts/measure-start.sh [-n RUNS] [-t TIMEOUT_S] [-b CLI] [-l LOGDIR] [-a] FILM=HASH...
+# Usage: scripts/measure-start.sh [-n RUNS] [-t TIMEOUT_S] [-b CLI] [-l LOGDIR] [-a] FILM=HASH[:RUNTIME_S]...
 #
 #   FILM=HASH  a title for the table and the 40-hex-digit info hash. Hashes are
 #              only ever read from the command line; they are never printed,
 #              stored or written to a log. A bare HASH is labelled "film N".
+#   :RUNTIME_S the film's running time in seconds, after the hash. It is passed
+#              to the CLI as --runtime-s, which sets the bitrate the engine
+#              assumes (file size / runtime), and with it how many bytes "10 s
+#              of video" is. Without it the engine assumes 8 Mbit/s, which for a
+#              film of lower bitrate asks for far more than 10 s of video.
 #   -n RUNS    runs per film (default 3). The first run of each film starts
 #              with a fresh Tor state directory (cold); the rest reuse it (warm).
 #   -t SECONDS the CLI's --timeout-s (default 180).
 #   -b CLI     the binary to run (default: release build of rvah-tor-cli in
 #              $CARGO_TARGET_DIR, or target/). With -a it is pushed to the device.
-#   -l LOGDIR  keep each run's raw output (status lines, which carry file names).
+#   -l LOGDIR  keep each run's raw output (status lines, which carry file names)
+#              and the result rows (results.jsonl).
 #   -a         run on an Android device over adb instead of on this computer.
 #              The device is the one named by $ANDROID_SERIAL, which must be set;
 #              every adb call passes it with -s. Before each run the device must
@@ -34,7 +40,7 @@ while getopts "n:t:b:l:ah" opt; do
         b) cli=$OPTARG ;;
         l) logdir=$OPTARG ;;
         a) use_adb=1 ;;
-        *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+        *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -44,17 +50,23 @@ command -v jq >/dev/null || { echo "jq is needed" >&2; exit 1; }
 
 titles=()
 hashes=()
+runtimes=()
 for arg in "$@"; do
     if [[ $arg == *=* ]]; then
         title=${arg%%=*}
-        hash=${arg#*=}
+        rest=${arg#*=}
     else
         title="film $((${#titles[@]} + 1))"
-        hash=$arg
+        rest=$arg
     fi
+    hash=${rest%%:*}
+    runtime=""
+    [[ $rest == *:* ]] && runtime=${rest#*:}
     [[ $hash =~ ^[0-9a-fA-F]{40}$ ]] || { echo "an argument has no valid 40-digit hex info hash" >&2; exit 1; }
+    [[ -z $runtime || $runtime =~ ^[1-9][0-9]*$ ]] || { echo "a runtime must be a positive number of seconds" >&2; exit 1; }
     titles+=("$title")
     hashes+=("$hash")
+    runtimes+=("$runtime")
 done
 
 work=$(mktemp -d) || exit 1
@@ -102,14 +114,16 @@ device_free() {
     fi
 }
 
-# run_one STATE_NAME HASH -> the CLI's output on stdout
+# run_one STATE_NAME HASH RUNTIME_S -> the CLI's output on stdout
 run_one() {
-    local state=$1 hash=$2
+    local state=$1 hash=$2 runtime=$3 runtime_args=""
+    [[ -n $runtime ]] && runtime_args="--runtime-s $runtime"
     if ((use_adb)); then
-        adb_shell "umask 077; cd $dev_dir && rm -rf cache && timeout -s KILL $((timeout_s + 45)) ./rvah-tor-cli start --state $dev_dir/$state --cache $dev_dir/cache --info-hash $hash --timeout-s $timeout_s" | tr -d '\r'
+        adb_shell "umask 077; cd $dev_dir && rm -rf cache && timeout -s KILL $((timeout_s + 45)) ./rvah-tor-cli start --state $dev_dir/$state --cache $dev_dir/cache --info-hash $hash --timeout-s $timeout_s $runtime_args" | tr -d '\r'
     else
         rm -rf "$work/cache"
-        timeout -s KILL $((timeout_s + 45)) "$cli" start --state "$work/$state" --cache "$work/cache" --info-hash "$hash" --timeout-s "$timeout_s"
+        # shellcheck disable=SC2086
+        timeout -s KILL $((timeout_s + 45)) "$cli" start --state "$work/$state" --cache "$work/cache" --info-hash "$hash" --timeout-s "$timeout_s" $runtime_args
     fi
 }
 
@@ -134,28 +148,30 @@ for i in "${!titles[@]}"; do
         fi
         if ((use_adb)) && ! device_free; then
             skipped=1
-            jq -nc --arg film "$title" --argjson run "$run" --arg temp "$temp" \
-                '{film:$film, run:$run, temp:$temp, result:"skipped"}' >>"$results"
+            jq -nc --arg film "$title" --argjson run "$run" --arg temp "$temp" --arg runtime "${runtimes[$i]}" \
+                '{film:$film, run:$run, temp:$temp, runtime_s:($runtime | tonumber? // null), result:"skipped"}' >>"$results"
             continue
         fi
-        out=$(run_one "$state" "${hashes[$i]}")
+        out=$(run_one "$state" "${hashes[$i]}" "${runtimes[$i]}")
         [[ -n $logdir ]] && printf '%s\n' "$out" >"$logdir/$(printf '%s' "$title" | tr -c 'A-Za-z0-9' _)-$run.jsonl"
         last=$(printf '%s\n' "$out" | tail -n 1)
         if ! jq -e '.result' >/dev/null 2>&1 <<<"$last"; then
             last='{"result":"crashed"}'
         fi
-        jq -c --arg film "$title" --argjson run "$run" --arg temp "$temp" \
-            '{film:$film, run:$run, temp:$temp} + .' <<<"$last" >>"$results"
+        jq -c --arg film "$title" --argjson run "$run" --arg temp "$temp" --arg runtime "${runtimes[$i]}" \
+            '{film:$film, run:$run, temp:$temp, runtime_s:($runtime | tonumber? // null)} + .' <<<"$last" >>"$results"
     done
 done
 
 jq -s -r '
   def f: if . == null then "-" else tostring end;
   def mb: if . == null then "-" else ((. / 1024 | floor) | tostring) end;
-  "| film | run | tor | result | t_tor_ready_s | t_first_peer_s | t_metadata_s | t_ready_s | swaps | peak RSS MB |",
-  "|---|---|---|---|---|---|---|---|---|---|",
-  (.[] | "| \(.film) | \(.run) | \(.temp) | \(.result) | \(.t_tor_ready_s | f) | \(.t_first_peer_s | f) | \(.t_metadata_s | f) | \(.t_ready_s | f) | \(.swaps | f) | \(.peak_rss_kb | mb) |")
+  "| film | runtime s | run | tor | result | t_tor_ready_s | t_first_peer_s | t_metadata_s | t_ready_s | swaps | peak RSS MB |",
+  "|---|---|---|---|---|---|---|---|---|---|---|",
+  (.[] | "| \(.film) | \(.runtime_s | f) | \(.run) | \(.temp) | \(.result) | \(.t_tor_ready_s | f) | \(.t_first_peer_s | f) | \(.t_metadata_s | f) | \(.t_ready_s | f) | \(.swaps | f) | \(.peak_rss_kb | mb) |")
 ' "$results"
+
+[[ -n $logdir ]] && cp "$results" "$logdir/results.jsonl"
 
 echo
 jq -s -r '
