@@ -277,6 +277,27 @@ impl ManagedTorrent {
         }
     }
 
+    /// The bytes of file `file_id` that are held and verified without a gap
+    /// from the file's start, counted in whole pieces. `None` while the torrent
+    /// is neither paused nor live, or when there is no such file.
+    pub fn file_contiguous_have_bytes(&self, file_id: usize) -> Option<u64> {
+        let metadata = self.metadata.load_full()?;
+        let file = metadata.file_infos.get(file_id)?;
+        self.with_chunk_tracker(|chunks| {
+            let have = chunks.get_have_pieces().as_slice();
+            let lengths = chunks.get_lengths();
+            let mut bytes = 0;
+            for piece in file.piece_range.clone() {
+                if !have.get(piece as usize).is_some_and(|bit| *bit) {
+                    break;
+                }
+                bytes += lengths.size_of_piece_in_file(piece, file.offset_in_torrent, file.len);
+            }
+            bytes
+        })
+        .ok()
+    }
+
     /// Get the live state if the torrent is live.
     pub fn live(&self) -> Option<Arc<TorrentStateLive>> {
         let g = self.locked.read();
