@@ -400,3 +400,19 @@ async fn a_slow_cleanup_is_waited_for_through_a_second_stop() {
     assert_eq!(st.state, State::Ready, "{st:?}");
     assert!(support::has_files(&cache.join(&id.0)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_but_working_circuit_is_not_swapped() {
+    let swarm = support::Swarm::new(2 << 20).await;
+    // 512 KiB/s: each 1 MiB piece takes about 2 s to verify, far past the
+    // 0.75 s first rung of this ladder, while bytes keep arriving.
+    let transport = support::LoopbackTransport::throttled(swarm.seeder_addr(), 512 << 10);
+    let engine = Engine::with_ladder_scale(transport.clone(), swarm.tmp("cache"), None, 0.05)
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Ready, "{st:?}");
+    assert_eq!(st.swaps, 0);
+    assert_eq!(transport.swap_count(), 0);
+}

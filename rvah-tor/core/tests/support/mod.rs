@@ -8,6 +8,7 @@
 
 #![allow(dead_code)] // Each test binary uses a different part of this module.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Range;
@@ -266,12 +267,22 @@ pub struct LoopbackTransport {
     /// circuit.
     cut_after_bytes: Option<u64>,
     read_bytes: Arc<AtomicU64>,
+    /// Each connection reads at most this many bytes a second.
+    throttle_bps: Option<u64>,
 }
 
 impl LoopbackTransport {
     /// A ready transport (`(true, 100)`) whose trackers name `seeder`.
     pub fn new(seeder: SocketAddr) -> Arc<LoopbackTransport> {
         LoopbackTransport::build(vec![seeder], 0, None)
+    }
+
+    /// A ready transport to `seeder` whose connections each read at most
+    /// `bytes_per_s`: a slow but working circuit.
+    pub fn throttled(seeder: SocketAddr, bytes_per_s: u64) -> Arc<LoopbackTransport> {
+        let mut transport = LoopbackTransport::build(vec![seeder], 0, None);
+        Arc::get_mut(&mut transport).unwrap().throttle_bps = Some(bytes_per_s);
+        transport
     }
 
     /// A ready transport whose trackers name `peers` (none, for a torrent
@@ -308,6 +319,7 @@ impl LoopbackTransport {
             refuse_until_swaps,
             cut_after_bytes,
             read_bytes: Arc::default(),
+            throttle_bps: None,
         })
     }
 
@@ -334,6 +346,7 @@ struct LoopbackConnector {
     refuse_until_swaps: usize,
     cut_after_bytes: Option<u64>,
     read_bytes: Arc<AtomicU64>,
+    throttle_bps: Option<u64>,
 }
 
 impl PeerConnector for LoopbackConnector {
@@ -346,6 +359,7 @@ impl PeerConnector for LoopbackConnector {
         let cut = self
             .cut_after_bytes
             .map(|limit| (limit, self.read_bytes.clone()));
+        let throttle = self.throttle_bps;
         async move {
             if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
                 return Err(io::Error::new(
@@ -360,6 +374,15 @@ impl PeerConnector for LoopbackConnector {
                 ));
             }
             let stream = tokio::net::TcpStream::connect(addr).await?;
+            if let Some(bytes_per_s) = throttle {
+                return Ok(Box::new(Throttled {
+                    inner: stream,
+                    bytes_per_s,
+                    began: Instant::now(),
+                    read: 0,
+                    sleep: None,
+                }) as BoxPeerStream);
+            }
             Ok(match cut {
                 None => Box::new(stream) as BoxPeerStream,
                 Some((limit, read)) => Box::new(Cuttable {
@@ -429,6 +452,65 @@ impl AsyncWrite for Cuttable {
     }
 }
 
+/// A connection that reads no faster than `bytes_per_s` (with a 16 KiB
+/// allowance), so that bytes trickle in steadily.
+struct Throttled {
+    inner: tokio::net::TcpStream,
+    bytes_per_s: u64,
+    began: Instant,
+    read: u64,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl AsyncRead for Throttled {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if let Some(sleep) = self.sleep.as_mut() {
+                std::task::ready!(sleep.as_mut().poll(cx));
+                self.sleep = None;
+            }
+            let earned = (self.began.elapsed().as_secs_f64() * self.bytes_per_s as f64) as u64;
+            let allowed = (earned + (16 << 10)).saturating_sub(self.read);
+            if allowed == 0 {
+                self.sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(10))));
+                continue;
+            }
+            let take = (allowed as usize).min(buf.remaining());
+            let mut limited = buf.take(take);
+            let result = Pin::new(&mut self.inner).poll_read(cx, &mut limited);
+            let got = limited.filled().len();
+            // SAFETY: `limited` filled (and so initialised) `got` bytes of
+            // `buf`'s unfilled part.
+            unsafe { buf.assume_init(got) };
+            buf.advance(got);
+            self.read += got as u64;
+            return result;
+        }
+    }
+}
+
+impl AsyncWrite for Throttled {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 impl Transport for LoopbackTransport {
     fn connector(&self) -> Arc<dyn PeerConnector> {
         Arc::new(LoopbackConnector {
@@ -437,6 +519,7 @@ impl Transport for LoopbackTransport {
             refuse_until_swaps: self.refuse_until_swaps,
             cut_after_bytes: self.cut_after_bytes,
             read_bytes: self.read_bytes.clone(),
+            throttle_bps: self.throttle_bps,
         })
     }
 

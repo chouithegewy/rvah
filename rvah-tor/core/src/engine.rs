@@ -493,6 +493,48 @@ async fn remove_torrent_and_files(session: &Session, info_hash: InfoHash, folder
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
 }
 
+/// The bytes the torrent's current live state has received from peers,
+/// counted as blocks arrive (before their piece is verified). `None` while
+/// the torrent is not live.
+fn fetched_bytes(handle: &ManagedTorrent) -> Option<u64> {
+    handle
+        .live()
+        .map(|live| live.stats_snapshot().fetched_bytes)
+}
+
+/// The bytes a torrent has received, rising across pauses: the engine's
+/// counter starts again at 0 with each live state, and that restart must
+/// look neither like progress nor like a stall.
+#[derive(Default)]
+struct Received {
+    /// Received by the live states before the current one.
+    before: u64,
+    /// The current live state's counter, as last seen.
+    last: u64,
+}
+
+impl Received {
+    /// Takes the current live state's counter (`None` while not live) and
+    /// returns the total so far.
+    fn observe(&mut self, live: Option<u64>) -> u64 {
+        if let Some(now) = live {
+            if now < self.last {
+                // A new live state the engine started on its own.
+                self.before += self.last;
+            }
+            self.last = now;
+        }
+        self.before + self.last
+    }
+
+    /// The live state is about to be replaced: what it received is kept,
+    /// and the next one is counted from 0.
+    fn restart(&mut self) {
+        self.before += self.last;
+        self.last = 0;
+    }
+}
+
 /// What the reader tells the retry rule: the seconds buffered ahead of it
 /// (`None` before its first read) and whether one is open.
 ///
@@ -652,7 +694,13 @@ impl StreamTask {
 
     /// Ticks the ladder on the file's verified bytes until the stream dies.
     /// A ready stream keeps its state while it waits; death makes it dead.
+    ///
+    /// The ladder is fed the bytes received, not the verified ones: a piece
+    /// of several MiB over one circuit can take longer than a rung to
+    /// complete while its blocks arrive steadily. Verified bytes still
+    /// decide `buffered_s` and `Ready`.
     async fn watch(&self, chosen: Chosen, retry: &mut Retry, ticker: &mut Interval) {
+        let mut received = Received::default();
         loop {
             ticker.tick().await;
             let stats = chosen.handle.stats();
@@ -672,10 +720,14 @@ impl StreamTask {
                 *retry = Retry::scaled(Instant::now(), self.ladder_scale);
                 continue;
             }
+            let total = received.observe(fetched_bytes(&chosen.handle));
             let (buffered_s, playing) = reader_progress(&self.stream);
-            match retry.tick(Instant::now(), held, buffered_s, playing) {
+            match retry.tick(Instant::now(), total, buffered_s, playing) {
                 Action::None => {}
                 Action::SwapGroup => {
+                    // The resumed torrent counts from 0 again.
+                    received.observe(fetched_bytes(&chosen.handle));
+                    received.restart();
                     self.transport.swap_group();
                     // Pausing ends every peer connection and the tracker
                     // announces; resuming starts both again, on the new group.
@@ -744,6 +796,23 @@ mod tests {
             parse_info_hash("é123456789abcdef0123456789abcdef0123456"),
             None
         );
+    }
+
+    #[test]
+    fn received_bytes_keep_rising_across_a_new_live_state() {
+        let mut received = Received::default();
+        assert_eq!(received.observe(None), 0);
+        assert_eq!(received.observe(Some(100)), 100);
+        assert_eq!(received.observe(Some(250)), 250);
+        // Paused: nothing new, nothing lost.
+        assert_eq!(received.observe(None), 250);
+        // A swap: the resumed state counts from 0.
+        received.restart();
+        assert_eq!(received.observe(Some(0)), 250);
+        assert_eq!(received.observe(Some(40)), 290);
+        // A restart the engine made on its own is seen as the counter falling.
+        assert_eq!(received.observe(Some(10)), 300);
+        assert_eq!(received.observe(Some(10)), 300);
     }
 
     #[test]

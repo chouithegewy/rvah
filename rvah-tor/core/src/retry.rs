@@ -248,6 +248,22 @@ mod tests {
     }
 
     #[test]
+    fn bytes_that_keep_arriving_never_swap() {
+        // Received bytes rise by a trickle every second for 40 s while no
+        // piece has been verified: the ladder only sees the bytes arriving.
+        let (mut r, t0) = (Retry::new(), Instant::now());
+        for s in 1..=40u64 {
+            let at = t0 + Duration::from_secs(s);
+            assert_eq!(
+                r.tick(at, s * 16_384, None, false),
+                Action::None,
+                "at {s} s"
+            );
+        }
+        assert_eq!(r.swaps(), 0);
+    }
+
+    #[test]
     fn a_scaled_ladder_runs_faster() {
         let t0 = Instant::now();
         let mut r = Retry::scaled(t0, 0.02);
