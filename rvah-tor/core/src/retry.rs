@@ -119,11 +119,14 @@ impl Retry {
         if short_buffer && self.rung < MAX_SWAPS {
             wait = wait.min(SHORT_BUFFER_WAIT);
         }
-        if now.saturating_duration_since(self.since) < self.scaled_wait(wait) {
+        let wait = self.scaled_wait(wait);
+        if now.saturating_duration_since(self.since) < wait {
             return Action::None;
         }
 
-        self.since = now;
+        // The next wait counts from when this one ran out, not from this
+        // tick: a late tick does not push the later rungs out.
+        self.since += wait;
         if self.rung < MAX_SWAPS {
             self.rung += 1;
             self.swaps += 1;
@@ -132,6 +135,13 @@ impl Retry {
             self.dead = true;
             Action::Dead
         }
+    }
+
+    /// Something other than file bytes arrived (the file list): the ladder
+    /// starts afresh from `now`, as after new bytes. Swaps so far are kept.
+    pub fn progress(&mut self, now: Instant) {
+        self.since = now;
+        self.rung = 0;
     }
 
     /// Swaps since the start.
@@ -211,6 +221,30 @@ mod tests {
         assert_eq!(r.tick(at(82), 1, Some(2.0), true), Action::Dead);
         assert_eq!(r.tick(at(83), 2, Some(2.0), true), Action::Dead);
         assert_eq!(r.swaps(), 3);
+    }
+
+    #[test]
+    fn the_file_list_arriving_late_gives_a_fresh_15s() {
+        let (mut r, t0) = (Retry::new(), Instant::now());
+        let at = |s| t0 + Duration::from_secs(s);
+        assert_eq!(r.tick(at(15), 0, None, false), Action::SwapGroup);
+        // The file list arrives at 29, one second before the 2nd rung ran out.
+        r.progress(at(29));
+        assert_eq!(r.tick(at(30), 0, None, false), Action::None);
+        assert_eq!(r.tick(at(43), 0, None, false), Action::None);
+        assert_eq!(r.tick(at(44), 0, None, false), Action::SwapGroup);
+        assert_eq!(r.swaps(), 2);
+    }
+
+    #[test]
+    fn a_late_tick_does_not_push_the_next_rung_out() {
+        let (mut r, t0) = (Retry::new(), Instant::now());
+        let ms = |ms| t0 + Duration::from_millis(ms);
+        // The first rung ran out at 15 s; the tick came 2 s late.
+        assert_eq!(r.tick(ms(17_000), 0, None, false), Action::SwapGroup);
+        // The 2nd rung counts from 15 s, so it runs out at 30 s, not 32 s.
+        assert_eq!(r.tick(ms(29_999), 0, None, false), Action::None);
+        assert_eq!(r.tick(ms(30_000), 0, None, false), Action::SwapGroup);
     }
 
     #[test]

@@ -483,6 +483,8 @@ impl StreamTask {
         let Some(handle) = self.fetch_metadata(&mut retry, &mut ticker).await else {
             return;
         };
+        // The file list arriving shows the group works: a fresh first rung.
+        retry.progress(Instant::now());
         let Some(chosen) = self.choose(handle).await else {
             return;
         };
