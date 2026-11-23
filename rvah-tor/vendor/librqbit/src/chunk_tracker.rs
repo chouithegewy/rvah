@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 
 use anyhow::Context;
 use buffers::ByteBuf;
@@ -33,6 +33,11 @@ pub struct ChunkTracker {
     // The pieces that the user selected. This doesn't change unless update_only_files
     // was called.
     selected: BF,
+
+    // The pieces the caller lets us fetch, on top of the file selection: a piece
+    // is queued only if it is selected AND in here. None (the default) is no limit.
+    // It does not change "selected", so it does not change hns or "finished".
+    window: Option<BF>,
 
     // How many bytes do we have per each file.
     per_file_bytes: Vec<u64>,
@@ -177,6 +182,7 @@ impl ChunkTracker {
             lengths,
             have: have_pieces,
             hns: HaveNeededSelected::default(),
+            window: None,
             per_file_bytes: vec![0; file_infos.len()],
         };
         ct.recalculate_per_file_bytes(file_infos);
@@ -263,7 +269,10 @@ impl ChunkTracker {
             return;
         }
         debug!("marking piece={} as broken", index);
-        self.queue_pieces.set(index.get() as usize, true);
+        // Outside the window its partial data is dropped, but it is not fetched again.
+        if self.is_in_window(index) {
+            self.queue_pieces.set(index.get() as usize, true);
+        }
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
             s.fill(false);
         }
@@ -371,6 +380,66 @@ impl ChunkTracker {
         Ok(self.hns)
     }
 
+    /// Limit fetching to these half-open ranges of torrent piece indices, replacing
+    /// any previous window. Empty ranges add nothing, ends past the torrent are
+    /// clamped, and no ranges at all means nothing may be fetched.
+    ///
+    /// Pieces that come into the window are queued if selected and missing; pieces
+    /// that leave it are taken off the queue. Pieces held stay held. Pieces in
+    /// flight are the caller's to release (PieceTracker::set_window).
+    pub fn set_window(&mut self, ranges: &[Range<u32>]) {
+        let total = self.lengths.total_pieces();
+        let mut window =
+            BF::from_boxed_slice(vec![0u8; self.lengths.piece_bitfield_bytes()].into_boxed_slice());
+        for r in ranges {
+            let (start, end) = (r.start.min(total) as usize, r.end.min(total) as usize);
+            if let Some(s) = window.get_mut(start..end) {
+                s.fill(true);
+            }
+        }
+        let prev = self.window.replace(window);
+        self.on_window_changed(prev.as_ref());
+    }
+
+    /// Remove the window: every selected piece may be fetched again.
+    pub fn clear_window(&mut self) {
+        let prev = self.window.take();
+        self.on_window_changed(prev.as_ref());
+    }
+
+    pub fn has_window(&self) -> bool {
+        self.window.is_some()
+    }
+
+    pub fn is_in_window(&self, index: ValidPieceIndex) -> bool {
+        self.window
+            .as_ref()
+            .is_none_or(|w| w.get(index.get() as usize).is_some_and(|b| *b))
+    }
+
+    fn on_window_changed(&mut self, prev: Option<&BF>) {
+        // Came into the window, selected, not held: queue it. A piece outside the
+        // previous window was neither queued nor in flight.
+        if let Some(prev) = prev {
+            let came_in: Vec<usize> = self
+                .selected
+                .iter_ones()
+                .filter(|idx| !prev[*idx] && !self.have.as_slice()[*idx])
+                .filter(|idx| self.window.as_ref().is_none_or(|w| w[*idx]))
+                .collect();
+            for idx in came_in {
+                #[allow(clippy::cast_possible_truncation)]
+                if let Some(idx) = self.lengths.validate_piece_index(idx as u32) {
+                    self.mark_piece_broken_if_not_have(idx);
+                }
+            }
+        }
+        // Outside the window: off the queue.
+        if let Some(window) = &self.window {
+            self.queue_pieces &= window.as_bitslice();
+        }
+    }
+
     pub(crate) fn get_selected_pieces(&self) -> &BF {
         &self.selected
     }
@@ -409,6 +478,8 @@ impl ChunkTracker {
 }
 
 #[cfg(test)]
+// One-range windows are spelled `&[a..b]`.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use librqbit_core::{constants::CHUNK_SIZE, lengths::Lengths};
     use std::collections::HashSet;
@@ -712,5 +783,110 @@ mod tests {
             !ct.queue_pieces[0],
             "a piece we have is still queued, so a second peer will download it again"
         );
+    }
+
+    // One file of `pieces` pieces of two chunks each, nothing held, all selected.
+    fn tracker_with_pieces(pieces: u32) -> ChunkTracker {
+        tracker_with_files(&[pieces], &[0])
+    }
+
+    fn files_of(pieces_per_file: &[u32]) -> Vec<FileInfo> {
+        let piece_len = (CHUNK_SIZE * 2) as u64;
+        let mut start = 0;
+        pieces_per_file
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let fi = FileInfo {
+                    relative_filename: i.to_string().into(),
+                    offset_in_torrent: start as u64 * piece_len,
+                    piece_range: start..start + n,
+                    len: *n as u64 * piece_len,
+                    attrs: Default::default(),
+                };
+                start += n;
+                fi
+            })
+            .collect()
+    }
+
+    // Files of the given piece counts, back to back; only `selected_files` selected.
+    fn tracker_with_files(pieces_per_file: &[u32], selected_files: &[usize]) -> ChunkTracker {
+        let total: u32 = pieces_per_file.iter().sum();
+        let l = Lengths::new((CHUNK_SIZE * 2) as u64 * total as u64, CHUNK_SIZE * 2).unwrap();
+        let files = files_of(pieces_per_file);
+        let selected =
+            super::compute_selected_pieces(&l, |id| selected_files.contains(&id), &files);
+        let have = BF::from_boxed_slice(vec![0u8; l.piece_bitfield_bytes()].into_boxed_slice());
+        ChunkTracker::new(have.into_dyn(), selected, l, &files).unwrap()
+    }
+
+    // The queue, in piece order.
+    fn queued(ct: &ChunkTracker) -> Vec<u32> {
+        ct.queue_pieces
+            .iter_ones()
+            .map(|i| u32::try_from(i).unwrap())
+            .collect()
+    }
+
+    fn hold(ct: &mut ChunkTracker, piece: u32) {
+        let p = ct.get_lengths().validate_piece_index(piece).unwrap();
+        ct.reserve_needed_piece(p);
+        ct.mark_piece_downloaded(p);
+    }
+
+    #[test]
+    fn pieces_outside_the_window_are_not_queued() {
+        let mut ct = tracker_with_pieces(100);
+        ct.set_window(&[10..20, 90..100]);
+        assert_eq!(queued(&ct), (10..20).chain(90..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn moving_the_window_requeues_only_missing_pieces() {
+        let mut ct = tracker_with_pieces(100);
+        ct.set_window(&[0..5]);
+        hold(&mut ct, 12);
+        ct.set_window(&[10..15]);
+        assert_eq!(queued(&ct), vec![10, 11, 13, 14]);
+    }
+
+    #[test]
+    fn the_window_intersects_the_file_selection() {
+        // File 0 is pieces 0..50 and selected; file 1 is pieces 50..100 and not.
+        let mut ct = tracker_with_files(&[50, 50], &[0]);
+        ct.set_window(&[40..60]);
+        assert_eq!(queued(&ct), (40..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_empty_window_queues_nothing() {
+        let mut ct = tracker_with_pieces(100);
+        ct.set_window(&[]);
+        assert_eq!(queued(&ct), Vec::<u32>::new());
+        // Empty ranges are no pieces either; out-of-range ones are clamped.
+        ct.set_window(&[5..5, 98..1000]);
+        assert_eq!(queued(&ct), vec![98, 99]);
+    }
+
+    #[test]
+    fn clearing_the_window_restores_the_previous_queue() {
+        let mut ct = tracker_with_pieces(10);
+        hold(&mut ct, 3);
+        let before = queued(&ct);
+        ct.set_window(&[0..2]);
+        assert_eq!(queued(&ct), vec![0, 1]);
+        ct.clear_window();
+        assert_eq!(queued(&ct), before);
+    }
+
+    #[test]
+    fn a_piece_that_fails_outside_the_window_is_not_requeued() {
+        let mut ct = tracker_with_pieces(10);
+        let p = ct.get_lengths().validate_piece_index(7).unwrap();
+        ct.reserve_needed_piece(p);
+        ct.set_window(&[0..2]);
+        ct.mark_piece_broken_if_not_have(p);
+        assert_eq!(queued(&ct), vec![0, 1]);
     }
 }

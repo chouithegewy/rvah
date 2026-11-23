@@ -7,6 +7,7 @@ pub mod utils;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Weak;
@@ -105,6 +106,9 @@ pub(crate) struct ManagedTorrentLocked {
     pub(crate) paused: bool,
     pub(crate) state: ManagedTorrentState,
     pub(crate) only_files: Option<Vec<usize>>,
+    // The caller's piece window, kept here so that a chunk tracker built later
+    // (initial check, restart after an error) gets it too. None: no window.
+    pub(crate) piece_window: Option<Vec<Range<u32>>>,
 }
 
 #[derive(Default)]
@@ -118,6 +122,8 @@ pub(crate) struct ManagedTorrentOptions {
     pub ratelimits: LimitsConfig,
     pub initial_peers: Vec<SocketAddr>,
     pub peer_limit: Option<usize>,
+    pub stream_read_ahead_bytes: Option<u64>,
+    pub keep_peers_when_window_complete: bool,
     #[cfg(feature = "disable-upload")]
     pub _disable_upload: bool,
 }
@@ -402,7 +408,7 @@ impl ManagedTorrent {
                             init.finish_check();
 
                             match check_result {
-                                Ok(paused) => {
+                                Ok(mut paused) => {
                                     let mut g = t.locked.write();
                                     if let ManagedTorrentState::Initializing(_) = &g.state {
                                     } else {
@@ -410,6 +416,9 @@ impl ManagedTorrent {
                                             "no need to start torrent anymore, as it switched state from initializing"
                                         );
                                         return Ok(());
+                                    }
+                                    if let Some(window) = &g.piece_window {
+                                        paused.chunk_tracker.set_window(window);
                                     }
 
                                     g.state = ManagedTorrentState::Paused(paused);
@@ -665,6 +674,50 @@ impl ManagedTorrent {
 
         g.only_files = Some(only_files.iter().copied().collect());
         Ok(())
+    }
+
+    /// Pieces the engine may fetch, as half-open ranges of piece indices of the
+    /// whole torrent, on top of the file selection. Replaces the previous window.
+    /// Empty ranges are ignored and ends past the torrent clamped; no ranges at all
+    /// means nothing may be fetched. Takes effect on the next piece a peer asks
+    /// for: pieces in flight outside it are cancelled and their partial data
+    /// dropped. Pieces already held stay held.
+    pub fn set_piece_window(&self, ranges: &[Range<u32>]) -> anyhow::Result<()> {
+        self.update_piece_window(Some(ranges.to_vec()))
+    }
+
+    /// Remove the piece window: every selected piece may be fetched again.
+    pub fn clear_piece_window(&self) -> anyhow::Result<()> {
+        self.update_piece_window(None)
+    }
+
+    fn update_piece_window(&self, window: Option<Vec<Range<u32>>>) -> anyhow::Result<()> {
+        let mut g = self.locked.write();
+        match &mut g.state {
+            ManagedTorrentState::Paused(p) => match &window {
+                Some(w) => p.chunk_tracker.set_window(w),
+                None => p.chunk_tracker.clear_window(),
+            },
+            ManagedTorrentState::Live(l) => l.set_piece_window(window.as_deref())?,
+            // Applied when the initial check builds the chunk tracker.
+            ManagedTorrentState::Initializing(_)
+            | ManagedTorrentState::Error(_)
+            | ManagedTorrentState::None => {}
+        }
+        g.piece_window = window;
+        Ok(())
+    }
+
+    /// The pieces in `range` (torrent piece indices) that are held and verified.
+    /// `None` while the torrent is neither paused nor live.
+    pub fn have_pieces_in(&self, range: Range<u32>) -> Option<Vec<u32>> {
+        self.with_chunk_tracker(|chunks| {
+            let have = chunks.get_have_pieces().as_slice();
+            range
+                .filter(|p| have.get(*p as usize).is_some_and(|b| *b))
+                .collect()
+        })
+        .ok()
     }
 }
 

@@ -41,9 +41,14 @@ impl StreamState {
         lengths.compute_current_piece(self.position, self.file_abs_offset)
     }
 
-    fn queue<'a>(&self, lengths: &'a Lengths) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
+    fn queue<'a>(
+        &self,
+        lengths: &'a Lengths,
+        read_ahead: u64,
+    ) -> impl Iterator<Item = ValidPieceIndex> + use<'a> {
         let start = self.file_abs_offset + self.position;
-        let end = (start + PER_STREAM_BUF_DEFAULT).min(self.file_abs_offset + self.file_len);
+        // At least the piece under the read position, even with no read-ahead.
+        let end = (start + read_ahead.max(1)).min(self.file_abs_offset + self.file_len);
         let dpl = lengths.default_piece_length();
         let start_id = (start / dpl as u64).try_into().unwrap();
         let end_id = end.div_ceil(dpl as u64).try_into().unwrap();
@@ -51,13 +56,21 @@ impl StreamState {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct TorrentStreams {
     next_stream_id: AtomicUsize,
     streams: DashMap<StreamId, StreamState>,
+    read_ahead_bytes: u64,
 }
 
 impl TorrentStreams {
+    pub(crate) fn new(read_ahead_bytes: Option<u64>) -> Self {
+        Self {
+            next_stream_id: Default::default(),
+            streams: Default::default(),
+            read_ahead_bytes: read_ahead_bytes.unwrap_or(PER_STREAM_BUF_DEFAULT),
+        }
+    }
+
     fn next_id(&self) -> usize {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -92,7 +105,11 @@ impl TorrentStreams {
             }
         }
 
-        let mut all: Vec<_> = self.streams.iter().map(|s| s.queue(lengths)).collect();
+        let mut all: Vec<_> = self
+            .streams
+            .iter()
+            .map(|s| s.queue(lengths, self.read_ahead_bytes))
+            .collect();
 
         // Shuffle to decrease determinism and make queueing fairer.
         use rand::seq::SliceRandom;

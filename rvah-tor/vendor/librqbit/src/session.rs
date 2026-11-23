@@ -278,6 +278,16 @@ pub struct AddTorrentOptions {
 
     // Custom trackers
     pub trackers: Option<Vec<String>>,
+
+    /// How far ahead of its read position an open stream asks for pieces first.
+    /// None: 32 MiB. Some(0): only the piece under the read position.
+    pub stream_read_ahead_bytes: Option<u64>,
+
+    /// While a piece window is set (ManagedTorrent::set_piece_window), do not
+    /// disconnect seeders or go uninterested when every wanted piece is held:
+    /// keep the peers idle until the window moves.
+    #[serde(default)]
+    pub keep_peers_when_window_complete: bool,
 }
 
 pub struct ListOnlyResponse {
@@ -1330,6 +1340,8 @@ impl Session {
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
+                    stream_read_ahead_bytes: opts.stream_read_ahead_bytes,
+                    keep_peers_when_window_complete: opts.keep_peers_when_window_complete,
                     #[cfg(feature = "disable-upload")]
                     _disable_upload: self._disable_upload,
                 },
@@ -1352,6 +1364,7 @@ impl Session {
                     paused: opts.paused,
                     state: ManagedTorrentState::Initializing(initializing),
                     only_files,
+                    piece_window: None,
                 }),
                 state_change_notify: Notify::new(),
                 shared: minfo,

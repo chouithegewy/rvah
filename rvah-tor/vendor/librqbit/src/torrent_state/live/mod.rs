@@ -48,6 +48,7 @@ use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -823,6 +824,48 @@ impl TorrentStateLive {
         Ok(())
     }
 
+    /// Set (Some) or clear (None) the piece window. In-flight pieces it leaves out
+    /// are released and their requests cancelled.
+    pub(crate) fn set_piece_window(&self, ranges: Option<&[Range<u32>]>) -> anyhow::Result<()> {
+        let released = {
+            let mut g = self.lock_write("set_piece_window");
+            let pieces = g.get_pieces_mut()?;
+            match ranges {
+                Some(ranges) => pieces.set_window(ranges),
+                None => {
+                    pieces.clear_window();
+                    Vec::new()
+                }
+            }
+        };
+        // With the state lock released: peer table first, then state (see the top).
+        for (piece, peer) in released {
+            trace!(
+                ?peer,
+                piece = piece.get(),
+                "piece left the window, cancelling"
+            );
+            self.peers
+                .with_live_mut(peer, "cancel_outside_window", |live| {
+                    live.cancel_inflight_requests_for_piece(piece)
+                });
+        }
+        self.new_pieces_notify.notify_waiters();
+        Ok(())
+    }
+
+    // A window is set and the caller wants the peers kept for when it moves.
+    fn keeps_peers_for_window(&self, state: &TorrentStateLocked) -> bool {
+        self.shared.options.keep_peers_when_window_complete
+            && state.get_chunks().is_ok_and(|c| c.has_window())
+    }
+
+    fn is_in_window(&self, piece: ValidPieceIndex) -> bool {
+        self.lock_read("is_in_window")
+            .get_chunks()
+            .is_ok_and(|c| c.is_in_window(piece))
+    }
+
     // If we have all selected pieces but not necessarily all pieces.
     pub(crate) fn is_finished(&self) -> bool {
         self.get_hns().map(|h| h.finished()).unwrap_or_default()
@@ -841,10 +884,10 @@ impl TorrentStateLive {
     // We might have the torrent "finished" i.e. no selected files. But if someone is streaming files despite
     // them being selected, we aren't fully "finished".
     fn is_finished_and_no_active_streams(&self) -> bool {
-        self.is_finished()
-            && !self.has_active_streams_unfinished_files(
-                &self.lock_read("is_finished_and_dont_need_peers"),
-            )
+        self.is_finished() && {
+            let g = self.lock_read("is_finished_and_dont_need_peers");
+            !self.has_active_streams_unfinished_files(&g) && !self.keeps_peers_for_window(&g)
+        }
     }
 
     fn on_piece_completed(&self, id: ValidPieceIndex) -> anyhow::Result<()> {
@@ -883,7 +926,9 @@ impl TorrentStateLive {
             }
             self.finished_notify.notify_waiters();
 
-            if !self.has_active_streams_unfinished_files(locked) {
+            if !self.has_active_streams_unfinished_files(locked)
+                && !self.keeps_peers_for_window(locked)
+            {
                 // prevent deadlocks.
                 drop(g);
                 // There is not point being connected to peers that have all the torrent, when
@@ -1698,6 +1743,12 @@ impl PeerHandler {
             };
 
             for chunk in self.state.lengths.iter_chunk_infos(next) {
+                // The window moved off this piece while we were requesting it: it
+                // was released and its earlier requests cancelled; ask no more.
+                if !self.state.is_in_window(next) {
+                    break;
+                }
+
                 let request = Request {
                     index: next.get(),
                     begin: chunk.offset,
@@ -1895,6 +1946,19 @@ impl PeerHandler {
 
             let full_piece_download_time = {
                 let mut g = state.lock_write("mark_chunk_downloaded");
+                // Steals wait for the per-piece lock, but a piece window does not: if it
+                // released the piece during the write, the chunk is not ours to mark.
+                if g.get_pieces()?
+                    .get_inflight(chunk_info.piece_index)
+                    .map(|i| i.peer)
+                    != Some(addr)
+                {
+                    debug!(
+                        "piece={} left the window while writing, ignoring",
+                        piece.index
+                    );
+                    return Ok(());
+                }
                 let chunk_marking_result = g.get_pieces_mut()?.mark_chunk_downloaded(piece);
                 trace!(?piece, chunk_marking_result=?chunk_marking_result);
 

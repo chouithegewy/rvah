@@ -11,6 +11,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -132,10 +133,12 @@ impl PieceTracker {
         }
 
         // 2. Try reserve from priority_pieces then queued pieces
-        // First check priority pieces that aren't already downloaded or in-flight
+        // First check priority pieces that aren't already downloaded or in-flight.
+        // They need not be selected, but they must be in the window.
         for piece in &mut req.priority_pieces {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
+                && self.chunks.is_in_window(piece)
                 && (req.peer_has_piece)(piece)
             {
                 return self.reserve_piece(piece, req.peer);
@@ -196,6 +199,7 @@ impl PieceTracker {
             .inflight
             .iter()
             .filter(|(_, info)| info.peer != req.peer)
+            .filter(|(p, _)| self.chunks.is_in_window(**p))
             .filter(|(p, _)| (req.peer_has_piece)(**p))
             .map(|(p, info)| (*p, info.peer, info.started.elapsed()))
             .filter(|(_, _, elapsed)| *elapsed >= min_elapsed)
@@ -260,6 +264,33 @@ impl PieceTracker {
         count
     }
 
+    // === PIECE WINDOW ===
+
+    /// Limit fetching to these piece ranges (see ChunkTracker::set_window).
+    ///
+    /// In-flight pieces outside the new window are released: out of in-flight, their
+    /// partial blocks dropped, not queued. Returns them with the peer that had each,
+    /// so the caller can cancel that peer's requests.
+    pub fn set_window(&mut self, ranges: &[Range<u32>]) -> Vec<(ValidPieceIndex, PeerHandle)> {
+        self.chunks.set_window(ranges);
+        let released: Vec<_> = self
+            .inflight
+            .iter()
+            .filter(|(p, _)| !self.chunks.is_in_window(**p))
+            .map(|(p, info)| (*p, info.peer))
+            .collect();
+        for (piece, _) in &released {
+            self.inflight.remove(piece);
+            self.chunks.mark_piece_broken_if_not_have(*piece);
+        }
+        released
+    }
+
+    /// Remove the window. Nothing is in flight outside it, so nothing is released.
+    pub fn clear_window(&mut self) {
+        self.chunks.clear_window();
+    }
+
     // === QUERIES ===
 
     /// Get the inflight info for a piece, if it's currently being downloaded.
@@ -316,6 +347,8 @@ impl PieceTracker {
 }
 
 #[cfg(test)]
+// One-range windows are spelled `&[a..b]`.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use crate::{bitv::BitV as BitVTrait, type_aliases::BF};
@@ -800,5 +833,143 @@ mod tests {
             }
             _ => panic!("Expected Stolen, got {:?}", result),
         }
+    }
+
+    fn piece_index(tracker: &PieceTracker, i: u32) -> ValidPieceIndex {
+        tracker
+            .chunks()
+            .get_lengths()
+            .validate_piece_index(i)
+            .unwrap()
+    }
+
+    // Acquire for `who`, a peer that has every piece, with the given stream priority.
+    fn acquire_with_priority(
+        tracker: &mut PieceTracker,
+        who: PeerHandle,
+        avg: Option<Duration>,
+        priority: Vec<ValidPieceIndex>,
+        files: &FileInfos,
+    ) -> AcquireResult {
+        let file_priorities = make_default_file_priorities(files);
+        tracker.acquire_piece(AcquireRequest {
+            peer: who,
+            peer_avg_time: avg,
+            priority_pieces: priority.into_iter(),
+            file_priorities: &file_priorities,
+            file_infos: files,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        })
+    }
+
+    #[test]
+    fn stream_priority_cannot_reach_outside_the_window() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(100));
+        let files = make_test_file_infos(100);
+        tracker.set_window(&[0..10]);
+        let mut got = Vec::new();
+        loop {
+            // A stream reading at piece 50, asking for 50..60 first.
+            let priority = (50..60).map(|i| piece_index(&tracker, i)).collect();
+            match acquire_with_priority(&mut tracker, peer(1), None, priority, &files) {
+                AcquireResult::Reserved(p) => got.push(p.get()),
+                AcquireResult::Stolen { piece, .. } => got.push(piece.get()),
+                AcquireResult::NoneAvailable => break,
+            }
+            assert!(got.len() <= 100, "acquired forever: {got:?}");
+        }
+        assert!(
+            got.iter().all(|p| *p < 10),
+            "acquired outside the window: {got:?}"
+        );
+        got.sort_unstable();
+        assert_eq!(got, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn inflight_piece_outside_a_new_window_is_released() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(100));
+        let files = make_test_file_infos(100);
+        let five = piece_index(&tracker, 5);
+        match acquire_with_priority(&mut tracker, peer(1), None, vec![five], &files) {
+            AcquireResult::Reserved(p) => assert_eq!(p, five),
+            r => panic!("Expected Reserved(5), got {r:?}"),
+        }
+
+        let released = tracker.set_window(&[20..30]);
+        assert_eq!(released, vec![(five, peer(1))]);
+        assert_eq!(tracker.inflight_count(), 0);
+        assert!(!tracker.chunks().is_piece_have(five));
+
+        // Nor is it queued again: only the window is.
+        let mut got = Vec::new();
+        while let AcquireResult::Reserved(p) =
+            acquire_with_priority(&mut tracker, peer(1), None, vec![], &files)
+        {
+            got.push(p.get());
+        }
+        got.sort_unstable();
+        assert_eq!(got, (20..30).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_steal_cannot_take_a_piece_outside_the_window() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(100));
+        let files = make_test_file_infos(100);
+        let five = piece_index(&tracker, 5);
+        acquire_with_priority(&mut tracker, peer(1), None, vec![five], &files);
+        tracker.set_window(&[0..1]);
+        let zero = piece_index(&tracker, 0);
+        acquire_with_priority(&mut tracker, peer(1), None, vec![zero], &files);
+
+        // Old enough to be stolen by a fast peer.
+        std::thread::sleep(Duration::from_millis(5));
+        let file_priorities = make_default_file_priorities(&files);
+        let result = tracker.acquire_piece(AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: Some(Duration::from_millis(1)),
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &files,
+            // Peer 2 has only the piece that was released by the window.
+            peer_has_piece: |p| p == five,
+            can_steal: |_| true,
+        });
+        assert!(
+            matches!(result, AcquireResult::NoneAvailable),
+            "Expected NoneAvailable, got {result:?}"
+        );
+        assert_eq!(tracker.get_inflight(zero).unwrap().peer, peer(1));
+    }
+
+    #[test]
+    fn steals_stay_inside_the_window() {
+        // The in-flight map only ever holds window pieces once the window is set,
+        // but a steal checks the window itself too.
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(10));
+        let files = make_test_file_infos(10);
+        let five = piece_index(&tracker, 5);
+        acquire_with_priority(&mut tracker, peer(1), None, vec![five], &files);
+        // Set the window under the tracker, without releasing in-flight pieces.
+        tracker.chunks.set_window(&[0..1]);
+        let zero = piece_index(&tracker, 0);
+        acquire_with_priority(&mut tracker, peer(1), None, vec![zero], &files);
+
+        std::thread::sleep(Duration::from_millis(5));
+        let file_priorities = make_default_file_priorities(&files);
+        let result = tracker.acquire_piece(AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: Some(Duration::from_millis(1)),
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &files,
+            peer_has_piece: |p| p == five,
+            can_steal: |_| true,
+        });
+        assert!(
+            matches!(result, AcquireResult::NoneAvailable),
+            "Expected NoneAvailable, got {result:?}"
+        );
     }
 }
