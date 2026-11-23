@@ -225,3 +225,42 @@ async fn status_of_an_unknown_stream_is_none() {
         .unwrap();
     assert_eq!(engine.status(&StreamId("0123456789abcdef".into())), None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_and_re_prepare_of_one_hash_cannot_cross() {
+    let swarm = support::Swarm::new(2 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+
+    for round in 0..50 {
+        // Stop on one thread while another prepares the same hash.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let stopper = {
+            let (engine, barrier, id) = (engine.clone(), barrier.clone(), id.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                engine.stop(&id);
+            })
+        };
+        let preparer = {
+            let (engine, request) = (engine.clone(), swarm.request());
+            tokio::spawn(async move {
+                barrier.wait();
+                engine.prepare(request).await.unwrap()
+            })
+        };
+        stopper.join().unwrap();
+        let again = preparer.await.unwrap();
+        assert_eq!(again, id);
+        // A prepare that came first found the old stream, which the stop
+        // then removed: prepare once more.
+        if engine.status(&id).is_none() {
+            engine.prepare(swarm.request()).await.unwrap();
+        }
+        let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+        assert_eq!(st.state, State::Ready, "round {round}: {st:?}");
+    }
+}

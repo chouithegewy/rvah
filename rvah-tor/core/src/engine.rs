@@ -183,6 +183,9 @@ impl Engine {
             phase: Mutex::new(Phase::Starting),
             task: Mutex::default(),
         });
+        // Cleanups first, then streams, as in `stop`: a stop of this hash is
+        // either wholly before (its cleanup is found here) or wholly after.
+        let mut cleanups = lock(&self.cleanups);
         let mut streams = lock(&self.streams);
         if streams.contains_key(&id) {
             return Ok(id);
@@ -190,7 +193,8 @@ impl Engine {
         streams.insert(id.clone(), stream.clone());
         self.peers.watch(info_hash);
 
-        let previous_cleanup = lock(&self.cleanups).remove(&id);
+        let previous_cleanup = cleanups.remove(&id);
+        cleanups.retain(|_, cleanup| !cleanup.is_finished());
         let task = self.runtime.spawn(run_stream(
             self.session.clone(),
             self.transport.clone(),
@@ -285,6 +289,9 @@ impl Engine {
     /// deletes its files. The stream is gone from [`Engine::status`] at once;
     /// the files go shortly after. An unknown id is ignored.
     pub fn stop(&self, id: &StreamId) {
+        // Cleanups first, then streams, as in `prepare`: the cleanup is
+        // recorded before a `prepare` of the same hash can see the stream gone.
+        let mut cleanups = lock(&self.cleanups);
         let Some(stream) = lock(&self.streams).remove(id) else {
             return;
         };
@@ -315,7 +322,8 @@ impl Engine {
             }
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
         });
-        lock(&self.cleanups).insert(id.clone(), cleanup);
+        cleanups.retain(|_, cleanup| !cleanup.is_finished());
+        cleanups.insert(id.clone(), cleanup);
     }
 
     /// The first 16 hex characters of SHA-256(info hash + this engine's salt).
