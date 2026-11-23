@@ -7,7 +7,9 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use anyhow::Context as _;
 use arc_swap::ArcSwap;
@@ -17,6 +19,7 @@ use arti_client::{
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use librqbit::{BoxPeerStream, PeerConnector};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tor_rtcompat::PreferredRuntime;
 
 /// An in-process Tor client.
@@ -174,9 +177,69 @@ impl PeerConnector for TorConnector {
         let group = self.group();
         async move {
             let stream = tor.connect_addr(addr, &group).await?;
-            Ok(Box::new(stream) as BoxPeerStream)
+            Ok(Box::new(Flushed::new(stream)) as BoxPeerStream)
         }
         .boxed()
+    }
+}
+
+/// A stream that is flushed after every write, before the write is reported
+/// done.
+///
+/// Tor's `DataStream` keeps what is written to it in a buffer until it is
+/// flushed (or a whole cell is full), but the torrent engine writes a message
+/// and then waits for the peer's answer without flushing, as it would on a
+/// TCP socket. Without this, a 68-byte handshake sits in the buffer, the peer
+/// never answers, and nothing is ever downloaded.
+///
+/// A write that returns `Pending` while its flush is not done is called again
+/// with the same buffer, as the `AsyncWrite` contract has it; the bytes are
+/// then not written a second time.
+struct Flushed<S> {
+    inner: S,
+    /// Bytes the inner stream took whose flush is still under way.
+    written: Option<usize>,
+}
+
+impl<S> Flushed<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            written: None,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Flushed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Flushed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if this.written.is_none() {
+            this.written = Some(ready!(Pin::new(&mut this.inner).poll_write(cx, buf))?);
+        }
+        ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        Poll::Ready(Ok(this.written.take().unwrap_or(0)))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -230,6 +293,100 @@ mod tests {
         assert_ne!(tor.new_group(), tor.new_group());
         // A clone shares the isolation group.
         assert_eq!(second.clone(), second);
+    }
+
+    /// A stream like Tor's `DataStream`: what is written reaches `sent` only
+    /// when the stream is flushed. The first `pending_flushes` flushes answer
+    /// `Pending` (and wake the task at once), as a busy circuit would.
+    struct Buffering {
+        unsent: Vec<u8>,
+        sent: Arc<std::sync::Mutex<Vec<u8>>>,
+        pending_flushes: u32,
+    }
+
+    impl Buffering {
+        fn new(pending_flushes: u32) -> (Self, Arc<std::sync::Mutex<Vec<u8>>>) {
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stream = Buffering {
+                unsent: Vec::new(),
+                sent: sent.clone(),
+                pending_flushes,
+            };
+            (stream, sent)
+        }
+    }
+
+    impl AsyncRead for Buffering {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            buf.put_slice(b"reply");
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Buffering {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.unsent.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.pending_flushes > 0 {
+                self.pending_flushes -= 1;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let unsent = std::mem::take(&mut self.unsent);
+            self.sent.lock().unwrap().extend(unsent);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_reaches_the_peer_without_an_explicit_flush() {
+        use tokio::io::AsyncWriteExt as _;
+        // Without the wrapper the bytes would stay in the buffer.
+        let (stream, sent) = Buffering::new(0);
+        let mut stream = Flushed::new(stream);
+        stream.write_all(b"handshake").await.unwrap();
+        assert_eq!(*sent.lock().unwrap(), b"handshake");
+        stream.write_all(b" and more").await.unwrap();
+        assert_eq!(*sent.lock().unwrap(), b"handshake and more");
+
+        let (unwrapped, sent) = Buffering::new(0);
+        let mut unwrapped = unwrapped;
+        unwrapped.write_all(b"handshake").await.unwrap();
+        assert!(sent.lock().unwrap().is_empty(), "the stand-in must buffer");
+    }
+
+    #[tokio::test]
+    async fn a_busy_flush_delays_the_write_but_never_repeats_it() {
+        use tokio::io::AsyncWriteExt as _;
+        let (stream, sent) = Buffering::new(3);
+        let mut stream = Flushed::new(stream);
+        stream.write_all(b"once").await.unwrap();
+        assert_eq!(*sent.lock().unwrap(), b"once");
+    }
+
+    #[tokio::test]
+    async fn reads_pass_through() {
+        use tokio::io::AsyncReadExt as _;
+        let (stream, _) = Buffering::new(0);
+        let mut stream = Flushed::new(stream);
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"reply");
     }
 
     #[tokio::test]
