@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use futures::future::BoxFuture;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use librqbit::api::TorrentIdOrHash;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
@@ -23,7 +24,7 @@ use librqbit::{
     generate_azereus_style,
 };
 use sha2::{Digest, Sha256};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::api::{DeadReason, PrepareError, PrepareRequest, Stage, State, StreamId, StreamStatus};
@@ -89,11 +90,38 @@ pub struct Engine {
     streams: Mutex<HashMap<StreamId, Arc<Stream>>>,
     /// The deletion still running for a stopped stream, by id. A new stream
     /// with the same id waits for it, as it writes to the same folder.
-    cleanups: Mutex<HashMap<StreamId, JoinHandle<()>>>,
+    cleanups: Mutex<HashMap<StreamId, Cleanup>>,
     peers: PeerBook,
     runtime: tokio::runtime::Handle,
     /// Multiplies every wait of the retry ladder; 1 outside tests.
     ladder_scale: f64,
+    /// A pause before the next cleanup removes anything; set by tests only.
+    next_cleanup_delay: Mutex<Option<Duration>>,
+}
+
+/// A stopped stream's deletion. It runs in its own task; any number of
+/// waiters can await it, and none of them can cancel it.
+#[derive(Clone)]
+struct Cleanup {
+    done: AbortHandle,
+    wait: Shared<BoxFuture<'static, ()>>,
+}
+
+impl Cleanup {
+    fn spawn(
+        runtime: &tokio::runtime::Handle,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        let task = runtime.spawn(work);
+        Cleanup {
+            done: task.abort_handle(),
+            wait: async move {
+                let _ = task.await;
+            }
+            .boxed()
+            .shared(),
+        }
+    }
 }
 
 /// What a stream asked for, and where it is.
@@ -106,6 +134,10 @@ struct Stream {
     /// Moves to a fresh isolation group so far.
     swaps: AtomicU32,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// The cleanup of the stream this one replaced, which must end before
+    /// this stream's files are touched. A stop of this stream waits for it
+    /// too, so that a cleanup is never lost when its waiter is aborted.
+    inherited_cleanup: Option<Cleanup>,
 }
 
 #[derive(Clone)]
@@ -156,6 +188,14 @@ impl Engine {
         Engine::build(transport, cache_dir, budget, scale).await
     }
 
+    /// Makes the next `stop`'s cleanup wait `delay` before it removes
+    /// anything, for tests of a slow cleanup.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn delay_next_cleanup(&self, delay: Duration) {
+        *lock(&self.next_cleanup_delay) = Some(delay);
+    }
+
     async fn build(
         transport: Arc<dyn Transport>,
         cache_dir: PathBuf,
@@ -181,6 +221,7 @@ impl Engine {
             peers,
             runtime: tokio::runtime::Handle::current(),
             ladder_scale,
+            next_cleanup_delay: Mutex::default(),
         }))
     }
 
@@ -207,6 +248,15 @@ impl Engine {
         let magnet = trackers::magnet(&hex, &planned)
             .map_err(|_| PrepareError::BadRequest("the info hash is not valid".into()))?;
 
+        // Cleanups first, then streams, as in `stop`: a stop of this hash is
+        // either wholly before (its cleanup is found here) or wholly after.
+        let mut cleanups = lock(&self.cleanups);
+        let mut streams = lock(&self.streams);
+        if streams.contains_key(&id) {
+            return Ok(id);
+        }
+        let previous_cleanup = cleanups.remove(&id);
+        cleanups.retain(|_, cleanup| !cleanup.done.is_finished());
         let stream = Arc::new(Stream {
             info_hash,
             season: req.season,
@@ -215,19 +265,11 @@ impl Engine {
             phase: Mutex::new(Phase::Starting),
             swaps: AtomicU32::new(0),
             task: Mutex::default(),
+            inherited_cleanup: previous_cleanup.clone(),
         });
-        // Cleanups first, then streams, as in `stop`: a stop of this hash is
-        // either wholly before (its cleanup is found here) or wholly after.
-        let mut cleanups = lock(&self.cleanups);
-        let mut streams = lock(&self.streams);
-        if streams.contains_key(&id) {
-            return Ok(id);
-        }
         streams.insert(id.clone(), stream.clone());
         self.peers.watch(info_hash);
 
-        let previous_cleanup = cleanups.remove(&id);
-        cleanups.retain(|_, cleanup| !cleanup.is_finished());
         let task = StreamTask {
             session: self.session.clone(),
             transport: self.transport.clone(),
@@ -340,14 +382,24 @@ impl Engine {
         let session = self.session.clone();
         let info_hash = stream.info_hash;
         let folder = self.cache_dir.join(&id.0);
-        let cleanup = self.runtime.spawn(async move {
+        let delay = lock(&self.next_cleanup_delay).take();
+        let inherited = stream.inherited_cleanup.clone();
+        let cleanup = Cleanup::spawn(&self.runtime, async move {
             if let Some(task) = task {
                 // Aborted; waiting makes sure it no longer touches the engine.
                 let _ = task.await;
             }
+            // The aborted task may not have finished waiting for the cleanup
+            // it inherited: that one must end before this one does.
+            if let Some(inherited) = inherited {
+                inherited.wait.await;
+            }
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
             remove_torrent_and_files(&session, info_hash, folder).await;
         });
-        cleanups.retain(|_, cleanup| !cleanup.is_finished());
+        cleanups.retain(|_, cleanup| !cleanup.done.is_finished());
         cleanups.insert(id.clone(), cleanup);
     }
 
@@ -466,9 +518,9 @@ struct StreamTask {
 }
 
 impl StreamTask {
-    async fn run(self, previous_cleanup: Option<JoinHandle<()>>) {
+    async fn run(self, previous_cleanup: Option<Cleanup>) {
         if let Some(cleanup) = previous_cleanup {
-            let _ = cleanup.await;
+            cleanup.wait.await;
         }
         while !self.transport.ready().0 {
             tokio::time::sleep(TRANSPORT_POLL).await;

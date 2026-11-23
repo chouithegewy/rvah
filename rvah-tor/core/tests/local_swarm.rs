@@ -371,3 +371,32 @@ async fn a_ready_stream_that_stops_receiving_dies_stalled() {
     engine.stop(&id);
     assert_eq!(engine.status(&id), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_cleanup_is_waited_for_through_a_second_stop() {
+    let swarm = support::Swarm::new(2 << 20).await;
+    let cache = swarm.tmp("cache");
+    let engine = Engine::new(swarm.transport(), cache.clone(), None)
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+
+    // The first cleanup takes 2 s. The second stream is stopped before its
+    // task has finished waiting for it.
+    let slow = Duration::from_secs(2);
+    engine.delay_next_cleanup(slow);
+    let began = Instant::now();
+    engine.stop(&id);
+    engine.prepare(swarm.request()).await.unwrap();
+    engine.stop(&id);
+    engine.prepare(swarm.request()).await.unwrap();
+
+    support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    // Past the first cleanup's end, the last stream still has its torrent
+    // and its folder.
+    tokio::time::sleep((slow + Duration::from_millis(500)).saturating_sub(began.elapsed())).await;
+    let st = engine.status(&id).unwrap();
+    assert_eq!(st.state, State::Ready, "{st:?}");
+    assert!(support::has_files(&cache.join(&id.0)));
+}
