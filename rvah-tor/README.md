@@ -17,15 +17,19 @@ root workspace, and the root `Cargo.toml` does not mention it.
 
 ## Fail closed
 
-Nothing leaves the device except through Tor.
+Nothing may leave the device except through Tor. These are requirements; the
+code does not meet them all yet.
 
-- The engine has no way to open a socket except through the Tor connector.
-  UDP is not used at all, and there is no listening socket.
-- If Tor is not ready, nothing else is attempted: a request fails, it does not
+Status: none are implemented so far.
+
+- The engine must have no way to open a socket except through the Tor
+  connector. UDP must not be used at all, and there must be no listening
+  socket.
+- If Tor is not ready, nothing else may be attempted: a request must fail, not
   fall back to a direct connection.
-- Do not add a code path that connects directly "just for this case". Tests
-  that run a download with only the Tor client reachable, and that capture the
-  interface for any other packet, are part of the project.
+- No code path may connect directly "just for this case". Tests that run a
+  download with only the Tor client reachable, and that capture the interface
+  for any other packet, are part of the project.
 
 ## Build
 

@@ -11,6 +11,8 @@ patched. The workspace points at them through `[patch.crates-io]` in
 
 Upstream: <https://github.com/ikatson/rqbit>. The other `librqbit-*` crates
 (core, bencode, dht, peer-protocol and so on) are still taken from crates.io.
+The Apache-2.0 licence text is in upstream's repository; the published crates
+do not include a copy.
 
 ## Pristine at the first commit
 

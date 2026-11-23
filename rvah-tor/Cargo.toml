@@ -2,7 +2,10 @@
 # repository root workspace, which stays on its own toolchain floor.
 [workspace]
 resolver = "3"
-members = ["core", "cli", "ffi"]
+members = ["core", "cli", "ffi", "vendor/librqbit", "vendor/librqbit-tracker-comms"]
+# A bare `cargo test` runs the project's own crates only; the vendored crates
+# are members so that their tests can be run with `-p`.
+default-members = ["core", "cli", "ffi"]
 
 [workspace.package]
 version = "0.1.0"
