@@ -1,4 +1,4 @@
-# Companion app: streaming a torrent through Tor on the TV
+# rvah-tor: the companion app that streams a torrent through Tor on the TV
 
 Status: design for review (2026-11-23). First of four projects; the other
 three are a roadmap at the end. Builds on
@@ -41,8 +41,6 @@ the native parts live in a second app that RVAH talks to.
 
 ## Anti-goals
 
-- **Many Tor clients or circuits used to multiply speed or to appear as many
-  peers** (kept by the owner, 2026-11-23, after the measurements below).
 - Any packet outside Tor from the companion: no UDP, no direct tracker or
   peer connection, no DNS outside Tor.
 - A local port other apps on the device can use (a SOCKS port, an HTTP
@@ -85,9 +83,15 @@ runs; differences under about 2× are noise.
 - **Peer connections through Tor:** of 223,000 attempts 37% connected, 38%
   timed out at the exit, 0.8% were refused by exit policy. Huge peer lists
   waste effort (overhead 3–8× on a swarm of thousands).
-- **Many tunnels do multiply speed** (5–8× at 32 tunnels on a desktop, by
-  taking many shares from the same seeders). This is what the anti-goal
-  forbids, and playback does not need it.
+- **Many tunnels multiply speed.** One file split across separate circuits
+  peaked at 125–134 Mbit/s with 32–64 tunnels on a desktop (5–8× one
+  tunnel), then fell: 70 Mbit/s at 128 and 52 at 256, where a quarter of
+  the tunnels delivered nothing. A 10 GiB fetch held 200 Mbit/s for 7
+  minutes at 64. On the Shield 1, 2 and 4 tunnels gave about 5.5, 12.6 and
+  23–26 Mbit/s. Two tunnels gave the fastest start (5–8 s against 14–17 s)
+  and the only stall-free playback run. Each tunnel is a separate peer to
+  the swarm, so on a small swarm the gain comes from taking several shares
+  from the same seeders, and it all passes through Tor's volunteer relays.
 - **A real leak was found:** the torrent client sent UDP tracker requests
   directly, around its SOCKS proxy setting, exposing the home address to
   those trackers. Fixed in the test by removing UDP trackers and patching the
@@ -170,8 +174,9 @@ Stream hand-off to the player:
 
 ### Companion app (Android)
 
-- A separate APK, package and signing key shared with RVAH's builds so the
-  signature permission matches. Sideloaded like RVAH; `armeabi-v7a` and
+- A separate APK named rvah-tor *(call: shown as "RVAH Tor", package
+  `com.rvah.tor`, Rust crate `rvah-tor`)*, signed with the same key as
+  RVAH's builds so the signature permission matches. Sideloaded like RVAH; `armeabi-v7a` and
   `arm64-v8a`.
 - A **foreground service** with a notification while a stream is prepared or
   playing, holding a partial wake lock and a Wi-Fi lock. It stops, and
@@ -199,8 +204,9 @@ nothing else.
   closed).
 - Upload limited to about 1 KiB/s; no seeding.
 - A cap on concurrent peer connection attempts and on known peers tried, so
-  huge swarms do not drown the circuit in handshakes *(call: 30 live peers,
-  60 attempts in flight)*.
+  huge swarms do not drown the circuits in handshakes *(call: per tunnel,
+  30 live peers and 60 attempts in flight; across all tunnels, 200 live
+  peers)*.
 - A timeout on tracker requests (45 s in the test; stock had none).
 
 **Trackers and peers.**
@@ -221,23 +227,43 @@ nothing else.
   connector, replacing the engine's own, which can only be pointed at a
   proxy address.
 
-**Tunnels: one peer identity per torrent** *(follows from the anti-goal;
-see Calls)*.
-- One identity means one peer id and one Tor isolation group for the
-  torrent. Tor may still spread that group over a few circuits and exits,
-  because exits differ in which ports they allow; the swarm sees one
-  downloader, sometimes from more than one exit address.
-- Playback starts at once. If nothing arrives for 15 s, the torrent moves to
-  a **fresh isolation group** (new circuits, usually new exits) and its peer
-  connections are reopened there, at most 3 times (waiting 15, 30, 60 s),
-  then the stream is `dead`.
-- During playback the same swap happens sooner when the buffer is short:
-  nothing for 6–8 s with under 10 s buffered.
-- There is no pre-built spare. The Tor client keeps a few circuits ready on
-  its own, which is what makes a swap quick; it cannot hold an idle circuit
-  for one group without opening a stream on it.
-- Never two groups fetching the same torrent at once. No pool, no rating
-  phase.
+**Tunnels: counts in powers of two** *(owner, 2026-11-23: using many
+tunnels is allowed; see Decided)*.
+- A tunnel is one peer identity for the torrent: its own peer id and its own
+  Tor isolation group, so its own circuits and usually its own exit. Tunnels
+  share one piece store and one window.
+- The count is always 1, 2, 4, 8, 16, 32, 64, 128, and so on. There is no
+  limit from policy; the limits are a setting and what helps.
+- **Segments from a shared queue.** The window ahead of the play position is
+  cut into 16 MiB segments. Each tunnel takes the next unclaimed one when it
+  is free, so faster tunnels do more. A tunnel's unfinished segment goes
+  back on the queue if the tunnel is replaced.
+- **Playback starts on 2 tunnels** *(call)*, the measured best start.
+- **Doubling.** Every 15 s, if what arrives is under 1.5× the video's
+  bitrate, or the read-ahead is under half full, the count doubles, up to
+  the setting's maximum. If a doubling adds less than 10% it is undone and
+  no more are tried for this stream. If the device's CPU is above about 80%
+  across its cores, it does not double.
+- **Halving.** When the read-ahead has been full for a minute, the count
+  halves, down to 2, so a stream that is keeping up does not hold tunnels it
+  does not need.
+- **Maximum (setting):** a power of two. Default 4 on devices with four
+  cores or fewer (the Shield reached its CPU limit at 4 tunnels and
+  8 Mbit/s), 8 elsewhere *(call)*. It can be set as high as the person
+  wants; the measurements say speed stops rising at 32–64 and falls after.
+- **A dead tunnel is replaced, relative to the others.** A tunnel that has
+  delivered under a quarter of the median of the other tunnels for 30 s is
+  moved to a fresh isolation group. With every tunnel idle, nothing is
+  replaced: the swarm is slow or dead. Never more than a quarter of the
+  tunnels at once, never the best one. If replacements do no better than
+  what they replaced, replacing stops.
+- **With one tunnel** (the maximum set to 1) there is nothing to compare
+  with: nothing for 15 s means a fresh isolation group, at most 3 times
+  (waiting 15, 30, 60 s), then the stream is `dead`.
+- No rated pool before playback: it delayed the start in every test.
+- The Tor client cannot hold an idle circuit for a group without opening a
+  stream on it, so there are no pre-built spares; it keeps a few circuits
+  ready on its own, which keeps replacements quick.
 
 **Window and cache.**
 - The engine fetches a window around the play position: read-ahead of about
@@ -248,8 +274,9 @@ see Calls)*.
   full, fetching pauses until the player advances.
 - **A hard cap inside the engine.** Before a piece is requested, space for
   it is reserved against the cache budget; verified pieces behind the rewind
-  buffer are deleted first. In-flight pieces count. The test's 100 MiB
-  overshoot came from deleting from outside.
+  buffer are deleted first. In-flight pieces count, across all tunnels, so
+  more tunnels do not mean more disk: they share the same reservation. The
+  test's 100 MiB overshoot came from deleting from outside.
 - **A deleted piece is forgotten by the engine**: its "have" bit is
   cleared, so a later seek back fetches it again, and a peer asking for it
   is refused. The test only deleted behind the engine's back, which is safe
@@ -360,8 +387,9 @@ player's normal buffering state.
 3. **Live hand-off**: while watching something uncached, the TV passes its
    verified pieces to the server before deleting them.
 4. **Pre-fetch**: the server fetches next episodes, seasons, lists and
-   upcoming episodes by rule, quietly, one tunnel per torrent and several
-   torrents at once.
+   upcoming episodes by rule, quietly, with its own tunnel setting (fills
+   have no start-up deadline, so they can use more tunnels and a rated
+   pool).
 
 ## Decided by the owner
 
@@ -370,19 +398,25 @@ player's normal buffering state.
 - Streaming a torrent through Tor on the TV comes first; the Shield first.
 - It works in place of a debrid service, and later with a self-hosted cache.
 - Small devices never hold the whole file.
-- Start on one circuit and replace it only if it is dead; keep pools out of
-  the playback path.
-- The anti-goal on many tunnels stays.
+- Keep rated pools out of the playback path; replace tunnels by a rule
+  relative to the other tunnels, never an absolute speed.
+- The companion is named **rvah-tor** (2026-11-23).
+- **Many tunnels are allowed, in powers of two** (2026-11-23). This
+  replaces the anti-goal "many Tor clients or circuits used to multiply
+  speed or to appear as many peers", which the owner first kept and then
+  dropped the same day.
 - The server does the pre-fetching (later project).
 
 ## Calls made in this design (open to change)
 
-- **"One peer identity per torrent" as the reading of the anti-goal.** The
-  measurements showed two tunnels start faster (5–8 s against 14–17 s) and
-  gave the only stall-free run. This design does not use two at once; it
-  relies on the idle spare, a shorter swap trigger and a larger first buffer
-  (10 s). If the owner means "a small number is fine", the tunnel rule
-  changes to two active tunnels and nothing else does.
+- **The tunnel defaults:** start on 2, double every 15 s while behind,
+  undo a doubling that adds under 10%, halve when comfortably ahead, default
+  maximum 4 on small devices and 8 elsewhere.
+- **One engine, several identities per torrent.** The test ran one torrent
+  client per tunnel. The design has one engine and one piece store, with
+  each tunnel a separate peer id and isolation group inside it; this is
+  more engine work, and the alternative (several engine instances sharing a
+  store) is left open to the builder.
 - `librqbit` and `arti` as libraries, in a Rust core; the engine changes are
   made in a fork and offered upstream. The fork is larger than a patch: the
   engine's connector is internal and knows only TCP, uTP and SOCKS, and its
@@ -391,7 +425,7 @@ player's normal buffering state.
 - RVAH waits and polls; the add-on answers at once. The companion picks the
   file.
 - `Release` gains optional trackers.
-- No pre-built spare circuit; a swap is a fresh isolation group.
+- No pre-built spare circuits; a replacement is a fresh isolation group.
 - Web seeds are left out.
 - The companion's code lives in the public repo (it is generic); the
   streaming add-on lives in the private add-ons repo.
@@ -402,7 +436,6 @@ player's normal buffering state.
 
 ## Open: for the owner
 
-- **Name and package** of the companion ("RVAH Node"?).
 - **Where the cache lives when storage is nearly full**: refuse to play, or
   allow a smaller cache with a warning.
 - **A stream that is too slow for its bitrate**: keep playing with stalls,
@@ -410,9 +443,10 @@ player's normal buffering state.
 
 ## Left to the builder
 
-- The exact shape of the engine fork: how the window, the reservation
-  against the cache budget, clearing a deleted piece, and the Tor connector
-  and tracker client fit into `librqbit` (the test drove a patched `rqbit`
+- The exact shape of the engine fork: how several peer identities for one
+  torrent, the shared segment queue, the window, the reservation against
+  the cache budget, clearing a deleted piece, and the Tor connector and
+  tracker client fit into `librqbit` (the test drove a patched `rqbit`
   binary from outside).
 - The uniffi surface between the Kotlin app and the Rust core.
 - The provider's pipe handling (back-pressure, closing on seek).

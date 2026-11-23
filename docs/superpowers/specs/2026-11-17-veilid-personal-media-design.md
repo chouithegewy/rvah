@@ -40,8 +40,9 @@ addresses private from the network.
 ## Anti-goals (would make it a failure even if it worked)
 
 - A public listener at home, or any secret, media, or index on the website host.
-- Many Tor clients or proxies run to multiply propagation or appear as many
-  peers (to Tor or to Veilid).
+- Many Veilid nodes run to appear as many peers to Veilid. *(The same rule
+  for Tor circuits was dropped by the owner on 2026-11-23 after measuring:
+  see the companion design, `2026-11-23-companion-tor-streaming-design.md`.)*
 - An "account" that the server operator can read or reset.
 - Video that only starts after the whole file has moved.
 
