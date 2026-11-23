@@ -25,4 +25,5 @@ arc-swap = "1.9.5"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
