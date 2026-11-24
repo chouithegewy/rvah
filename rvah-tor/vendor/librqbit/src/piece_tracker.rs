@@ -220,6 +220,17 @@ impl PieceTracker {
         })
     }
 
+    pub fn release_for_urgent(&mut self, ids: &[u32]) -> Vec<(ValidPieceIndex, PeerHandle)> {
+        let mut canceled=Vec::new();
+        for &id in ids {
+            if let Some(piece)=self.chunks.get_lengths().validate_piece_index(id) {
+                if let Some(info)=self.inflight.remove(&piece) {canceled.push((piece,info.peer));}
+                self.chunks.mark_piece_broken_if_not_have(piece);
+            }
+        }
+        canceled
+    }
+
     // === PIECE COMPLETION ===
 
     /// Remove piece from inflight tracking (e.g., after all chunks received).

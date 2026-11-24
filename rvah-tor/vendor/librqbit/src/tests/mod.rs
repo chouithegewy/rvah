@@ -8,3 +8,5 @@ mod e2e_window;
 pub mod test_util;
 
 mod e2e_tunnels;
+
+mod e2e_urgent;

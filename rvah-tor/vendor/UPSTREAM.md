@@ -35,6 +35,6 @@ git diff <pristine commit> HEAD -- rvah-tor/vendor
   is not part of the published crate.
 
 Everything else in the published crates is kept as is, including the
-normalized `Cargo.toml` (not edited), `Cargo.toml.orig`,
+normalized `Cargo.toml` (later patched for the fork), `Cargo.toml.orig`,
 `.cargo_vcs_info.json` and the crates' own `Cargo.lock` (cargo ignores that
 lock file inside a dependency).

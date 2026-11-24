@@ -196,6 +196,8 @@ pub struct ManagedTorrentShared {
     pub(crate) options: ManagedTorrentOptions,
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) tunnels: crate::tunnels::TunnelPool,
+    pub(crate) requests: parking_lot::RwLock<()>,
+    pub(crate) urgent: parking_lot::Mutex<crate::urgent::Urgent>,
     pub(crate) disk_writes: parking_lot::Mutex<HashSet<ValidPieceIndex>>,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
@@ -222,6 +224,28 @@ pub struct ManagedTorrent {
 }
 
 impl ManagedTorrent {
+    pub fn set_urgent(&self, cfg: crate::UrgentConfig) -> anyhow::Result<()> {
+        let mut g = self.locked.write();
+        match &mut g.state {
+            ManagedTorrentState::Live(live) => live.set_urgent(cfg),
+            ManagedTorrentState::Paused(paused) => {
+                let _requests = self.shared.requests.write();
+                let _disk = self.shared.disk_writes.lock();
+                let sizes = validate_urgent(&cfg, &paused.chunk_tracker)?;
+                let mut urgent = self.shared.urgent.lock();
+                for &piece in &cfg.pieces {
+                    if !urgent.contains(piece) {
+                        paused.chunk_tracker.mark_piece_broken_if_not_have(paused.metadata.lengths().validate_piece_index(piece).unwrap());
+                    }
+                }
+                urgent.replace(cfg, sizes);
+                Ok(())
+            }
+            _ => bail!("set_urgent requires an initialized torrent"),
+        }
+    }
+    pub fn urgent_stats(&self) -> crate::UrgentStats { self.shared.urgent.lock().stats() }
+
     pub fn add_tunnel(
         &self,
         spec: crate::tunnels::TunnelSpec,
@@ -762,6 +786,7 @@ impl ManagedTorrent {
                 let forgotten =
                     p.chunk_tracker
                         .forget_pieces(pieces, &p.metadata.file_infos, being_read)?;
+                for piece in &forgotten.forgotten { self.shared.urgent.lock().hash_failed(piece.get()); }
                 if !forgotten.forgotten.is_empty() {
                     p.chunk_tracker.get_have_pieces_mut().flush(false)?;
                 }
@@ -962,4 +987,16 @@ mod reclamation_tests {
         );
         assert_eq!(failure.failed_pieces, [1]);
     }
+}
+
+fn validate_urgent(cfg:&crate::UrgentConfig,chunks:&ChunkTracker)->anyhow::Result<std::collections::BTreeMap<u32,Vec<u32>>> {
+    anyhow::ensure!((1..=3).contains(&cfg.copies),"urgent copies must be between one and three");
+    anyhow::ensure!(cfg.min_tunnels>0 && !cfg.block_timeout.is_zero(),"urgent tunnel count and timeout must be positive");
+    let mut sizes=std::collections::BTreeMap::new();
+    for &p in &cfg.pieces {
+        let piece=chunks.get_lengths().validate_piece_index(p).context("urgent piece is outside the torrent")?;
+        anyhow::ensure!(chunks.has_window() && chunks.is_in_window(piece),"urgent piece is outside the piece window");
+        anyhow::ensure!(sizes.insert(p,chunks.get_lengths().iter_chunk_infos(piece).map(|c|c.size).collect()).is_none(),"duplicate urgent piece");
+    }
+    Ok(sizes)
 }

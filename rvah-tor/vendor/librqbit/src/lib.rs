@@ -128,3 +128,7 @@ pub fn try_increase_nofile_limit() -> anyhow::Result<u64> {
 pub mod tunnels;
 
 pub use tunnels::{TunnelId, TunnelSpec, TunnelStats};
+
+pub mod urgent;
+
+pub use urgent::{UrgentConfig, UrgentStats};

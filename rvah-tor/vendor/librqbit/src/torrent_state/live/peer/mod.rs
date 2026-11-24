@@ -335,6 +335,14 @@ impl LivePeerState {
         }
     }
 
+    pub fn cancel_request(&mut self, chunk: ChunkInfo) {
+        if self.inflight_requests.remove(&chunk) {
+            let _ = self.tx.send(WriterRequest::Message(Message::Cancel(Request {index:chunk.piece_index.get(),begin:chunk.offset,length:chunk.size})));
+            self.late_cancelled_request_tolerance += 1;
+            self.request_slots_changed.notify_waiters();
+        }
+    }
+
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
@@ -362,9 +370,7 @@ impl LivePeerState {
         self.inflight_requests.iter()
     }
 
-    pub fn inflight_requests_debug(&self) -> &HashSet<InflightRequest> {
-        &self.inflight_requests
-    }
+
 }
 
 pub(crate) enum RemoveInflightRequestResult {

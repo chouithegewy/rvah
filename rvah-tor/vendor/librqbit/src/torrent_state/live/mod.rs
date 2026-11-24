@@ -218,6 +218,34 @@ pub struct TorrentStateLive {
 }
 
 impl TorrentStateLive {
+    pub(crate) fn set_urgent(&self, cfg: crate::UrgentConfig) -> anyhow::Result<()> {
+        let _requests = self.shared.requests.write();
+        let disk = self.shared.disk_writes.lock();
+        let (cancel, whole) = {
+            let mut g = self.lock_write("set_urgent");
+            let sizes = super::validate_urgent(&cfg, g.get_chunks()?)?;
+            let mut urgent = self.shared.urgent.lock();
+            let newly:Vec<_>=cfg.pieces.iter().copied().filter(|p|!urgent.contains(*p)).collect();
+            let old=urgent.ids();
+            let whole=g.get_pieces_mut()?.release_for_urgent(&newly);
+            let removed:Vec<_>=old.into_iter().filter(|p|!cfg.pieces.contains(p)).collect();
+            g.get_pieces_mut()?.release_for_urgent(&removed);
+            (urgent.replace(cfg,sizes),whole)
+        };
+        drop(disk);
+        for (piece,peer) in whole {self.peers.with_live_mut(peer,"cancel_whole_for_urgent",|p|p.cancel_inflight_requests_for_piece(piece));}
+        for (peer,key) in cancel {self.cancel_urgent_request(peer,key);}
+        self.new_pieces_notify.notify_waiters();
+        Ok(())
+    }
+    fn urgent_chunk(&self,key:crate::urgent::BlockKey)->Option<ChunkInfo> {
+        let piece=self.lengths.validate_piece_index(key.piece)?;
+        self.lengths.iter_chunk_infos(piece).nth(key.block as usize)
+    }
+    fn cancel_urgent_request(&self,peer:PeerHandle,key:crate::urgent::BlockKey) {
+        if let Some(chunk)=self.urgent_chunk(key) {self.peers.with_live_mut(peer,"cancel_urgent_block",|p|p.cancel_request(chunk));}
+    }
+
     fn max_request_window(&self) -> usize {
         self.shared
             .options
@@ -809,6 +837,16 @@ impl TorrentStateLive {
         // It should be impossible to make a fatal error after pausing.
         g.fatal_errors_tx.take();
 
+        {
+            let mut urgent=self.shared.urgent.lock();
+            for id in urgent.ids() {
+                if let Some(piece)=self.lengths.validate_piece_index(id)
+                    && !g.get_chunks()?.is_piece_have(piece) {
+                    g.get_pieces_mut()?.release_for_urgent(&[id]);
+                    urgent.hash_failed(id);
+                }
+            }
+        }
         let piece_tracker = g
             .pieces
             .take()
@@ -855,6 +893,7 @@ impl TorrentStateLive {
     /// Set (Some) or clear (None) the piece window. In-flight pieces it leaves out
     /// are released and their requests cancelled.
     pub(crate) fn set_piece_window(&self, ranges: Option<&[Range<u32>]>) -> anyhow::Result<()> {
+        let _requests = self.shared.requests.write();
         let mut disk = self.shared.disk_writes.lock();
         let released = {
             let mut g = self.lock_write("set_piece_window");
@@ -885,7 +924,14 @@ impl TorrentStateLive {
             )?;
             disk.remove(&piece);
         }
+        let kept_urgent: HashSet<_> = {
+            let g=self.lock_read("urgent_window");
+            let chunks=g.get_chunks()?;
+            self.shared.urgent.lock().ids().into_iter().filter(|id|self.lengths.validate_piece_index(*id).is_some_and(|p|chunks.is_in_window(p))).collect()
+        };
+        let urgent_cancel = self.shared.urgent.lock().retain(|id|kept_urgent.contains(&id));
         drop(disk);
+        for (peer,key) in urgent_cancel {self.cancel_urgent_request(peer,key);}
         // With the state lock released: peer table first, then state (see the top).
         for (piece, peer) in released {
             trace!(
@@ -921,6 +967,7 @@ impl TorrentStateLive {
             let forgotten = locked
                 .get_pieces_mut()?
                 .forget_pieces(pieces, file_infos, being_read)?;
+            for piece in &forgotten.forgotten {self.shared.urgent.lock().hash_failed(piece.get());}
             let missing_bytes = forgotten
                 .forgotten
                 .iter()
@@ -1391,6 +1438,8 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
 impl PeerHandler {
     fn on_peer_died(mut self, error: Option<crate::Error>) -> crate::Result<()> {
+        self.state.shared.urgent.lock().forget_peer(self.addr);
+        self.state.new_pieces_notify.notify_waiters();
         let lease = self.tunnel.take();
         let removed = lease
             .as_ref()
@@ -1594,7 +1643,7 @@ impl PeerHandler {
                     priority_pieces: self.state.streams.iter_next_pieces(&self.state.lengths),
                     file_priorities,
                     file_infos: &self.state.metadata.file_infos,
-                    peer_has_piece: |p| bf.get(p.get() as usize).map(|v| *v) == Some(true),
+                    peer_has_piece: |p| !self.state.shared.urgent.lock().contains(p.get()) && bf.get(p.get() as usize).map(|v| *v) == Some(true),
                     can_steal: |p| {
                         self.state.per_piece_locks[p.get_usize()]
                             .try_write()
@@ -1819,6 +1868,8 @@ impl PeerHandler {
             update_interest(self, true)?;
             aframe!(self.wait_for_request_slot()).await;
 
+            if self.request_urgent_block().await? { continue; }
+
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
             let next = match self.acquire_next_piece()? {
@@ -1827,7 +1878,7 @@ impl PeerHandler {
                     debug!("no pieces to request");
                     match aframe!(tokio::time::timeout(
                         // Half of default rw timeout not to race with it.
-                        Duration::from_secs(5),
+                        if self.state.shared.urgent.lock().ids().is_empty() {Duration::from_secs(5)} else {self.state.shared.urgent.lock().timeout().min(Duration::from_millis(100))},
                         new_piece_notify
                     ))
                     .await
@@ -1842,7 +1893,7 @@ impl PeerHandler {
             for chunk in self.state.lengths.iter_chunk_infos(next) {
                 // The window moved off this piece while we were requesting it: it
                 // was released and its earlier requests cancelled; ask no more.
-                if !self.state.is_in_window(next) {
+                if !self.state.is_in_window(next) || self.state.shared.urgent.lock().contains(next.get()) {
                     break;
                 }
 
@@ -1868,6 +1919,8 @@ impl PeerHandler {
 
                 aframe!(self.wait_for_request_slot()).await;
 
+                let _requests = self.state.shared.requests.read();
+                if !self.state.is_in_window(next) || self.state.shared.urgent.lock().contains(next.get()) { break; }
                 match self
                     .state
                     .peers
@@ -1904,6 +1957,32 @@ impl PeerHandler {
                 }
             }
         }
+    }
+
+    async fn request_urgent_block(&self) -> crate::Result<bool> {
+        if self.is_choked() { return Ok(false); }
+        let Some(tunnel) = self.tunnel.as_ref().map(|t|t.lock().id) else {return Ok(false);};
+        let available = self.state.shared.tunnels.stats().iter().filter(|t|t.live_peers>0).count();
+        let candidate = self.state.peers.with_live_mut(self.addr,"acquire_urgent",|live| {
+            let g=self.state.lock_read("acquire_urgent");
+            let Ok(chunks)=g.get_chunks() else {return None;};
+            let mut urgent=self.state.shared.urgent.lock();
+            let key=urgent.next_block(self.addr,tunnel,|id| {
+                self.state.lengths.validate_piece_index(id).is_some_and(|p| chunks.is_in_window(p) && !chunks.is_piece_have(p) && live.bitfield.get(id as usize).is_some_and(|b|*b))
+            },available,std::time::Instant::now())?;
+            Some((key,urgent.generation(key.piece)?))
+        }).flatten();
+        let Some((key,generation))=candidate else {return Ok(false);};
+        let chunk=self.state.urgent_chunk(key).ok_or(Error::BugPeerNotFound)?;
+        self.state.ratelimits.prepare_for_download(NonZeroU32::new(chunk.size).unwrap()).await?;
+        if let Some(session)=self.state.shared.session.upgrade() {session.ratelimits.prepare_for_download(NonZeroU32::new(chunk.size).unwrap()).await?;}
+        self.wait_for_request_slot().await;
+        let _requests=self.state.shared.requests.read();
+        if !self.state.shared.urgent.lock().outstanding(self.addr,key,generation) {return Ok(true);}
+        if self.state.peers.with_live_mut(self.addr,"send_urgent",|p|p.add_inflight_request(chunk))==Some(true) {
+            self.tx.send(WriterRequest::Message(Message::Request(Request {index:key.piece,begin:chunk.offset,length:chunk.size}))).map_err(|_|Error::PeerTaskDead)?;
+        }
+        Ok(true)
     }
 
     fn on_i_am_choked(&self) {
@@ -1949,28 +2028,31 @@ impl PeerHandler {
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
         self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
 
-        let should_process = self
-            .state
-            .peers
-            .with_live_mut(self.addr, "inflight_requests.remove", |h| {
-                match h.remove_inflight_request(&chunk_info) {
-                    RemoveInflightRequestResult::Expected => Ok(true),
-                    RemoveInflightRequestResult::LateCanceled => {
-                        trace!(?piece, "peer sent us a chunk we did not ask for");
-                        Ok(false)
-                    }
-                    RemoveInflightRequestResult::Unexpected => anyhow::bail!(
-                        "peer sent us a piece we did not ask. Inflight requests: {:?}. Got: {:?}",
-                        h.inflight_requests_debug(),
-                        piece,
-                    ),
+        let expected = self.state.peers.with_live_mut(self.addr,"inflight_requests.remove",|h|h.remove_inflight_request(&chunk_info)).context("peer not found")?;
+        let key=crate::urgent::BlockKey {piece:piece.index,block:chunk_info.chunk_index};
+        let (urgent_receipt,cancel,drop_block)={
+            let mut urgent=self.state.shared.urgent.lock();
+            if urgent.knows(self.addr,key) {
+                match urgent.arrive(self.addr,key,chunk_info.size) {
+                    crate::urgent::Arrival::Keep(cancel)=>(Some((key,urgent.generation(key.piece).unwrap())),cancel,false),
+                    crate::urgent::Arrival::Duplicate=>(None,Vec::new(),true),
+                    crate::urgent::Arrival::Unexpected=>anyhow::bail!("unexpected urgent block"),
                 }
-            })
-            .context("peer not found")??;
-
-        if !should_process {
-            return Ok(());
-        }
+            } else {
+                match expected {
+                    RemoveInflightRequestResult::LateCanceled=>{
+                        urgent.record_cancelled_bytes(chunk_info.size);
+                        (None,Vec::new(),true)
+                    },
+                    RemoveInflightRequestResult::Expected if urgent.contains(piece.index)=>(None,Vec::new(),true),
+                    RemoveInflightRequestResult::Expected=>(None,Vec::new(),false),
+                    RemoveInflightRequestResult::Unexpected=>anyhow::bail!("unexpected block"),
+                }
+            }
+        };
+        for peer in cancel {self.state.cancel_urgent_request(peer,key);}
+        self.state.new_pieces_notify.notify_waiters();
+        if drop_block {return Ok(());}
 
         // This one is used to calculate download speed.
         self.state
@@ -1989,6 +2071,7 @@ impl PeerHandler {
             counters: &AtomicPeerCounters,
             piece: &Piece<ByteBuf<'_>>,
             chunk_info: &ChunkInfo,
+            urgent_receipt: Option<(crate::urgent::BlockKey,u64)>,
         ) -> anyhow::Result<()> {
             let mut disk = state.shared.disk_writes.lock();
             let index = piece.index;
@@ -2006,7 +2089,9 @@ impl PeerHandler {
                     .get(piece.index as usize)
                     .map(|l| l.read());
 
-                match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
+                if let Some((key,generation))=urgent_receipt {
+                    if !g.get_chunks()?.is_in_window(chunk_info.piece_index) || !state.shared.urgent.lock().kept_by(addr,key,generation) {return Ok(());}
+                } else { match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
                     Some(inflight) if inflight.peer == addr => {}
                     Some(inflight) => {
                         debug!(
@@ -2022,7 +2107,7 @@ impl PeerHandler {
                         );
                         return Ok(());
                     }
-                };
+                }; }
 
                 ppl
             };
@@ -2051,7 +2136,7 @@ impl PeerHandler {
                 let mut g = state.lock_write("mark_chunk_downloaded");
                 // Steals wait for the per-piece lock, but a piece window does not: if it
                 // released the piece during the write, the chunk is not ours to mark.
-                if g.get_pieces()?
+                if urgent_receipt.is_none() && g.get_pieces()?
                     .get_inflight(chunk_info.piece_index)
                     .map(|i| i.peer)
                     != Some(addr)
@@ -2069,7 +2154,7 @@ impl PeerHandler {
                     Some(ChunkMarkingResult::Completed) => {
                         trace!("piece={} done, will write and checksum", piece.index);
                         // Remove from inflight to prevent others from stealing it during hash check.
-                        g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
+                        if urgent_receipt.is_some() {Some(Duration::ZERO)} else {g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)}
                     }
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
                         // TODO: we might need to send cancellations here.
@@ -2154,6 +2239,7 @@ impl PeerHandler {
                         .lock_write("mark_piece_broken")
                         .get_pieces_mut()?
                         .mark_piece_hash_failed(chunk_info.piece_index);
+                    state.shared.urgent.lock().hash_failed(chunk_info.piece_index.get());
                     state.new_pieces_notify.notify_waiters();
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }
@@ -2165,7 +2251,7 @@ impl PeerHandler {
             .shared
             .spawner
             .block_in_place_with_semaphore(|| {
-                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info)
+                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info, urgent_receipt)
             })
             .await
             .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
@@ -2277,7 +2363,6 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
 
 #[cfg(test)]
 mod window_storage_tests {
-    use super::*;
     #[tokio::test]
     async fn shrinking_a_window_reclaims_partial_data_even_across_pause() -> anyhow::Result<()> {
         let source = tempfile::tempdir()?;

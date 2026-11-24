@@ -1,0 +1,282 @@
+//! Loopback proxies alter only generated torrent blocks, never real network data.
+use crate::{
+    AddTorrent, AddTorrentOptions, BoxPeerStream, CreateTorrentOptions, PeerConnector, Session,
+    SessionOptions, TunnelSpec, UrgentConfig, UrgentStats, create_torrent,
+    spawn_utils::BlockingSpawner,
+};
+use futures::FutureExt;
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Clone, Copy)]
+enum Alter {
+    Healthy,
+    StallFirst,
+    ThrottleFirst,
+    CorruptFirst,
+}
+struct Proxy {
+    seed: SocketAddr,
+    index: usize,
+    alter: Alter,
+    gate: Arc<tokio::sync::Barrier>,
+    corrupted: Arc<AtomicBool>,
+    requests: Arc<Vec<AtomicUsize>>,
+    cancels: Arc<AtomicUsize>,
+}
+impl PeerConnector for Proxy {
+    fn connect(
+        &self,
+        _: SocketAddr,
+    ) -> futures::future::BoxFuture<'static, std::io::Result<BoxPeerStream>> {
+        let seed = self.seed;
+        let index = self.index;
+        let alter = self.alter;
+        let gate = self.gate.clone();
+        let corrupted = self.corrupted.clone();
+        let requests = self.requests.clone();
+        let cancels = self.cancels.clone();
+        async move {
+            gate.wait().await;
+            let socket = tokio::net::TcpStream::connect(seed).await?;
+            let (client, proxy) = tokio::io::duplex(1 << 20);
+            tokio::spawn(async move {
+                let (mut pr, mut pw) = tokio::io::split(proxy);
+                let (mut sr, mut sw) = socket.into_split();
+                let outgoing = async move {
+                    let mut hs = [0u8; 68];
+                    pr.read_exact(&mut hs).await?;
+                    sw.write_all(&hs).await?;
+                    loop {
+                        let len = pr.read_u32().await?;
+                        let mut msg = vec![0; len as usize];
+                        pr.read_exact(&mut msg).await?;
+                        if msg.first() == Some(&6) {
+                            requests[index].fetch_add(1, Ordering::SeqCst);
+                        }
+                        if msg.first() == Some(&8) {
+                            cancels.fetch_add(1, Ordering::SeqCst);
+                        }
+                        sw.write_u32(len).await?;
+                        sw.write_all(&msg).await?;
+                    }
+                    #[allow(unreachable_code)]
+                    Ok::<_, std::io::Error>(())
+                };
+                let incoming = async move {
+                    let mut hs = [0u8; 68];
+                    sr.read_exact(&mut hs).await?;
+                    if index > 0 && matches!(alter, Alter::StallFirst) {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    pw.write_all(&hs).await?;
+                    loop {
+                        let len = sr.read_u32().await?;
+                        let mut msg = vec![0; len as usize];
+                        sr.read_exact(&mut msg).await?;
+                        if msg.first() == Some(&7) && index == 0 {
+                            match alter {
+                                Alter::StallFirst => continue,
+                                Alter::ThrottleFirst => {
+                                    tokio::time::sleep(Duration::from_millis(250)).await
+                                }
+                                Alter::CorruptFirst if !corrupted.swap(true, Ordering::SeqCst) => {
+                                    let last = msg.last_mut().unwrap();
+                                    *last ^= 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        pw.write_u32(len).await?;
+                        pw.write_all(&msg).await?;
+                    }
+                    #[allow(unreachable_code)]
+                    Ok::<_, std::io::Error>(())
+                };
+                tokio::select! {_=outgoing=>{},_=incoming=>{}}
+            });
+            Ok(Box::new(client) as BoxPeerStream)
+        }
+        .boxed()
+    }
+}
+
+async fn download(
+    alter: Alter,
+    copies: u8,
+    urgent: bool,
+) -> anyhow::Result<(UrgentStats, Duration, Vec<usize>, usize)> {
+    let source = tempfile::tempdir()?;
+    let data: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    std::fs::write(source.path().join("data"), &data)?;
+    let torrent = create_torrent(
+        source.path(),
+        CreateTorrentOptions {
+            piece_length: Some(1024 * 1024),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let seed = Session::new_with_opts(
+        source.path().into(),
+        SessionOptions {
+            dht: None,
+            listen: Some(crate::listen::ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            disable_local_service_discovery: true,
+            persistence: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let seed_handle = seed
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.as_bytes()?),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    seed_handle.wait_until_completed().await?;
+    let gate = Arc::new(tokio::sync::Barrier::new(4));
+    let corrupted = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let tunnels = (0..4)
+        .map(|index| TunnelSpec {
+            peer_id: librqbit_core::hash_id::Id20::new([b'A' + index as u8; 20]),
+            connector: Arc::new(Proxy {
+                seed: seed.listen_addr().unwrap(),
+                index,
+                alter,
+                gate: gate.clone(),
+                corrupted: corrupted.clone(),
+                requests: requests.clone(),
+                cancels: cancels.clone(),
+            }),
+            tracker_fetch: None,
+        })
+        .collect();
+    let target = tempfile::tempdir()?;
+    let client = Session::new_with_opts(
+        target.path().into(),
+        SessionOptions {
+            dht: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            persistence: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = client
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.as_bytes()?),
+            Some(AddTorrentOptions {
+                paused: true,
+                tunnels,
+                peers_per_tunnel: Some(1),
+                peer_limit: Some(4),
+                initial_peers: Some((1..=4).map(|p| (Ipv4Addr::LOCALHOST, p).into()).collect()),
+                keep_peers_when_window_complete: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    handle.wait_until_initialized().await?;
+    handle.set_piece_window(&[0..1])?;
+    if urgent {
+        handle.set_urgent(UrgentConfig {
+            pieces: vec![0],
+            copies,
+            min_tunnels: 4,
+            block_timeout: Duration::from_millis(500),
+        })?;
+    }
+    let start = Instant::now();
+    client.unpause(&handle).await?;
+    let limit = if matches!(alter, Alter::StallFirst) {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(20)
+    };
+    tokio::time::timeout(limit, handle.wait_until_completed()).await??;
+    let elapsed = start.elapsed();
+    let mut stream = handle.clone().stream(0).await?;
+    let mut read = vec![0; data.len()];
+    stream.read_exact(&mut read).await?;
+    assert_eq!(read, data);
+    // Already-sent copies behind the throttled proxy must arrive and be counted.
+    if matches!(alter, Alter::ThrottleFirst) {
+        // Late copies must still count after the playback window moved on.
+        handle.set_urgent(UrgentConfig {
+            pieces: Vec::new(),
+            copies: 2,
+            min_tunnels: 4,
+            block_timeout: Duration::from_millis(500),
+        })?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while handle.urgent_stats().duplicate_bytes == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+    }
+    let stats = handle.urgent_stats();
+    let counts = requests.iter().map(|r| r.load(Ordering::SeqCst)).collect();
+    let canceled = cancels.load(Ordering::SeqCst);
+    if matches!(alter, Alter::CorruptFirst) {
+        assert!(corrupted.load(Ordering::SeqCst));
+    }
+    client.stop().await;
+    seed.stop().await;
+    Ok((stats, elapsed, counts, canceled))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "explicit whole-piece baseline; no live network"]
+async fn whole_piece_baseline_stalls_past_three_seconds() {
+    assert!(download(Alter::StallFirst, 1, false).await.is_err());
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn urgent_piece_finishes_with_a_stalled_tunnel_under_three_seconds() -> anyhow::Result<()> {
+    let (stats, elapsed, requests, _) = download(Alter::StallFirst, 1, true).await?;
+    assert!(elapsed < Duration::from_secs(3));
+    assert!(requests.iter().all(|n| *n > 0));
+    assert!(stats.timed_out_blocks > 0);
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn urgent_races_a_throttled_tunnel_and_counts_late_copies() -> anyhow::Result<()> {
+    let (stats, _, _, cancels) = download(Alter::ThrottleFirst, 2, true).await?;
+    assert!(stats.duplicate_bytes > 0);
+    assert!(stats.raced_blocks > 0);
+    assert!(cancels > 0);
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn urgent_download_without_throttling_matches_the_source() -> anyhow::Result<()> {
+    download(Alter::Healthy, 2, true).await?;
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn urgent_corrupt_block_is_refetched_and_bytes_match() -> anyhow::Result<()> {
+    let (_, _, requests, _) = download(Alter::CorruptFirst, 1, true).await?;
+    assert!(requests.iter().sum::<usize>() > 64);
+    Ok(())
+}
