@@ -1,57 +1,119 @@
 # rvah-tor
 
-The core of the RVAH Tor companion app for Android TV. It takes a torrent
-info hash, fetches one video file through Tor into a capped cache, and lets a
-player read it while it arrives. Nothing is stored beyond the cache, and
-nothing is uploaded.
+A separate Tor streaming companion for Android TV, with a Linux test CLI.
+Given an info hash, the core selects one video, downloads a moving window into
+a bounded cache, and exposes cancellable random-access reads. The Android app
+serves those reads through a seekable content URI. The RVAH catalogue and player
+integration remain a separate phase; this does not change the main app.
 
-This folder is its own Cargo workspace. It is not a member of the repository
-root workspace, and the root `Cargo.toml` does not mention it.
+This directory is an independent Cargo workspace.
 
-| Folder | Package | What |
-|---|---|---|
-| `core/` | `rvah-tor` | The engine glue: a torrent client plus `arti-client`, with every connection going through Tor |
-| `cli/` | `rvah-tor-cli` | Command line front end, for testing on a desktop |
-| `ffi/` | `rvah-tor-ffi` | Foreign-function layer for the Android app (`cdylib`) |
-| `vendor/` | | Vendored, patched `librqbit` and `librqbit-tracker-comms`; see `vendor/UPSTREAM.md` |
+| Directory | Purpose |
+|---|---|
+| `core/` | Tor transport, isolated tunnel pool, file selection, reader and cache |
+| `cli/` | Native startup and paced-reader measurements |
+| `ffi/` | UniFFI interface and Kotlin generator |
+| `android/` | Foreground service, signature-protected provider and TV screen |
+| `vendor/` | Engine patch series; see [UPSTREAM.md](vendor/UPSTREAM.md) |
+| `scripts/` | Measurements and network audits |
 
-## Fail closed
+The default pool starts with 8 tunnels on up to four logical CPUs, otherwise
+16. Each tunnel has a separate Tor isolation group and peer identity. The pool
+replaces silent or persistently weak paths and shrinks a full buffer to four.
+One distinct stream is active at a time. Opening another reader replaces the
+previous reader. Stop, clear-cache and shutdown cancel blocked reads.
 
-Nothing may leave the device except through Tor. These are requirements; the
-code does not meet them all yet.
+The automatic cache budget is at most 256 MiB and one fifth of available
+storage. A moving read-ahead and retained rewind share that budget with pinned
+file headers/tail and a reserve. Linux/Android release evicted data with sparse
+file hole punching. Status reports allocated disk bytes, the cap, the pool,
+ejections, duplicate traffic and low-storage warnings.
 
-Status: none are implemented so far.
+## Build and verify
 
-- The engine must have no way to open a socket except through the Tor
-  connector. UDP must not be used at all, and there must be no listening
-  socket.
-- If Tor is not ready, nothing else may be attempted: a request must fail, not
-  fall back to a direct connection.
-- No code path may connect directly "just for this case". Tests that run a
-  download with only the Tor client reachable, and that capture the interface
-  for any other packet, are part of the project.
-
-## Build
-
-Rust 1.92 or newer is needed (edition 2024). Run these inside this folder.
-Keep the build output out of the repository by pointing `CARGO_TARGET_DIR`
-somewhere else if you like; `target/` is ignored either way.
+Use Rust 1.92+, a host C toolchain and CMake. From this directory:
 
 ```sh
-cargo test
-cargo clippy --workspace --exclude librqbit --exclude librqbit-tracker-comms --all-targets -- -D warnings
+cargo fetch --locked
+cargo test --offline --locked
+cargo test --workspace --no-default-features --offline --locked
+cargo clippy --workspace --exclude librqbit --exclude librqbit-tracker-comms --all-targets --offline --locked -- -D warnings
 cargo fmt --check -p rvah-tor -p rvah-tor-cli -p rvah-tor-ffi
+cargo build --release -p rvah-tor-cli --offline --locked
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_leakcheck.py
 ```
 
-The vendored crates are excluded from clippy and rustfmt: they are kept as
-close to upstream as possible.
+See the [validation report](docs/validation.md) for results and review limits.
 
-Android needs `cargo-ndk`, the Rust targets `armv7-linux-androideabi` and
-`aarch64-linux-android`, and an NDK (set `ANDROID_NDK_HOME`):
+The full vendor workspace needs `--no-default-features` to avoid combining
+upstream's mutually exclusive crypto backends. The companion enables its
+required TLS backend explicitly. Live Tor tests are ignored by default;
+loopback tests do not require Tor or internet access.
+
+For an x86_64 Linux host, use the release CLI and its system runtime libraries
+(including liblzma). This performs real file reads at the estimated media rate;
+it does not decode video:
 
 ```sh
-cargo ndk -t armeabi-v7a -t arm64-v8a build -p rvah-tor
+target/release/rvah-tor-cli start --state /tmp/rvah-tor-state \
+  --cache /tmp/rvah-tor-cache --info-hash "$HASH" --runtime-s 888 \
+  --pool 8 --play-s 120 --timeout-s 180
 ```
 
-The build of `aws-lc-sys` (a crypto dependency) needs `cmake` on the host
-besides the NDK's C compiler.
+Hashes are runtime input. Keep raw CLI status logs private because they include
+selected file names. Measurement summaries omit hashes and network addresses.
+Use [measure-start.sh](scripts/measure-start.sh) for repeated cold/warm starts.
+
+## Android and Shield
+
+Follow [android/README.md](android/README.md) to build the real Kotlin bindings,
+both Android native ABIs and the APK. Select the Shield from `adb devices -l`
+and explicitly set `ANDROID_SERIAL`; another headset may also be connected.
+
+```sh
+adb -s "$ANDROID_SERIAL" install -r android/app/build/outputs/apk/debug/app-debug.apk
+adb -s "$ANDROID_SERIAL" shell input keyevent KEYCODE_WAKEUP
+adb -s "$ANDROID_SERIAL" shell am start -n com.rvah.tor/.MainActivity
+```
+
+The debug screen can play a runtime hash with a granted external-player URI or
+its silent Media3 test player. The release app has no test player or debug
+controls. The companion and signed control caller must use the same signing
+key. An external player receives an exact read grant, without control access.
+Unsigned release APKs need the intended signing key before installation.
+
+See [Shield measurements](docs/measurements/2026-11-shield.md) and
+[startup measurements](docs/measurements/2026-11-start.md) for measured results,
+failed attempts and validation limits.
+
+## Network validation
+
+The engine disables its TCP/uTP listeners, DHT, discovery, UDP trackers,
+port-mapping and direct connector paths. Its peer and HTTP tracker requests
+use the supplied Tor transport; it does not fall back when Tor is unavailable.
+Arti itself connects to Tor relays over TCP. There is no HTTP/SOCKS proxy port.
+
+The Linux `no_sockets` tests exercise a failing transport and include a real UDP
+negative control. The host auditor checks attempted network syscalls, sampled
+process sockets and attributable captured packet headers. Python 3.11+, `ss`,
+`strace`, `dumpcap`, `tshark` and packet-capture permissions are required.
+
+```sh
+python3 scripts/leakcheck.py "$IFACE" "$HASH" --binary target/release/rvah-tor-cli
+ANDROID_SERIAL="$ANDROID_SERIAL" scripts/leakcheck-device.sh
+```
+
+The auditor fetches a fresh running-relay catalogue itself. It also recognizes
+exact bootstrap IP/port pairs from the checksum-pinned `tor-dircommon` source
+used by this build. Those public endpoints are recorded in
+[scripts/tor-bootstrap-fallbacks.json](scripts/tor-bootstrap-fallbacks.json).
+The snapshot digest and Cargo.lock dependency pin must match. Use
+`--running-relays-only` to reproduce the original stricter check; legitimate
+bootstrap fallbacks can fail that check when absent from the current catalogue.
+Unknown endpoints, UDP sockets and listening sockets still fail.
+
+Device audits use process file descriptors when permitted, otherwise the app's
+unique UID. Sampled device sockets cannot rule out sockets shorter than the
+sampling interval or independently attribute netd DNS. Device-wide UDP counters
+are informational because other apps keep running. A passing audit is evidence
+for the observed build and interval, not proof about every possible execution.
