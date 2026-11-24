@@ -2,7 +2,7 @@
 # Measures how long rvah-tor-cli takes to go from a bare info hash to a stream
 # that is ready (10 s of video buffered), and prints a table.
 #
-# Usage: scripts/measure-start.sh [-n RUNS] [-t TIMEOUT_S] [-b CLI] [-l LOGDIR] [-a] FILM=HASH[:RUNTIME_S]...
+# Usage: scripts/measure-start.sh [-n RUNS] [-t TIMEOUT_S] [-b CLI] [-l LOGDIR] [-p POOL] [-w PLAY_S] [-a] FILM=HASH[:RUNTIME_S]...
 #
 #   FILM=HASH  a title for the table and the 40-hex-digit info hash. Hashes are
 #              only ever read from the command line; they are never printed,
@@ -19,6 +19,8 @@
 #              $CARGO_TARGET_DIR, or target/). With -a it is pushed to the device.
 #   -l LOGDIR  keep each run's raw output (status lines, which carry file names)
 #              and the result rows (results.jsonl).
+#   -p POOL    set the tunnel pool (4, 8, 16, ...); default follows the device.
+#   -w PLAY_S  after ready, pace a real reader for this many seconds (default 0).
 #   -a         run on an Android device over adb instead of on this computer.
 #              The device is the one named by $ANDROID_SERIAL, which must be set;
 #              every adb call passes it with -s. Before each run the device must
@@ -33,18 +35,30 @@ timeout_s=180
 cli=""
 logdir=""
 use_adb=0
-while getopts "n:t:b:l:ah" opt; do
+pool=""
+play_s=0
+while getopts "n:t:b:l:p:w:ah" opt; do
     case $opt in
         n) runs=$OPTARG ;;
         t) timeout_s=$OPTARG ;;
         b) cli=$OPTARG ;;
         l) logdir=$OPTARG ;;
+        p) pool=$OPTARG ;;
+        w) play_s=$OPTARG ;;
         a) use_adb=1 ;;
         *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
     esac
 done
 shift $((OPTIND - 1))
+[[ $play_s =~ ^[0-9]+$ ]] || { echo "-w needs nonnegative whole seconds" >&2; exit 1; }
+if [[ -n $pool ]] && { [[ ! $pool =~ ^[0-9]+$ ]] || ((pool < 4 || pool > 2147483648 || (pool & (pool - 1)) != 0)); }; then
+    echo "-p needs a power of two at least 4" >&2; exit 1
+fi
+extra_args="--play-s $play_s"
+[[ -n $pool ]] && extra_args="$extra_args --pool $pool"
+# Playback can include a startup period and a bounded stall allowance.
 [[ $runs =~ ^[1-9][0-9]*$ && $timeout_s =~ ^[1-9][0-9]*$ ]] || { echo "-n and -t need positive numbers" >&2; exit 1; }
+hard_timeout=$((timeout_s + play_s + 90))
 [[ $# -gt 0 ]] || { echo "no films given (FILM=HASH ...)" >&2; exit 1; }
 command -v jq >/dev/null || { echo "jq is needed" >&2; exit 1; }
 
@@ -119,11 +133,11 @@ run_one() {
     local state=$1 hash=$2 runtime=$3 runtime_args=""
     [[ -n $runtime ]] && runtime_args="--runtime-s $runtime"
     if ((use_adb)); then
-        adb_shell "umask 077; cd $dev_dir && rm -rf cache && timeout -s KILL $((timeout_s + 45)) ./rvah-tor-cli start --state $dev_dir/$state --cache $dev_dir/cache --info-hash $hash --timeout-s $timeout_s $runtime_args" | tr -d '\r'
+        adb_shell "umask 077; cd $dev_dir && rm -rf cache && timeout -s KILL $hard_timeout ./rvah-tor-cli start --state $dev_dir/$state --cache $dev_dir/cache --info-hash $hash --timeout-s $timeout_s $runtime_args $extra_args" | tr -d '\r'
     else
         rm -rf "$work/cache"
         # shellcheck disable=SC2086
-        timeout -s KILL $((timeout_s + 45)) "$cli" start --state "$work/$state" --cache "$work/cache" --info-hash "$hash" --timeout-s "$timeout_s" $runtime_args
+        timeout -s KILL $hard_timeout "$cli" start --state "$work/$state" --cache "$work/cache" --info-hash "$hash" --timeout-s "$timeout_s" $runtime_args $extra_args
     fi
 }
 
@@ -178,11 +192,12 @@ jq -s -r '
   def median: map(select(. != null)) | sort | if length == 0 then "-"
       elif length % 2 == 1 then .[length / 2 | floor]
       else ((.[length / 2 - 1] + .[length / 2]) / 2) end | tostring;
-  def share(rs): (rs | map(select(.result == "ready" and .t_ready_s < 60)) | length) as $n
+  def share(rs): (rs | map(select(.t_ready_s != null and .t_ready_s < 60)) | length) as $n
       | "\($n)/\(rs | length)";
   ([.[] | select(.result != "skipped")]) as $done
   | "runs: \($done | length) (skipped: \(length - ($done | length)))",
     "medians: tor ready \($done | map(.t_tor_ready_s) | median) s, first peer \($done | map(.t_first_peer_s) | median) s, metadata \($done | map(.t_metadata_s) | median) s, ready \($done | map(.t_ready_s) | median) s (over runs that reached each step)",
-    "ready within 60 s: \(share($done)); ready at all: \($done | map(select(.result == "ready")) | length)/\($done | length)"
+    "playback stalled over 5 s: \($done | map(select((.playback.stall_s // 0) > 5)) | length)/\($done | length)",
+    "ready within 60 s: \(share($done)); ready at all: \($done | map(select(.t_ready_s != null)) | length)/\($done | length)"
 ' "$results"
 exit 0

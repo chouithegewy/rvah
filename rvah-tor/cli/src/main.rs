@@ -10,6 +10,7 @@
 //! state, and the cache is emptied on the way out.
 
 mod args;
+mod playback;
 mod timings;
 
 use std::path::Path;
@@ -69,6 +70,7 @@ async fn run(args: StartArgs) -> i32 {
             return 1;
         }
     };
+    engine.set_pool(args.pool);
     let request = PrepareRequest {
         info_hash: args.info_hash.clone(),
         name: String::new(),
@@ -84,6 +86,13 @@ async fn run(args: StartArgs) -> i32 {
     let mut last_print: Option<Instant> = None;
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
     let timeout = Duration::from_secs(args.timeout_s);
+    let play_stats = std::sync::Arc::new(std::sync::Mutex::new(playback::PlaybackStats::default()));
+    let mut player: Option<tokio::task::JoinHandle<Result<(), ()>>> = None;
+    let mut peak_cache_bytes = 0u64;
+    let mut max_ahead_bytes = 0u64;
+    let mut tunnels_ejected = 0u32;
+    let mut wasted_bytes = 0u64;
+    let mut last_tunnels = 0u32;
 
     let (result, code) = loop {
         let now = Instant::now();
@@ -104,13 +113,51 @@ async fn run(args: StartArgs) -> i32 {
         timings.observe(t_s, tor_ready, status.as_ref());
         if let Some(status) = &status {
             swaps = status.swaps;
+            peak_cache_bytes = peak_cache_bytes.max(status.cache_bytes);
+            max_ahead_bytes = max_ahead_bytes.max(
+                (status.buffered_s as f64 * status.bitrate_bps.unwrap_or(0) as f64 / 8.0) as u64,
+            );
+            tunnels_ejected = status.tunnels_ejected;
+            wasted_bytes = status.wasted_bytes;
+            last_tunnels = status.tunnels;
         }
 
-        let outcome = match status.as_ref().map(|s| s.state) {
-            Some(State::Ready) => Some(("ready", 0)),
-            Some(State::Dead) => Some(("dead", 2)),
-            _ if now.duration_since(began) >= timeout => Some(("timeout", 3)),
-            _ => None,
+        if args.play_s > 0
+            && player.is_none()
+            && status.as_ref().is_some_and(|s| s.state == State::Ready)
+        {
+            let id = id.as_ref().unwrap().clone();
+            let rate = status
+                .as_ref()
+                .and_then(|s| s.bitrate_bps)
+                .unwrap_or(8_000_000);
+            player = Some(tokio::spawn(playback::play(
+                engine.clone(),
+                id,
+                args.play_s,
+                rate,
+                play_stats.clone(),
+            )));
+        }
+        let playback_done = if player.as_ref().is_some_and(|p| p.is_finished()) {
+            Some(player.take().unwrap().await.is_ok_and(|r| r.is_ok()))
+        } else {
+            None
+        };
+        let outcome = if let Some(ok) = playback_done {
+            Some((
+                if ok { "played" } else { "playback_error" },
+                if ok { 0 } else { 4 },
+            ))
+        } else {
+            match status.as_ref().map(|s| s.state) {
+                Some(State::Ready) if args.play_s == 0 => Some(("ready", 0)),
+                Some(State::Dead) => Some(("dead", 2)),
+                _ if timings.ready.is_none() && now.duration_since(began) >= timeout => {
+                    Some(("timeout", 3))
+                }
+                _ => None,
+            }
         };
         if outcome.is_some() || last_print.is_none_or(|at| now.duration_since(at) >= PRINT_EVERY) {
             last_print = Some(now);
@@ -135,6 +182,10 @@ async fn run(args: StartArgs) -> i32 {
         }
     };
 
+    if let Some(player) = player {
+        player.abort();
+        let _ = player.await;
+    }
     clean_up(engine, id, &args.cache).await;
     let rounded = Timings {
         tor_ready: timings.tor_ready.map(tenths),
@@ -142,7 +193,16 @@ async fn run(args: StartArgs) -> i32 {
         metadata: timings.metadata.map(tenths),
         ready: timings.ready.map(tenths),
     };
-    println!("{}", rounded.final_line(result, swaps, peak_rss_kb()));
+    let stats = play_stats.lock().unwrap().clone();
+    let mut final_line = rounded.final_line(result, swaps, peak_rss_kb());
+    final_line["playback"] = json!({"requested_s":args.play_s,"bytes":stats.bytes,"elapsed_s":tenths(stats.elapsed_s),
+        "stalls":stats.stalls,"stall_s":tenths(stats.stall_s),"first_read_s":stats.first_read_s,"eof":stats.eof});
+    final_line["peak_cache_bytes"] = json!(peak_cache_bytes);
+    final_line["max_ahead_bytes"] = json!(max_ahead_bytes);
+    final_line["tunnels_ejected"] = json!(tunnels_ejected);
+    final_line["tunnels"] = json!(last_tunnels);
+    final_line["wasted_bytes"] = json!(wasted_bytes);
+    println!("{final_line}");
     code
 }
 

@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: rvah-tor-cli start --state DIR --cache DIR --info-hash HEX \
-[--tracker URL]... [--runtime-s N] [--timeout-s N]";
+[--tracker URL]... [--runtime-s N] [--timeout-s N] [--pool N] [--play-s N]";
 
 /// The default for `--timeout-s`.
 const DEFAULT_TIMEOUT_S: u64 = 180;
@@ -22,6 +22,8 @@ pub struct StartArgs {
     pub trackers: Vec<String>,
     pub runtime_s: Option<u32>,
     pub timeout_s: u64,
+    pub pool: Option<u32>,
+    pub play_s: u64,
 }
 
 /// Parses the arguments after the program name.
@@ -39,6 +41,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
     let mut trackers = Vec::new();
     let mut runtime_s = None;
     let mut timeout_s = DEFAULT_TIMEOUT_S;
+    let mut pool = None;
+    let mut play_s = 0;
     while let Some(flag) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match flag.as_str() {
@@ -59,6 +63,20 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
                         .map_err(|_| "--runtime-s must be a whole number of seconds".to_owned())?,
                 );
             }
+            "--pool" => {
+                let n: u32 = value("--pool")?
+                    .parse()
+                    .map_err(|_| "--pool must be a power of two at least 4")?;
+                if n < 4 || !n.is_power_of_two() {
+                    return Err("--pool must be a power of two at least 4".into());
+                }
+                pool = Some(n);
+            }
+            "--play-s" => {
+                play_s = value("--play-s")?
+                    .parse()
+                    .map_err(|_| "--play-s must be a nonnegative whole number of seconds")?;
+            }
             "--timeout-s" => {
                 timeout_s = value("--timeout-s")?
                     .parse()
@@ -77,6 +95,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
         trackers,
         runtime_s,
         timeout_s,
+        pool,
+        play_s,
     })
 }
 
@@ -172,5 +192,20 @@ mod tests {
     fn an_unknown_argument_is_not_echoed() {
         let err = parse(full(&["--tracker-secret-flag"])).unwrap_err();
         assert!(!err.contains("secret"), "{err}");
+    }
+    #[test]
+    fn pool_and_playback_options_are_parsed_and_validated() {
+        let parsed = parse(full(&["--pool", "8", "--play-s", "120"])).unwrap();
+        assert_eq!(parsed.pool, Some(8));
+        assert_eq!(parsed.play_s, 120);
+        for bad in ["0", "1", "2", "3", "7", "12", "-8", "many"] {
+            assert!(
+                parse(full(&["--pool", bad])).is_err(),
+                "invalid pool accepted"
+            );
+        }
+        assert!(parse(full(&["--play-s", "-1"])).is_err());
+        assert_eq!(parse(full(&[])).unwrap().play_s, 0);
+        assert_eq!(parse(full(&[])).unwrap().pool, None);
     }
 }
