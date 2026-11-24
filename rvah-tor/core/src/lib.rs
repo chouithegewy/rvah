@@ -12,6 +12,7 @@ pub mod tor;
 pub mod tor_http;
 pub mod trackers;
 pub mod transport_tor;
+pub mod window;
 
 pub use api::{DeadReason, PrepareError, PrepareRequest, Stage, State, StreamId, StreamStatus};
 pub use engine::{Engine, Transport};
