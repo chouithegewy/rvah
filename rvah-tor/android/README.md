@@ -80,3 +80,8 @@ For a foreground native-CLI measurement, a protected debug broadcast can set
 `debug_hold_awake_ms` (1000–1800000) to keep this activity's screen on without
 starting a second stream. `debug_stop=true`, activity destruction, or the
 bounded duration releases that flag. This does not change system power settings.
+
+A protected debug broadcast may provide `debug_external_package` alongside
+`debug_hash` to exercise an installed external player directly, with an exact
+URI read grant. This avoids changing the system's preferred-player selection.
+Stopping the test clears that package selection. Release builds omit this API.

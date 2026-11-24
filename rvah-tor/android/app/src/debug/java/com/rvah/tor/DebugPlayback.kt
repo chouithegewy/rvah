@@ -23,6 +23,7 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
     private var streamId: String? = null
     private var pending = false
     private var external = false
+    private var externalPackage: String? = null
     private var rendered = 0L
     private var dropped = 0L
     private var stalls = 0
@@ -106,7 +107,10 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
             seekDone = false
             if (seekAfterMs < 0) { seekStarted = SystemClock.elapsedRealtime(); player?.seekTo(position) }
         }
-        intent.getStringExtra("debug_hash")?.let { prepare(it, false) }
+        intent.getStringExtra("debug_hash")?.let {
+            externalPackage = intent.getStringExtra("debug_external_package")
+            prepare(it, externalPackage != null)
+        }
         if (intent.getBooleanExtra("debug_stop", false)) stop()
     }
     private fun prepare(hash: String, useExternal: Boolean) {
@@ -147,7 +151,7 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
         pending = false
         val uri = Uri.parse("content://com.rvah.tor.stream/stream/$streamId")
         if (external) {
-            try { activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).apply { clipData = ClipData.newRawUri("Stream", uri) }) }
+            try { activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).apply { clipData = ClipData.newRawUri("Stream", uri); externalPackage?.let { setPackage(it) } }) }
             catch (_: ActivityNotFoundException) { metrics.text = "No video player installed" }
         } else {
             rendered = 0; dropped = 0; stalls = 0; seekBuffers = 0; stallMs = 0; bufferingSince = 0; bufferingForSeek = false; firstFrame = 0; seekLatencyMs = -1; seekStarted = 0; everReady = false; started = SystemClock.elapsedRealtime()
@@ -189,6 +193,7 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
     }
     private fun emit(event: String, position: Long) { Log.i("RVAHTorTest", JSONObject().put("event", event).put("position_ms", position).put("from_prepare_ms", if(prepareStarted>0) SystemClock.elapsedRealtime()-prepareStarted else 0).toString()) }
     private fun stop() {
+        externalPackage = null
         handler.removeCallbacks(releaseTestScreen)
         pending = false
         player?.release(); player = null
