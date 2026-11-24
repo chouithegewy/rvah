@@ -4,9 +4,12 @@
 //! client in [`tor`]; names are never resolved locally.
 
 pub mod api;
+pub mod cache;
 pub mod engine;
 mod peer_book;
 pub mod pick;
+pub mod pool;
+pub mod reader;
 pub mod retry;
 pub mod tor;
 pub mod tor_http;
@@ -17,6 +20,7 @@ pub mod window;
 pub use api::{DeadReason, PrepareError, PrepareRequest, Stage, State, StreamId, StreamStatus};
 pub use engine::{Engine, Transport};
 pub use pick::pick_file;
+pub use reader::Reader;
 pub use tor::{Group, Tor, TorConnector, TorStatus};
 pub use tor_http::{HttpTarget, http_target, tor_http_get};
 pub use transport_tor::TorTransport;

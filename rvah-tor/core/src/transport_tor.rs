@@ -47,6 +47,23 @@ impl TorTransport {
 }
 
 impl Transport for TorTransport {
+    fn new_tunnel(&self) -> librqbit::TunnelSpec {
+        let connector = TorConnector::new(self.tor.clone());
+        let group = connector.group();
+        let tor = self.tor.clone();
+        let fetch = tracker_fetch_in_group(
+            move || group.clone(),
+            move |url, group| {
+                let tor = tor.clone();
+                async move { tor_http_get(&tor, &url, &group, TRACKER_TIMEOUT).await }.boxed()
+            },
+        );
+        librqbit::TunnelSpec {
+            peer_id: librqbit::generate_azereus_style(*b"qB", (5, 0, 4, 0)),
+            connector,
+            tracker_fetch: Some(fetch),
+        }
+    }
     fn connector(&self) -> Arc<dyn PeerConnector> {
         self.connector.clone()
     }

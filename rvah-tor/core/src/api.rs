@@ -168,9 +168,14 @@ pub struct StreamStatus {
     pub warning: Option<String>,
     pub tunnels: u32,
     pub swaps: u32,
+    pub tunnels_ejected: u32,
     pub wasted_bytes: u64,
     pub dead_reason: Option<DeadReason>,
 }
+
+/// Shown whenever a reduced cache affects playback.
+pub const LOW_STORAGE_WARNING: &str =
+    "Low storage: playing with a small cache; expect more buffering and slower seeking";
 
 #[cfg(test)]
 mod tests {
@@ -196,6 +201,7 @@ mod tests {
             warning: None,
             tunnels: 1,
             swaps: 0,
+            tunnels_ejected: 0,
             wasted_bytes: 0,
             dead_reason: None,
         }
@@ -221,6 +227,7 @@ mod tests {
             "warning": null,
             "tunnels": 1,
             "swaps": 0,
+            "tunnels_ejected":0,
             "wasted_bytes": 0,
             "dead_reason": null
         });

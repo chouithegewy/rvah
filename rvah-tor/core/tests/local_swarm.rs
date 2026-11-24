@@ -35,7 +35,14 @@ async fn bare_hash_becomes_ready_from_a_local_seeder() {
     assert_eq!(st.tor_progress, 100);
     assert_eq!(st.cache_cap_bytes, 256 << 20);
     assert!(st.cache_bytes > 0);
-    assert_eq!((st.tunnels, st.swaps, st.wasted_bytes), (1, 0, 0));
+    let expected = rvah_tor::pool::default_pool(
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4),
+    )
+    .start;
+    assert_eq!(st.tunnels, expected);
+    assert_eq!((st.swaps, st.wasted_bytes), (0, 0));
     assert_eq!(st.dead_reason, None);
 
     // The buffered start of the file on disk is the seeder's.
@@ -57,7 +64,7 @@ async fn a_torrent_with_no_video_is_dead_no_video() {
     assert_eq!(st.dead_reason, Some(DeadReason::NoVideo));
     assert_eq!(st.stage, None);
     assert_eq!(st.file_name, None);
-    assert_eq!(st.cache_cap_bytes, 0);
+    assert_eq!(st.cache_cap_bytes, 256 << 20);
     assert_eq!(st.swaps, 0);
 
     // A dead stream leaves nothing behind, and stays readable until stopped.
@@ -358,7 +365,13 @@ async fn a_ready_stream_that_stops_receiving_dies_stalled() {
     let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
     assert_eq!(st.state, State::Ready, "{st:?}");
 
-    let st = support::wait_for(&engine, &id, |s| s.state != State::Ready, WAIT).await;
+    // A full read-ahead intentionally pauses downloads. Require an uncached
+    // position after cutting the transport before expecting a stall death.
+    transport.cut_now();
+    let mut reader = engine.open(&id, 32 << 20).await.unwrap();
+    let read = tokio::spawn(async move { reader.read(&mut [0u8; 4096]).await });
+    let st = support::wait_for(&engine, &id, |s| s.state == State::Dead, WAIT).await;
+    assert!(read.await.unwrap().is_err());
     assert_eq!(st.state, State::Dead, "{st:?}");
     assert_eq!(st.dead_reason, Some(DeadReason::Stalled));
     assert!(st.swaps >= 3, "{st:?}");
@@ -415,4 +428,280 @@ async fn a_slow_but_working_circuit_is_not_swapped() {
     assert_eq!(st.state, State::Ready, "{st:?}");
     assert_eq!(st.swaps, 0);
     assert_eq!(transport.swap_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_and_seeks_match_source_and_cancel_the_old_reader() {
+    let swarm = support::Swarm::new(64 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
+    let mut first = engine.open(&id, 0).await.unwrap();
+    assert_eq!(first.len(), 64 << 20);
+    let mut data = vec![0; 1 << 20];
+    let n = first.read(&mut data).await.unwrap();
+    assert_eq!(&data[..n], swarm.bytes(0, 0..n as u64));
+    let mut second = engine.open(&id, 60 << 20).await.unwrap();
+    assert!(first.read(&mut data).await.is_err());
+    let n = second.read(&mut data).await.unwrap();
+    assert_eq!(&data[..n], swarm.bytes(0, 60 << 20..(60 << 20) + n as u64));
+    engine.clear_cache().await;
+    assert!(engine.list().is_empty());
+    assert!(second.read(&mut data).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_under_32_mib_is_refused() {
+    let swarm = support::Swarm::new(1 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(31 << 20))
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.prepare(swarm.request()).await.unwrap_err(),
+        PrepareError::LowStorage
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cache_stays_capped_through_512_mib_and_refetches_a_deleted_seek() {
+    use sha2::{Digest, Sha256};
+    let swarm = support::Swarm::new(512 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let monitoring = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sample_engine = engine.clone();
+    let sample_id = id.clone();
+    let sample_flag = monitoring.clone();
+    let cache_path = swarm.tmp("cache");
+    let sampler = tokio::spawn(async move {
+        let mut max_disk = 0;
+        let mut samples = 0;
+        while sample_flag.load(Ordering::SeqCst) {
+            let status = sample_engine.status(&sample_id).unwrap();
+            assert!(status.cache_bytes <= 64 << 20, "{status:?}");
+            let output = std::process::Command::new("du")
+                .arg("-s")
+                .arg("-B1")
+                .arg(&cache_path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let output = String::from_utf8(output.stdout).unwrap();
+            let bytes = output
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            max_disk = max_disk.max(bytes);
+            assert!(bytes <= (64 + 2) << 20, "physical allocation {bytes}");
+            samples += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        (max_disk, samples)
+    });
+    let mut buf = vec![0; 1 << 20];
+    let mut pos = 0;
+    let mut actual = Sha256::new();
+    let mut expected = Sha256::new();
+    while pos < 512 << 20 {
+        let n = tokio::time::timeout(WAIT, reader.read(&mut buf))
+            .await
+            .expect("read made progress")
+            .unwrap();
+        assert!(n > 0);
+        actual.update(&buf[..n]);
+        expected.update(swarm.bytes(0, pos..pos + n as u64));
+        pos += n as u64;
+        let st = engine.status(&id).unwrap();
+        assert!(st.cache_bytes <= st.cache_cap_bytes, "{st:?}");
+    }
+    monitoring.store(false, Ordering::SeqCst);
+    let (_max_disk, samples) = sampler.await.unwrap();
+    assert!(samples > 1);
+    assert_eq!(actual.finalize(), expected.finalize());
+    assert_eq!(reader.read(&mut buf).await.unwrap(), 0);
+    let path = swarm.tmp("cache").join(&id.0).join("film.mkv");
+    use std::io::{Read, Seek};
+    let mut file = std::fs::File::open(path).unwrap();
+    file.seek(std::io::SeekFrom::Start(10 << 20)).unwrap();
+    let mut hole = [1; 4096];
+    file.read_exact(&mut hole).unwrap();
+    assert!(
+        hole.iter().all(|b| *b == 0),
+        "old data really was reclaimed"
+    );
+    let mut reader = engine.open(&id, 10 << 20).await.unwrap();
+    let n = reader.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], swarm.bytes(0, 10 << 20..(10 << 20) + n as u64));
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shrinking_a_budget_sets_the_exact_warning_and_keeps_reading() {
+    let swarm = support::Swarm::new(128 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(128 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    let mut reader = engine.open(&id, 50 << 20).await.unwrap();
+    let mut buf = vec![0; 1 << 20];
+    let n = reader.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], swarm.bytes(0, 50 << 20..(50 << 20) + n as u64));
+    engine.set_budget(Some(48 << 20));
+    let st = support::wait_for(
+        &engine,
+        &id,
+        |s| s.cache_cap_bytes == 48 << 20 && s.cache_bytes <= 48 << 20 && s.low_storage,
+        Duration::from_secs(3),
+    )
+    .await;
+    assert_eq!(
+        st.warning.as_deref(),
+        Some(rvah_tor::api::LOW_STORAGE_WARNING)
+    );
+    let n2 = reader.read(&mut buf).await.unwrap();
+    assert_eq!(
+        &buf[..n2],
+        swarm.bytes(0, (50 << 20) + n as u64..(50 << 20) + n as u64 + n2 as u64)
+    );
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_wakes_a_read_waiting_on_a_missing_piece() {
+    let swarm = support::Swarm::new(128 << 20).await;
+    let transport = support::LoopbackTransport::cut_after(swarm.seeder_addr(), 20 << 20);
+    let engine = Engine::new(transport.clone(), swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    transport.cut_now();
+    let mut reader = engine.open(&id, 60 << 20).await.unwrap();
+    let read = tokio::spawn(async move { reader.read(&mut [0; 4096]).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if read.is_finished() {
+        panic!("expected blocked read: {:?}", read.await);
+    }
+    engine.stop(&id);
+    let result = tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .expect("stop woke the pending read")
+        .unwrap();
+    assert!(result.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_read_ahead_shrinks_the_live_pool_and_stays_ready() {
+    let swarm = support::Swarm::new(64 << 20).await;
+    let engine = Engine::with_ladder_scale(swarm.transport(), swarm.tmp("cache"), None, 0.05)
+        .await
+        .unwrap();
+    engine.set_pool(Some(8));
+    let mut req = swarm.request();
+    req.runtime_s = Some(160);
+    let id = engine.prepare(req).await.unwrap();
+    support::wait_for(
+        &engine,
+        &id,
+        |s| s.state == State::Ready && s.tunnels == 4,
+        Duration::from_secs(15),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let st = engine.status(&id).unwrap();
+    assert_eq!(st.state, State::Ready);
+    assert_eq!(st.tunnels, 4);
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_silent_tunnels_are_replaced_while_the_other_five_deliver() {
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::PerTunnelTransport::with_silent(swarm.seeder_addr(), 3);
+    let engine =
+        Engine::with_ladder_scale(transport.clone(), swarm.tmp("cache"), Some(64 << 20), 0.2)
+            .await
+            .unwrap();
+    engine.set_pool(Some(8));
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(
+        &engine,
+        &id,
+        |s| s.state == State::Ready && s.tunnels_ejected >= 3,
+        WAIT,
+    )
+    .await;
+    assert_eq!(st.state, State::Ready);
+    assert_eq!(st.tunnels_ejected, 3);
+    assert_eq!(st.tunnels, 8);
+    assert_eq!(transport.created.load(Ordering::SeqCst), 11);
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut buf = vec![0; 64 << 10];
+    let count = reader.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..count], swarm.bytes(0, 0..count as u64));
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_pool_of_four_is_respected() {
+    let swarm = support::Swarm::new(32 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    engine.set_pool(Some(4));
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    assert_eq!(st.tunnels, 4);
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_weak_tunnel_is_replaced_after_three_rating_windows() {
+    let swarm = support::Swarm::new(256 << 20).await;
+    let transport = support::PerTunnelTransport::with_one_weak(swarm.seeder_addr());
+    let engine =
+        Engine::with_ladder_scale(transport.clone(), swarm.tmp("cache"), Some(256 << 20), 0.2)
+            .await
+            .unwrap();
+    engine.set_pool(Some(8));
+    let mut request = swarm.request();
+    request.runtime_s = Some(32);
+    let id = engine.prepare(request).await.unwrap();
+    let began = Instant::now();
+    let st = support::wait_for(&engine, &id, |s| s.tunnels_ejected > 0, WAIT).await;
+    assert!(
+        began.elapsed() >= Duration::from_secs(6),
+        "a weak path must survive three rating windows"
+    );
+    assert_eq!(st.tunnels_ejected, 1);
+    assert_eq!(st.tunnels, 8);
+    assert_eq!(transport.created.load(Ordering::SeqCst), 9);
+    support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn equally_slow_tunnels_reach_ready_without_relative_ejections() {
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::PerTunnelTransport::equally_slow(swarm.seeder_addr());
+    let engine =
+        Engine::with_ladder_scale(transport.clone(), swarm.tmp("cache"), Some(64 << 20), 0.2)
+            .await
+            .unwrap();
+    engine.set_pool(Some(8));
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    assert_eq!(st.tunnels_ejected, 0);
+    assert_eq!(st.tunnels, 8);
+    assert_eq!(transport.created.load(Ordering::SeqCst), 8);
+    engine.clear_cache().await;
 }

@@ -8,7 +8,7 @@
 //! Nothing here logs info hashes, peer addresses, tracker URLs or file names,
 //! and errors handed to callers carry none of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,19 +28,37 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::api::{DeadReason, PrepareError, PrepareRequest, Stage, State, StreamId, StreamStatus};
+use crate::cache::Cache;
 use crate::peer_book::{InfoHash, PeerBook};
 use crate::pick::pick_file;
+use crate::reader::{Playback, Reader};
 use crate::retry::{Action, Retry};
 use crate::trackers;
+use crate::window::{self, Layout, MIB};
+use tokio::io::AsyncSeekExt;
 
 /// How the engine reaches the outside; tests supply a loopback implementation.
 pub trait Transport: Send + Sync + 'static {
     /// Opens every outgoing peer connection.
-    fn connector(&self) -> Arc<dyn PeerConnector>;
+    fn connector(&self) -> Arc<dyn PeerConnector> {
+        self.new_tunnel().connector
+    }
     /// Performs every tracker request.
-    fn tracker_fetch(&self) -> TrackerFetch;
+    fn tracker_fetch(&self) -> TrackerFetch {
+        self.new_tunnel()
+            .tracker_fetch
+            .expect("transport must provide tracker fetch")
+    }
     /// A fresh isolation group for later connections.
-    fn swap_group(&self);
+    fn swap_group(&self) {}
+    /// A fresh peer identity and isolation group shared by peers and trackers.
+    fn new_tunnel(&self) -> librqbit::TunnelSpec {
+        librqbit::TunnelSpec {
+            peer_id: generate_azereus_style(PEER_ID_CLIENT, PEER_ID_VERSION),
+            connector: self.connector(),
+            tracker_fetch: Some(self.tracker_fetch()),
+        }
+    }
     /// (ready for traffic, progress in percent)
     fn ready(&self) -> (bool, u8);
 }
@@ -66,7 +84,7 @@ const PEER_ID_CLIENT: [u8; 2] = *b"qB";
 const PEER_ID_VERSION: (u8, u8, u8, u8) = (5, 0, 4, 0);
 
 /// The most peers per torrent (and parallel metadata attempts).
-const PEER_LIMIT: usize = 60;
+const PEER_LIMIT: usize = 64;
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PEER_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -84,7 +102,9 @@ pub struct Engine {
     session: Arc<Session>,
     transport: Arc<dyn Transport>,
     cache_dir: PathBuf,
-    budget: Option<u64>,
+    cache: Arc<Cache>,
+    clearing: std::sync::atomic::AtomicBool,
+    pool_start: AtomicU32,
     /// Mixed into stream ids so that they do not reveal the info hash.
     salt: [u8; 16],
     streams: Mutex<HashMap<StreamId, Arc<Stream>>>,
@@ -125,6 +145,8 @@ impl Cleanup {
 }
 
 /// What a stream asked for, and where it is.
+type Applied = (Vec<std::ops::Range<u32>>, u32, u64);
+
 struct Stream {
     info_hash: InfoHash,
     season: Option<u32>,
@@ -133,11 +155,18 @@ struct Stream {
     phase: Mutex<Phase>,
     /// Moves to a fresh isolation group so far.
     swaps: AtomicU32,
+    ejected: AtomicU32,
     task: Mutex<Option<JoinHandle<()>>>,
     /// The cleanup of the stream this one replaced, which must end before
     /// this stream's files are touched. A stop of this stream waits for it
     /// too, so that a cleanup is never lost when its waiter is aborted.
     inherited_cleanup: Option<Cleanup>,
+    playback: Arc<Playback>,
+    cache: Arc<Cache>,
+    low_storage: std::sync::atomic::AtomicBool,
+    applied: Mutex<Option<Applied>>,
+    folder: PathBuf,
+    pool_start: u32,
 }
 
 #[derive(Clone)]
@@ -156,6 +185,7 @@ struct Chosen {
     file_name: String,
     file_bytes: u64,
     bitrate_bps: u64,
+    layout: Layout,
 }
 
 impl Stream {
@@ -213,8 +243,10 @@ impl Engine {
         Ok(Arc::new(Engine {
             session,
             transport,
-            cache_dir,
-            budget,
+            cache_dir: cache_dir.clone(),
+            cache: Arc::new(Cache::new(cache_dir.clone(), budget)),
+            clearing: std::sync::atomic::AtomicBool::new(false),
+            pool_start: AtomicU32::new(0),
             salt,
             streams: Mutex::default(),
             cleanups: Mutex::default(),
@@ -242,6 +274,10 @@ impl Engine {
             return Ok(id);
         }
 
+        self.cache.refresh(true);
+        if self.cache.cap() < 32 * MIB {
+            return Err(PrepareError::LowStorage);
+        }
         self.wait_for_transport().await?;
 
         let planned = trackers::plan_trackers(&req.trackers, &trackers::builtin_trackers());
@@ -255,6 +291,17 @@ impl Engine {
         if streams.contains_key(&id) {
             return Ok(id);
         }
+        if streams
+            .values()
+            .any(|s| !matches!(*lock(&s.phase), Phase::Dead(_)))
+        {
+            return Err(PrepareError::BadRequest(
+                "only one stream may be active; stop it before preparing another".into(),
+            ));
+        }
+        if self.clearing.load(Ordering::SeqCst) {
+            return Err(PrepareError::BadRequest("cache is being cleared".into()));
+        }
         let previous_cleanup = cleanups.remove(&id);
         cleanups.retain(|_, cleanup| !cleanup.done.is_finished());
         let stream = Arc::new(Stream {
@@ -264,8 +311,30 @@ impl Engine {
             runtime_s: req.runtime_s,
             phase: Mutex::new(Phase::Starting),
             swaps: AtomicU32::new(0),
+            ejected: AtomicU32::new(0),
             task: Mutex::default(),
             inherited_cleanup: previous_cleanup.clone(),
+            playback: Arc::new(Playback::default()),
+            cache: self.cache.clone(),
+            low_storage: std::sync::atomic::AtomicBool::new(false),
+            applied: Mutex::new(None),
+            folder: self.cache_dir.join(&id.0),
+            pool_start: {
+                let n = self.pool_start.load(Ordering::Relaxed);
+                if n == 0 {
+                    if std::thread::available_parallelism()
+                        .map(usize::from)
+                        .unwrap_or(4)
+                        <= 4
+                    {
+                        8
+                    } else {
+                        16
+                    }
+                } else {
+                    n
+                }
+            },
         });
         streams.insert(id.clone(), stream.clone());
         self.peers.watch(info_hash);
@@ -304,16 +373,16 @@ impl Engine {
             file_name: None,
             file_bytes: None,
             bitrate_bps: None,
-            // Placeholders: a later task owns the cache. Until then the cache
-            // is the stream's verified bytes, the cap is the budget given to
-            // `Engine::new`, and storage is never reported low.
             cache_bytes: 0,
-            cache_cap_bytes: self.budget.unwrap_or(0),
-            low_storage: false,
-            warning: None,
-            // One tunnel and no wasted bytes until later tasks.
+            cache_cap_bytes: self.cache.cap(),
+            low_storage: stream.low_storage.load(Ordering::Relaxed),
+            warning: stream
+                .low_storage
+                .load(Ordering::Relaxed)
+                .then(|| crate::api::LOW_STORAGE_WARNING.into()),
             tunnels: 1,
             swaps: stream.swaps.load(Ordering::Relaxed),
+            tunnels_ejected: stream.ejected.load(Ordering::Relaxed),
             wasted_bytes: 0,
             dead_reason: None,
         };
@@ -335,7 +404,9 @@ impl Engine {
             Phase::Chosen(chosen) => {
                 let held = chosen
                     .handle
-                    .file_contiguous_have_bytes(chosen.file_id)
+                    .with_metadata(|_| {
+                        contiguous(&chosen, stream.playback.position.load(Ordering::SeqCst))
+                    })
                     .unwrap_or(0);
                 let bytes_per_s = chosen.bitrate_bps as f64 / 8.0;
                 status.buffered_s = (held as f64 / bytes_per_s) as f32;
@@ -347,9 +418,16 @@ impl Engine {
                     .live()
                     .map(|live| live.stats_snapshot().peer_stats.live)
                     .unwrap_or(0);
-                status.cache_bytes = chosen.handle.stats().progress_bytes;
+                status.cache_bytes = self.cache.bytes();
+                status.tunnels = chosen.handle.tunnel_stats().len() as u32;
+                status.wasted_bytes = chosen.handle.urgent_stats().duplicate_bytes;
                 // A file shorter than the target is ready once it is all held.
-                if status.buffered_s >= NEEDED_S || held >= chosen.file_bytes {
+                if status.buffered_s >= NEEDED_S
+                    || held
+                        >= chosen
+                            .file_bytes
+                            .saturating_sub(stream.playback.position.load(Ordering::SeqCst))
+                {
                     status.state = State::Ready;
                 } else {
                     status.stage = Some(if transport_ready {
@@ -373,6 +451,7 @@ impl Engine {
         let Some(stream) = lock(&self.streams).remove(id) else {
             return;
         };
+        stream.playback.cancel();
         self.peers.forget(&stream.info_hash);
         let task = lock(&stream.task).take();
         if let Some(task) = &task {
@@ -397,10 +476,103 @@ impl Engine {
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
             }
+            // A cancelled reader must leave its storage critical section first.
+            stream.playback.io.lock().await.take();
             remove_torrent_and_files(&session, info_hash, folder).await;
         });
         cleanups.retain(|_, cleanup| !cleanup.done.is_finished());
         cleanups.insert(id.clone(), cleanup);
+    }
+
+    /// Opens the selected file, replacing and waking the previous reader.
+    pub async fn open(self: &Arc<Self>, id: &StreamId, offset: u64) -> anyhow::Result<Reader> {
+        let stream = lock(&self.streams)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown stream"))?;
+        let chosen = match lock(&stream.phase).clone() {
+            Phase::Chosen(c) => c,
+            _ => anyhow::bail!("stream has no selected file"),
+        };
+        anyhow::ensure!(offset <= chosen.file_bytes, "offset past end of file");
+        let generation = stream.playback.cancel();
+        let mut guard = stream.playback.io.lock().await;
+        guard.take();
+        let mut inner = chosen.handle.clone().stream(chosen.file_id).await?;
+        inner.seek(std::io::SeekFrom::Start(offset)).await?;
+        stream.playback.position.store(offset, Ordering::SeqCst);
+        *lock(&stream.playback.last_read) = Instant::now();
+        *guard = Some(inner);
+        stream.playback.active.store(true, Ordering::SeqCst);
+        drop(guard);
+        refresh_window(&stream, &chosen).await?;
+        Ok(Reader {
+            engine: Arc::downgrade(self),
+            playback: stream.playback.clone(),
+            id: id.clone(),
+            generation,
+            len: chosen.file_bytes,
+        })
+    }
+    pub fn list(&self) -> Vec<StreamStatus> {
+        let ids: Vec<_> = lock(&self.streams).keys().cloned().collect();
+        ids.iter().filter_map(|id| self.status(id)).collect()
+    }
+    /// Sets the power-of-two pool size for future streams. Invalid values use the device default.
+    pub fn set_pool(&self, start: Option<u32>) {
+        self.pool_start.store(
+            start
+                .filter(|n| *n >= 4 && n.is_power_of_two())
+                .unwrap_or(0),
+            Ordering::Relaxed,
+        );
+    }
+    pub fn set_budget(&self, bytes: Option<u64>) {
+        self.cache.set(bytes);
+    }
+    pub async fn clear_cache(&self) {
+        self.clearing.store(true, Ordering::SeqCst);
+        struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset(&self.clearing);
+        let ids: Vec<_> = lock(&self.streams).keys().cloned().collect();
+        for id in ids {
+            self.stop(&id);
+        }
+        let cleanups: Vec<_> = lock(&self.cleanups).values().cloned().collect();
+        for cleanup in cleanups {
+            cleanup.wait.await;
+        }
+        let root = self.cache_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let _ = std::fs::remove_dir_all(path);
+                    } else {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        })
+        .await;
+        self.cache.refresh(true);
+    }
+    pub(crate) async fn refresh_reader(&self, id: &StreamId) -> anyhow::Result<()> {
+        let stream = lock(&self.streams)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("reader closed"))?;
+        let chosen = match lock(&stream.phase).clone() {
+            Phase::Chosen(c) => c,
+            _ => anyhow::bail!("reader closed"),
+        };
+        refresh_window(&stream, &chosen).await
     }
 
     /// The first 16 hex characters of SHA-256(info hash + this engine's salt).
@@ -493,57 +665,6 @@ async fn remove_torrent_and_files(session: &Session, info_hash: InfoHash, folder
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(folder)).await;
 }
 
-/// The bytes the torrent's current live state has received from peers,
-/// counted as blocks arrive (before their piece is verified). `None` while
-/// the torrent is not live.
-fn fetched_bytes(handle: &ManagedTorrent) -> Option<u64> {
-    handle
-        .live()
-        .map(|live| live.stats_snapshot().fetched_bytes)
-}
-
-/// The bytes a torrent has received, rising across pauses: the engine's
-/// counter starts again at 0 with each live state, and that restart must
-/// look neither like progress nor like a stall.
-#[derive(Default)]
-struct Received {
-    /// Received by the live states before the current one.
-    before: u64,
-    /// The current live state's counter, as last seen.
-    last: u64,
-}
-
-impl Received {
-    /// Takes the current live state's counter (`None` while not live) and
-    /// returns the total so far.
-    fn observe(&mut self, live: Option<u64>) -> u64 {
-        if let Some(now) = live {
-            if now < self.last {
-                // A new live state the engine started on its own.
-                self.before += self.last;
-            }
-            self.last = now;
-        }
-        self.before + self.last
-    }
-
-    /// The live state is about to be replaced: what it received is kept,
-    /// and the next one is counted from 0.
-    fn restart(&mut self) {
-        self.before += self.last;
-        self.last = 0;
-    }
-}
-
-/// What the reader tells the retry rule: the seconds buffered ahead of it
-/// (`None` before its first read) and whether one is open.
-///
-/// The reader arrives in a later task. Until then no stream is ever playing,
-/// and this is the one place it will supply these values.
-fn reader_progress(_stream: &Stream) -> (Option<f32>, bool) {
-    (None, false)
-}
-
 /// The life of one stream, in its own task: wait for the transport, fetch
 /// the metadata (with nothing selected), pick the file, select it, and keep
 /// the retry ladder ticking. A dead stream's torrent and folder are removed
@@ -632,12 +753,25 @@ impl StreamTask {
         }
     }
 
+    fn tunnel_spec(&self) -> librqbit::TunnelSpec {
+        let mut spec = self.transport.new_tunnel();
+        spec.connector = self.peers.connecting(spec.connector);
+        spec.tracker_fetch = spec.tracker_fetch.map(|fetch| self.peers.counting(fetch));
+        spec
+    }
     fn add_torrent(&self) -> BoxFuture<'_, anyhow::Result<AddTorrentResponse>> {
         let options = AddTorrentOptions {
             paused: false,
             only_files: Some(Vec::new()),
             sub_folder: Some(self.sub_folder.clone()),
             overwrite: true,
+            stream_read_ahead_bytes: Some(0),
+            keep_peers_when_window_complete: true,
+            tunnels: (0..self.stream.pool_start)
+                .map(|_| self.tunnel_spec())
+                .collect(),
+            peers_per_tunnel: Some(6),
+            peer_limit: Some(64),
             ..Default::default()
         };
         self.session
@@ -671,6 +805,10 @@ impl StreamTask {
             self.die(DeadReason::NoVideo).await;
             return None;
         };
+        if handle.set_piece_window(&[]).is_err() {
+            self.die(DeadReason::Stalled).await;
+            return None;
+        }
         if self
             .session
             .update_only_files(&handle, &HashSet::from([file_id]))
@@ -683,63 +821,160 @@ impl StreamTask {
 
         let (path, file_bytes) = files[file_id].clone();
         let file_name = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
-        Some(Chosen {
+        let layout = handle
+            .with_metadata(|m| {
+                let f = &m.file_infos[file_id];
+                Layout {
+                    file_offset: f.offset_in_torrent,
+                    file_len: f.len,
+                    piece_len: m.lengths().default_piece_length(),
+                    total_pieces: m.lengths().total_pieces(),
+                }
+            })
+            .ok()?;
+        let chosen = Chosen {
             handle,
             file_id,
             file_name,
             file_bytes,
             bitrate_bps: bitrate_bps(file_bytes, self.stream.runtime_s),
-        })
+            layout,
+        };
+        if refresh_window(&self.stream, &chosen).await.is_err() {
+            self.die(DeadReason::Stalled).await;
+            return None;
+        }
+        Some(chosen)
     }
 
-    /// Ticks the ladder on the file's verified bytes until the stream dies.
-    /// A ready stream keeps its state while it waits; death makes it dead.
-    ///
-    /// The ladder is fed the bytes received, not the verified ones: a piece
-    /// of several MiB over one circuit can take longer than a rung to
-    /// complete while its blocks arrive steadily. Verified bytes still
-    /// decide `buffered_s` and `Ready`.
-    async fn watch(&self, chosen: Chosen, retry: &mut Retry, ticker: &mut Interval) {
-        let mut received = Received::default();
+    /// Rates live tunnels and replaces weak or silent paths while the reader
+    /// drives the allowed piece window. The test clock scales decisions only.
+    async fn watch(&self, chosen: Chosen, _retry: &mut Retry, ticker: &mut Interval) {
+        use crate::pool::{Action as PoolAction, Pool, PoolConfig, Sample};
+        let epoch = Instant::now();
+        let mut pool = Pool::new(PoolConfig {
+            start: self.stream.pool_start,
+            min_active: 4,
+            max: self.stream.pool_start,
+        });
+        // Metadata already opened the complete initial pool.
+        let _ = pool.tick(epoch, &[], 0.0, 30.0, 0, chosen.bitrate_bps, false);
+        let mut history: HashMap<u32, VecDeque<(Instant, u64)>> = HashMap::new();
         loop {
             ticker.tick().await;
-            let stats = chosen.handle.stats();
-            if stats.error.is_some() {
-                // The engine stopped the torrent on a local error (storage):
-                // not retried.
+            if !self.stream.playback.reading.load(Ordering::SeqCst)
+                && lock(&self.stream.playback.last_read).elapsed() >= Duration::from_secs(600)
+            {
                 self.die(DeadReason::Stalled).await;
                 return;
             }
-            let held = stats
-                .file_progress
-                .get(chosen.file_id)
-                .copied()
-                .unwrap_or(0);
-            if held >= chosen.file_bytes {
-                // Nothing is left to arrive: the ladder starts afresh.
-                *retry = Retry::scaled(Instant::now(), self.ladder_scale);
-                continue;
+            let window_failed = if let Ok(_reading) = self.stream.playback.io.try_lock() {
+                refresh_window_locked(&self.stream, &chosen).is_err()
+            } else {
+                false
+            };
+            if window_failed || chosen.handle.stats().error.is_some() {
+                self.die(DeadReason::Stalled).await;
+                return;
             }
-            let total = received.observe(fetched_bytes(&chosen.handle));
-            let (buffered_s, playing) = reader_progress(&self.stream);
-            match retry.tick(Instant::now(), total, buffered_s, playing) {
-                Action::None => {}
-                Action::SwapGroup => {
-                    // The resumed torrent counts from 0 again.
-                    received.observe(fetched_bytes(&chosen.handle));
-                    received.restart();
-                    self.transport.swap_group();
-                    // Pausing ends every peer connection and the tracker
-                    // announces; resuming starts both again, on the new group.
-                    let _ = self.session.pause(&chosen.handle).await;
-                    let _ = self.session.unpause(&chosen.handle).await;
-                    self.stream.swaps.fetch_add(1, Ordering::Relaxed);
-                }
-                Action::Dead => {
-                    self.die(DeadReason::Stalled).await;
-                    return;
+            let now = epoch + epoch.elapsed().div_f64(self.ladder_scale.max(0.000001));
+            let tunnels = chosen.handle.tunnel_stats();
+            let ids: HashSet<_> = tunnels.iter().map(|t| t.id.0).collect();
+            history.retain(|id, _| ids.contains(id));
+            let mut arrival_bps = 0u64;
+            let samples: Vec<_> = tunnels
+                .iter()
+                .map(|t| {
+                    let age = t.age.div_f64(self.ladder_scale.max(0.000001));
+                    let rows = history.entry(t.id.0).or_insert_with(|| {
+                        VecDeque::from([(
+                            now.checked_sub(age.min(Duration::from_secs(10)))
+                                .unwrap_or(epoch),
+                            0,
+                        )])
+                    });
+                    rows.push_back((now, t.fetched_bytes));
+                    while rows.len() > 2 && now.duration_since(rows[1].0) >= Duration::from_secs(10)
+                    {
+                        rows.pop_front();
+                    }
+                    let (at, before) = rows.front().copied().expect("one sample");
+                    let bytes = t.fetched_bytes.saturating_sub(before);
+                    let elapsed = now.duration_since(at).as_secs_f64().max(0.001);
+                    arrival_bps = arrival_bps.saturating_add((bytes as f64 * 8.0 / elapsed) as u64);
+                    Sample {
+                        id: t.id.0,
+                        age_s: age.as_secs_f32(),
+                        bytes_10s: bytes,
+                    }
+                })
+                .collect();
+            pool.observe_totals(
+                &tunnels
+                    .iter()
+                    .map(|t| (t.id.0, t.fetched_bytes))
+                    .collect::<Vec<_>>(),
+            );
+            let position = self.stream.playback.position.load(Ordering::SeqCst);
+            let buffered =
+                window::buffered_seconds(contiguous(&chosen, position), chosen.bitrate_bps);
+            let remaining = window::buffered_seconds(
+                chosen.file_bytes.saturating_sub(position),
+                chosen.bitrate_bps,
+            );
+            let cap = self
+                .stream
+                .cache
+                .cap()
+                .saturating_sub(self.stream.cache.outside(&self.stream.folder));
+            let target = window::plan(&chosen.layout, position, chosen.bitrate_bps, cap)
+                .map(|p| p.read_ahead_s.min(remaining))
+                .unwrap_or(30.0);
+            let ready = buffered >= NEEDED_S || buffered >= remaining;
+            let actions = pool.tick(
+                now,
+                &samples,
+                buffered,
+                target,
+                arrival_bps,
+                chosen.bitrate_bps,
+                ready,
+            );
+            for action in actions {
+                match action {
+                    PoolAction::Open(count) => {
+                        for _ in 0..count {
+                            if chosen.handle.add_tunnel(self.tunnel_spec()).is_err() {
+                                self.die(DeadReason::Stalled).await;
+                                return;
+                            }
+                        }
+                    }
+                    PoolAction::Eject(ids) => {
+                        for id in ids {
+                            let _ = chosen.handle.remove_tunnel(librqbit::TunnelId(id));
+                        }
+                    }
+                    PoolAction::ReplaceAll => {
+                        self.transport.swap_group();
+                        for tunnel in chosen.handle.tunnel_stats() {
+                            let _ = chosen.handle.remove_tunnel(tunnel.id);
+                        }
+                        for _ in 0..self.stream.pool_start {
+                            if chosen.handle.add_tunnel(self.tunnel_spec()).is_err() {
+                                self.die(DeadReason::Stalled).await;
+                                return;
+                            }
+                        }
+                        self.stream.swaps.fetch_add(1, Ordering::Relaxed);
+                    }
+                    PoolAction::Dead => {
+                        self.die(DeadReason::Stalled).await;
+                        return;
+                    }
                 }
             }
+            self.stream.ejected.store(pool.ejected(), Ordering::Relaxed);
         }
     }
 
@@ -747,6 +982,8 @@ impl StreamTask {
     /// comes first so that the status never shows the torrent going away;
     /// it stays readable until `stop`.
     async fn die(&self, reason: DeadReason) {
+        self.stream.playback.cancel();
+        self.stream.playback.io.lock().await.take();
         self.stream.set(Phase::Dead(reason));
         remove_torrent_and_files(&self.session, self.stream.info_hash, self.folder.clone()).await;
     }
@@ -758,6 +995,121 @@ fn bitrate_bps(file_bytes: u64, runtime_s: Option<u32>) -> u64 {
         Some(runtime) if runtime > 0 => (file_bytes * 8 / u64::from(runtime)).max(1),
         _ => DEFAULT_BITRATE_BPS,
     }
+}
+
+/// Contiguous verified bytes from a file-relative playback position.
+fn contiguous(chosen: &Chosen, pos: u64) -> u64 {
+    let pos = pos.min(chosen.file_bytes);
+    let start = chosen.layout.file_offset.saturating_add(pos);
+    let end = chosen.layout.file_offset.saturating_add(chosen.file_bytes);
+    let piece = u64::from(chosen.layout.piece_len);
+    let first = (start / piece) as u32;
+    let held = chosen
+        .handle
+        .have_pieces_in(first..chosen.layout.total_pieces)
+        .unwrap_or_default();
+    let mut next = first;
+    for p in held {
+        if p != next {
+            break;
+        }
+        next += 1;
+    }
+    (u64::from(next) * piece).min(end).saturating_sub(start)
+}
+/// Serializes window changes with the storage read critical section. Cancelling
+/// an old reader wakes its pending read before any seek-driven eviction.
+async fn refresh_window(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()> {
+    let _reading = stream.playback.io.lock().await;
+    refresh_window_locked(stream, chosen)
+}
+fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()> {
+    stream.cache.refresh(false);
+    let cap = stream
+        .cache
+        .cap()
+        .saturating_sub(stream.cache.outside(&stream.folder));
+    let pos = stream.playback.position.load(Ordering::SeqCst);
+    stream.low_storage.store(cap < 256 * MIB, Ordering::Relaxed);
+    let plan = window::plan(&chosen.layout, pos, chosen.bitrate_bps, cap)
+        .ok_or_else(|| anyhow::anyhow!("not enough free storage"))?;
+    stream
+        .low_storage
+        .store(plan.low_storage || cap < 256 * MIB, Ordering::Relaxed);
+    // Close the old request set first, cancelling out-of-window work. The
+    // engine drops those partial pieces before admitting new reservations.
+    let previous = lock(&stream.applied).clone();
+    if previous
+        .as_ref()
+        .is_some_and(|(w, k, c)| *w == plan.window && *k == plan.keep_from_piece && *c == cap)
+    {
+        chosen.handle.set_urgent(librqbit::UrgentConfig {
+            pieces: plan.urgent.clone(),
+            copies: window::copies_for(window::buffered_seconds(
+                contiguous(chosen, pos),
+                chosen.bitrate_bps,
+            )),
+            min_tunnels: 4,
+            block_timeout: Duration::from_secs(5),
+        })?;
+        return Ok(());
+    }
+    let mut narrowed = Vec::new();
+    if let Some((old, _, _)) = &previous {
+        for a in old {
+            for b in &plan.window {
+                let start = a.start.max(b.start);
+                let end = a.end.min(b.end);
+                if start < end {
+                    narrowed.push(start..end);
+                }
+            }
+        }
+    }
+    chosen.handle.set_piece_window(&narrowed)?;
+    let pins = chosen.layout.pins();
+    let retained = chosen
+        .handle
+        .have_pieces_in(0..chosen.layout.total_pieces)
+        .unwrap_or_default();
+    let forget: Vec<_> = retained
+        .iter()
+        .copied()
+        .filter(|p| {
+            !pins.iter().any(|r| r.contains(p))
+                && (*p < plan.keep_from_piece
+                    || !plan.window.iter().any(|r| r.contains(p))
+                        && *p >= chosen.layout.pieces(pos, pos.saturating_add(1)).start)
+        })
+        .collect();
+    chosen.handle.forget_pieces(&forget)?;
+    // Charge every held or permitted piece once, including missing pieces in
+    // flight. The additional reserve covers work finishing during cancellation.
+    let held = chosen
+        .handle
+        .have_pieces_in(0..chosen.layout.total_pieces)
+        .unwrap_or_default();
+    let mut reserved: HashSet<u32> = held.into_iter().collect();
+    for range in &plan.window {
+        reserved.extend(range.clone());
+    }
+    let bytes = (reserved.len() as u64).saturating_mul(u64::from(chosen.layout.piece_len));
+    anyhow::ensure!(
+        bytes.saturating_add(16 * MIB) <= cap,
+        "cache reservation exceeds budget"
+    );
+    chosen.handle.set_piece_window(&plan.window)?;
+    chosen.handle.set_urgent(librqbit::UrgentConfig {
+        pieces: plan.urgent.clone(),
+        copies: window::copies_for(window::buffered_seconds(
+            contiguous(chosen, pos),
+            chosen.bitrate_bps,
+        )),
+        min_tunnels: 4,
+        block_timeout: Duration::from_secs(5),
+    })?;
+    *lock(&stream.applied) = Some((plan.window, plan.keep_from_piece, cap));
+    Ok(())
 }
 
 /// 40 hexadecimal characters (any case) as 20 bytes.
@@ -796,23 +1148,6 @@ mod tests {
             parse_info_hash("é123456789abcdef0123456789abcdef0123456"),
             None
         );
-    }
-
-    #[test]
-    fn received_bytes_keep_rising_across_a_new_live_state() {
-        let mut received = Received::default();
-        assert_eq!(received.observe(None), 0);
-        assert_eq!(received.observe(Some(100)), 100);
-        assert_eq!(received.observe(Some(250)), 250);
-        // Paused: nothing new, nothing lost.
-        assert_eq!(received.observe(None), 250);
-        // A swap: the resumed state counts from 0.
-        received.restart();
-        assert_eq!(received.observe(Some(0)), 250);
-        assert_eq!(received.observe(Some(40)), 290);
-        // A restart the engine made on its own is seen as the counter falling.
-        assert_eq!(received.observe(Some(10)), 300);
-        assert_eq!(received.observe(Some(10)), 300);
     }
 
     #[test]

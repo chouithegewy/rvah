@@ -87,6 +87,7 @@ mod tests {
             low_storage: false,
             warning: None,
             tunnels: 1,
+            tunnels_ejected: 0,
             swaps: 0,
             wasted_bytes: 0,
             dead_reason: None,

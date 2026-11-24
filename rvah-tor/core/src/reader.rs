@@ -1,0 +1,107 @@
+//! A single cancellable reader per stream. Replacement wakes pending reads.
+use crate::{Engine, StreamId};
+use librqbit::FileStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex, Notify};
+
+pub(crate) struct Playback {
+    pub io: Mutex<Option<FileStream>>,
+    pub generation: AtomicU64,
+    pub position: AtomicU64,
+    pub reading: AtomicBool,
+    pub active: AtomicBool,
+    pub last_read: std::sync::Mutex<Instant>,
+    pub changed: Notify,
+}
+impl Default for Playback {
+    fn default() -> Self {
+        Self {
+            io: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            position: AtomicU64::new(0),
+            reading: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            last_read: std::sync::Mutex::new(Instant::now()),
+            changed: Notify::new(),
+        }
+    }
+}
+impl Playback {
+    pub fn cancel(&self) -> u64 {
+        let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.active.store(false, Ordering::SeqCst);
+        self.changed.notify_waiters();
+        gen_id
+    }
+}
+pub struct Reader {
+    pub(crate) engine: Weak<Engine>,
+    pub(crate) playback: Arc<Playback>,
+    pub(crate) id: StreamId,
+    pub(crate) generation: u64,
+    pub(crate) len: u64,
+}
+impl Reader {
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let cancelled = || std::io::Error::new(std::io::ErrorKind::Interrupted, "reader closed");
+        let engine = self.engine.upgrade().ok_or_else(cancelled)?;
+        engine
+            .refresh_reader(&self.id)
+            .await
+            .map_err(std::io::Error::other)?;
+        let mut guard = self.playback.io.lock().await;
+        let notified = self.playback.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.playback.generation.load(Ordering::SeqCst) != self.generation {
+            return Err(cancelled());
+        }
+        let inner = guard.as_mut().ok_or_else(cancelled)?;
+        self.playback.reading.store(true, Ordering::SeqCst);
+        struct Reading<'a>(&'a AtomicBool);
+        impl Drop for Reading<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let reading = Reading(&self.playback.reading);
+        let result = tokio::select! {biased; _=&mut notified=>Err(cancelled()), result=inner.read(buf)=>result};
+        self.playback
+            .position
+            .store(inner.position(), Ordering::SeqCst);
+        *crate::engine::lock(&self.playback.last_read) = Instant::now();
+        drop(reading);
+        drop(guard);
+        result
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if self
+            .playback
+            .generation
+            .compare_exchange(
+                self.generation,
+                self.generation + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.playback.active.store(false, Ordering::SeqCst);
+            self.playback.changed.notify_waiters();
+            if let Ok(mut guard) = self.playback.io.try_lock() {
+                guard.take();
+            }
+        }
+    }
+}

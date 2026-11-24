@@ -323,6 +323,12 @@ impl LoopbackTransport {
         })
     }
 
+    /// Makes an already cuttable transport silent immediately.
+    pub fn cut_now(&self) {
+        assert!(self.cut_after_bytes.is_some());
+        self.read_bytes.store(u64::MAX, Ordering::SeqCst);
+    }
+
     /// What `ready()` answers from now on.
     pub fn set_ready(&self, ready: bool, progress: u8) {
         self.ready.store(ready, Ordering::SeqCst);
@@ -423,7 +429,15 @@ impl AsyncRead for Cuttable {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
         let got = (buf.filled().len() - before) as u64;
-        self.read.fetch_add(got, Ordering::SeqCst);
+        let mut current = self.read.load(Ordering::SeqCst);
+        while let Err(actual) = self.read.compare_exchange_weak(
+            current,
+            current.saturating_add(got),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            current = actual;
+        }
         result
     }
 }
@@ -677,5 +691,101 @@ pub async fn wait_until_gone(path: &Path, timeout: Duration) {
     while path.exists() {
         assert!(began.elapsed() < timeout, "still there after {timeout:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Independent circuits with distinct advertised endpoints. The production
+/// pool deliberately assigns each peer endpoint to only one tunnel, so eight
+/// circuits cannot be exercised by advertising a single seeder address.
+pub struct PerTunnelTransport {
+    first: Vec<Arc<LoopbackTransport>>,
+    healthy: Arc<LoopbackTransport>,
+    advertised: Arc<LoopbackTransport>,
+    actual: SocketAddr,
+    pub created: AtomicUsize,
+}
+impl PerTunnelTransport {
+    pub fn with_silent(seeder: SocketAddr, silent: usize) -> Arc<Self> {
+        Arc::new(Self {
+            first: (0..8)
+                .map(|i| {
+                    if i < silent {
+                        LoopbackTransport::cut_after(seeder, 0)
+                    } else {
+                        LoopbackTransport::throttled(seeder, 1 << 20)
+                    }
+                })
+                .collect(),
+            healthy: LoopbackTransport::new(seeder),
+            // These endpoints are test labels only. RedirectedConnector maps
+            // each to the real loopback listener before opening a socket.
+            advertised: LoopbackTransport::naming(
+                (0..8)
+                    .map(|i| SocketAddr::from((Ipv4Addr::LOCALHOST, 50000 + i)))
+                    .collect(),
+            ),
+            actual: seeder,
+            created: AtomicUsize::new(0),
+        })
+    }
+    pub fn with_one_weak(seeder: SocketAddr) -> Arc<Self> {
+        let mut transport = Self::with_silent(seeder, 0);
+        Arc::get_mut(&mut transport).unwrap().first[0] =
+            LoopbackTransport::throttled(seeder, 64 << 10);
+        transport
+    }
+    pub fn equally_slow(seeder: SocketAddr) -> Arc<Self> {
+        let mut transport = Self::with_silent(seeder, 0);
+        Arc::get_mut(&mut transport).unwrap().first = (0..8)
+            .map(|_| LoopbackTransport::throttled(seeder, 256 << 10))
+            .collect();
+        transport
+    }
+    fn redirected(&self, path: &LoopbackTransport) -> Arc<dyn PeerConnector> {
+        Arc::new(RedirectedConnector {
+            inner: path.connector(),
+            actual: self.actual,
+        })
+    }
+}
+struct RedirectedConnector {
+    inner: Arc<dyn PeerConnector>,
+    actual: SocketAddr,
+}
+impl PeerConnector for RedirectedConnector {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+    ) -> futures::future::BoxFuture<'static, io::Result<BoxPeerStream>> {
+        if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || !(50000..50008).contains(&addr.port()) {
+            return async {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unknown test endpoint",
+                ))
+            }
+            .boxed();
+        }
+        self.inner.connect(self.actual)
+    }
+}
+impl Transport for PerTunnelTransport {
+    fn ready(&self) -> (bool, u8) {
+        (true, 100)
+    }
+    fn connector(&self) -> Arc<dyn PeerConnector> {
+        self.redirected(&self.healthy)
+    }
+    fn tracker_fetch(&self) -> TrackerFetch {
+        self.advertised.tracker_fetch()
+    }
+    fn new_tunnel(&self) -> librqbit::TunnelSpec {
+        let index = self.created.fetch_add(1, Ordering::SeqCst);
+        let path = self.first.get(index).unwrap_or(&self.healthy);
+        librqbit::TunnelSpec {
+            peer_id: librqbit::generate_azereus_style(*b"qB", (5, 0, 4, 0)),
+            connector: self.redirected(path),
+            tracker_fetch: Some(self.tracker_fetch()),
+        }
     }
 }
