@@ -97,8 +97,8 @@ pub use session::{
 };
 pub use stream_connect::{BoxPeerStream, ConnectionOptions, PeerConnector, PeerStream};
 pub use torrent_state::{
-    ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, PiecesRefused, TorrentMetadata,
-    TorrentStats, TorrentStatsState,
+    FileStream, ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, PiecesRefused,
+    TorrentMetadata, TorrentStats, TorrentStatsState,
 };
 pub use tracker_comms::TrackerFetch;
 pub use type_aliases::FileInfos;
@@ -124,3 +124,7 @@ pub const fn client_name_and_version() -> &'static str {
 pub fn try_increase_nofile_limit() -> anyhow::Result<u64> {
     Ok(rlimit::increase_nofile_limit(1024 * 1024)?)
 }
+
+pub mod tunnels;
+
+pub use tunnels::{TunnelId, TunnelSpec, TunnelStats};

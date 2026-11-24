@@ -483,6 +483,7 @@ impl TorrentStateLive {
         let handler = PeerHandler {
             addr: checked_peer.addr,
             incoming: true,
+            tunnel: None,
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
             state: self.clone(),
@@ -536,6 +537,7 @@ impl TorrentStateLive {
         self: Arc<Self>,
         addr: SocketAddr,
         permit: OwnedSemaphorePermit,
+        tunnel: crate::tunnels::TunnelLease,
     ) -> crate::Result<()> {
         let state = self;
         let (rx, tx) = state.peers.mark_peer_connecting(addr)?;
@@ -547,6 +549,7 @@ impl TorrentStateLive {
         let handler = PeerHandler {
             addr,
             incoming: false,
+            tunnel: Some(Mutex::new(tunnel)),
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
             state: state.clone(),
@@ -563,14 +566,18 @@ impl TorrentStateLive {
             read_write_timeout: state.shared.options.peer_read_write_timeout,
             ..Default::default()
         };
+        let (peer_id, connector) = {
+            let tunnel = handler.tunnel.as_ref().unwrap().lock();
+            (tunnel.peer_id, tunnel.connector.clone())
+        };
         let peer_connection = PeerConnection::new(
             addr,
             state.shared.info_hash,
-            state.shared.peer_id,
+            peer_id,
             &handler,
             Some(options),
             state.shared.spawner.clone(),
-            state.shared.connector.clone(),
+            connector,
         );
         let requester = aframe!(
             handler
@@ -587,7 +594,9 @@ impl TorrentStateLive {
             .counters
             .outgoing_connection_attempts
             .fetch_add(1, Ordering::Relaxed);
+        let tunnel_cancel = handler.tunnel.as_ref().unwrap().lock().cancel.clone();
         let res = tokio::select! {
+            _ = tunnel_cancel.cancelled() => Ok(()),
             r = requester => {r}
             r = conn_manager => {r}
         };
@@ -660,10 +669,29 @@ impl TorrentStateLive {
             }
 
             let permit = state.peer_semaphore.clone().acquire_owned().await?;
+            let tunnel = loop {
+                let changed = state.shared.tunnels.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if state.shared.tunnels.assigned(addr) {
+                    break None;
+                }
+                if let Some(tunnel) = state.shared.tunnels.assign(addr) {
+                    break Some(tunnel);
+                }
+                changed.await;
+            };
+            let Some(tunnel) = tunnel else {
+                continue;
+            };
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
-                aframe!(state.clone().task_manage_outgoing_peer(addr, permit)),
+                aframe!(
+                    state
+                        .clone()
+                        .task_manage_outgoing_peer(addr, permit, tunnel)
+                ),
             );
         }
     }
@@ -1127,6 +1155,7 @@ struct PeerHandler {
 
     addr: SocketAddr,
     incoming: bool,
+    tunnel: Option<Mutex<crate::tunnels::TunnelLease>>,
     tx: PeerTx,
 
     first_message_received: AtomicBool,
@@ -1138,6 +1167,9 @@ struct PeerHandler {
 
 impl PeerConnectionHandler for &'_ PeerHandler {
     fn on_connected(&self, connection_time: Duration) {
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.lock().connected();
+        }
         self.counters
             .outgoing_connections
             .fetch_add(1, Ordering::Relaxed);
@@ -1352,7 +1384,11 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 }
 
 impl PeerHandler {
-    fn on_peer_died(self, error: Option<crate::Error>) -> crate::Result<()> {
+    fn on_peer_died(mut self, error: Option<crate::Error>) -> crate::Result<()> {
+        let lease = self.tunnel.take();
+        let removed = lease
+            .as_ref()
+            .is_some_and(|t| t.lock().cancel.is_cancelled());
         let peers = &self.state.peers;
         let handle = self.addr;
         let mut pe = match peers.states.get_mut(&handle) {
@@ -1418,6 +1454,17 @@ impl PeerHandler {
             }
         };
 
+        // Drop ownership before retrying, and do not retain a tunnel slot during backoff.
+        drop(lease);
+        if removed {
+            pe.value_mut().set_state(PeerState::Queued, peers);
+            drop(pe);
+            self.state
+                .peer_queue_tx
+                .send(handle)
+                .map_err(|_| Error::TorrentIsNotLive)?;
+            return Ok(());
+        }
         let _error = match error {
             Some(e) => e,
             None => {
@@ -1885,6 +1932,10 @@ impl PeerHandler {
                 anyhow::bail!("peer sent us an invalid piece {:?}", piece,);
             }
         };
+
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.lock().received(piece.len() as u64);
+        }
 
         // Peer chunk/byte counters.
         self.counters

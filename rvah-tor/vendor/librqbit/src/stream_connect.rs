@@ -165,6 +165,19 @@ pub(crate) struct StreamConnector {
 }
 
 impl StreamConnector {
+    // An explicitly supplied tunnel never falls back to a native transport.
+    pub(crate) fn custom(connector: Arc<dyn PeerConnector>) -> Self {
+        Self {
+            proxy_config: None,
+            enable_tcp: false,
+            bind_device: None,
+            utp_socket: None,
+            stats: Default::default(),
+            ipv4_only: false,
+            custom_connector: Some(connector),
+        }
+    }
+
     pub async fn new(config: StreamConnectorArgs) -> anyhow::Result<Self> {
         #[allow(clippy::single_match)]
         match (

@@ -229,6 +229,11 @@ fn merge_two_optional_streams<T>(
 // Serialize/deserialize is for Tauri.
 #[derive(Default, Serialize, Deserialize)]
 pub struct AddTorrentOptions {
+    /// Empty uses the session transport and identity. Explicit tunnels never fall back.
+    #[serde(skip)]
+    pub tunnels: Vec<crate::tunnels::TunnelSpec>,
+    /// Bounds connecting plus live peers on each tunnel; the total peer limit also applies.
+    pub peers_per_tunnel: Option<usize>,
     /// Start in paused state.
     #[serde(default)]
     pub paused: bool,
@@ -1207,6 +1212,19 @@ impl Session {
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
 
+        let tunnels = crate::tunnels::TunnelPool::new(opts.peers_per_tunnel);
+        if opts.tunnels.is_empty() {
+            tunnels.add_connector(
+                self.peer_id,
+                self.connector.clone(),
+                self.tracker_fetch.clone(),
+            )?;
+        } else {
+            for spec in opts.tunnels.iter().cloned() {
+                tunnels.add(spec)?;
+            }
+        }
+        let metadata_known = metadata.is_some();
         let make_peer_rx = || {
             self.make_peer_rx(
                 info_hash,
@@ -1215,6 +1233,8 @@ impl Session {
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
                 private,
+                tunnels.clone(),
+                metadata_known,
             )
         };
 
@@ -1240,6 +1260,7 @@ impl Session {
                             &trackers,
                             opts.peer_opts,
                             opts.peer_limit.or(self.peer_limit),
+                            tunnels.clone(),
                         )
                         .await?;
 
@@ -1346,6 +1367,7 @@ impl Session {
                     _disable_upload: self._disable_upload,
                 },
                 connector: self.connector.clone(),
+                tunnels: tunnels.clone(),
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),
@@ -1509,10 +1531,13 @@ impl Session {
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
             is_private,
+            t.shared().tunnels.clone(),
+            true,
         )
     }
 
     // Get a peer stream from both DHT and trackers.
+    #[allow(clippy::too_many_arguments)]
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
@@ -1521,6 +1546,8 @@ impl Session {
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
         is_private: bool,
+        tunnels: crate::tunnels::TunnelPool,
+        metadata_known: bool,
     ) -> Option<PeerStream> {
         let dht_rx = if is_private {
             None
@@ -1552,21 +1579,32 @@ impl Session {
             trackers.extend(self.trackers.iter().cloned());
         }
 
-        let tracker_rx_stats = PeerRxTorrentInfo {
-            info_hash,
-            session: self.clone(),
-        };
-        let tracker_rx = self.tracker_fetch.clone().and_then(|fetch| {
-            TrackerComms::start(
-                info_hash,
-                self.peer_id,
-                trackers.into_iter().collect(),
-                Box::new(tracker_rx_stats),
-                force_tracker_interval,
-                self.announce_port().unwrap_or(4240),
-                fetch,
-            )
-        });
+        let session = self.clone();
+        let tracker_rx: Option<PeerStream> = (!trackers.is_empty() && (metadata_known || tunnels.entries().iter().any(|t| t.fetch.is_some()))).then(|| Box::pin(async_stream::stream! {
+            let mut streams = futures::stream::SelectAll::<PeerStream>::new();
+            let mut started = HashSet::new();
+            while !session.cancellation_token.is_cancelled() {
+                let changed = tunnels.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                for tunnel in tunnels.entries() {
+                    if !started.insert(tunnel.id) { continue; }
+                    if let Some(fetch) = tunnel.fetch.clone()
+                        && let Some(rx) = TrackerComms::start(
+                            info_hash, tunnel.peer_id, trackers.iter().cloned().collect(),
+                            Box::new(PeerRxTorrentInfo { info_hash, session: session.clone() }),
+                            force_tracker_interval, session.announce_port().unwrap_or(4240), fetch,
+                        ) {
+                            streams.push(Box::pin(rx.take_until(tunnel.cancel.clone().cancelled_owned())));
+                    }
+                }
+                tokio::select! {
+                    _ = session.cancellation_token.cancelled() => break,
+                    _ = &mut changed => {},
+                    addr = streams.next(), if !streams.is_empty() => { if let Some(addr) = addr { yield addr; } }
+                }
+            }
+        }) as PeerStream);
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None
@@ -1628,6 +1666,7 @@ impl Session {
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
         peer_limit: Option<usize>,
+        tunnels: crate::tunnels::TunnelPool,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
             self.peer_id,
@@ -1638,6 +1677,7 @@ impl Session {
             self.connector.clone(),
             self.client_name_and_version.clone(),
             peer_limit.unwrap_or(128),
+            Some(tunnels),
         )
         .await
         {

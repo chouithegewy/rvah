@@ -1,0 +1,261 @@
+//! Generated data, a loopback seed, and explicitly supplied transports only.
+use crate::{
+    AddTorrent, AddTorrentOptions, BoxPeerStream, ConnectionOptions, CreateTorrentOptions,
+    PeerConnector, Session, SessionOptions, TrackerFetch, TunnelSpec, create_torrent,
+    spawn_utils::BlockingSpawner,
+};
+use futures::FutureExt;
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+
+struct Tagged {
+    stream: tokio::net::TcpStream,
+    closed: Arc<AtomicUsize>,
+    sent: Arc<Mutex<Vec<u8>>>,
+}
+impl Drop for Tagged {
+    fn drop(&mut self) {
+        self.closed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl AsyncRead for Tagged {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for Tagged {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let ret = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = ret {
+            let mut sent = self.sent.lock().unwrap();
+            let take = n.min(68usize.saturating_sub(sent.len()));
+            sent.extend_from_slice(&buf[..take]);
+        }
+        ret
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+struct Connector {
+    seed: SocketAddr,
+    calls: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
+    sent: Arc<Mutex<Vec<u8>>>,
+    gate: Arc<tokio::sync::Barrier>,
+}
+impl PeerConnector for Connector {
+    fn connect(
+        &self,
+        _: SocketAddr,
+    ) -> futures::future::BoxFuture<'static, std::io::Result<BoxPeerStream>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let seed = self.seed;
+        let closed = self.closed.clone();
+        let sent = self.sent.clone();
+        let gate = self.gate.clone();
+        async move {
+            gate.wait().await;
+            Ok(Box::new(Tagged {
+                stream: tokio::net::TcpStream::connect(seed).await?,
+                closed,
+                sent,
+            }) as BoxPeerStream)
+        }
+        .boxed()
+    }
+}
+struct Refuse;
+impl PeerConnector for Refuse {
+    fn connect(
+        &self,
+        _: SocketAddr,
+    ) -> futures::future::BoxFuture<'static, std::io::Result<BoxPeerStream>> {
+        async { Err(std::io::Error::other("unexpected session transport")) }.boxed()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_tunnels_download_announce_and_remove() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let seed_dir = tempfile::tempdir()?;
+        let data: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(seed_dir.path().join("data"), &data)?;
+        let torrent = create_torrent(
+            seed_dir.path(),
+            CreateTorrentOptions {
+                piece_length: Some(64 * 1024),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await?;
+        let seed = Session::new_with_opts(
+            seed_dir.path().into(),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                disable_local_service_discovery: true,
+                listen: Some(crate::listen::ListenerOptions {
+                    listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let seed_handle = seed
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.as_bytes()?),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .unwrap();
+        seed_handle.wait_until_completed().await?;
+        let seed_addr = seed.listen_addr().unwrap();
+        let gate = Arc::new(tokio::sync::Barrier::new(4));
+        let announces = Arc::new(Mutex::new(Vec::new()));
+        let mut tags = Vec::new();
+        let mut tunnels = Vec::new();
+        for i in 0..4u8 {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let closed = Arc::new(AtomicUsize::new(0));
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let fetch: TrackerFetch = {
+                let announces = announces.clone();
+                Arc::new(move |url| {
+                    announces.lock().unwrap().push((i, url));
+                    async { Ok(bytes::Bytes::from_static(b"d8:intervali1800e5:peers0:e")) }.boxed()
+                })
+            };
+            tunnels.push(TunnelSpec {
+                peer_id: librqbit_core::hash_id::Id20::new([b'A' + i; 20]),
+                connector: Arc::new(Connector {
+                    seed: seed_addr,
+                    calls: calls.clone(),
+                    closed: closed.clone(),
+                    sent: sent.clone(),
+                    gate: gate.clone(),
+                }),
+                tracker_fetch: Some(fetch),
+            });
+            tags.push((calls, closed, sent));
+        }
+        let out = tempfile::tempdir()?;
+        let client = Session::new_with_opts(
+            out.path().into(),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                disable_local_service_discovery: true,
+                listen: None,
+                connect: Some(ConnectionOptions {
+                    custom_connector: Some(Arc::new(Refuse)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let handle = client
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.as_bytes()?),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    tunnels,
+                    peers_per_tunnel: Some(1),
+                    peer_limit: Some(4),
+                    initial_peers: Some((1..=4).map(|p| (Ipv4Addr::LOCALHOST, p).into()).collect()),
+                    trackers: Some(vec!["http://tracker.invalid/announce".into()]),
+                    keep_peers_when_window_complete: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .unwrap();
+        handle.wait_until_initialized().await?;
+        handle.set_piece_window(&[0..32])?;
+        client.unpause(&handle).await?;
+        handle.wait_until_completed().await?;
+        let mut stream = handle.clone().stream(0).await?;
+        let mut actual = vec![0; data.len()];
+        stream.read_exact(&mut actual).await?;
+        assert_eq!(actual, data);
+        while announces.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for (i, (calls, _, sent)) in tags.iter().enumerate() {
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(&sent.lock().unwrap()[48..68], &[b'A' + i as u8; 20]);
+        }
+        let announced = announces.lock().unwrap();
+        for i in 0..4u8 {
+            assert!(announced.iter().any(|(tag, url)| {
+                *tag == i
+                    && url
+                        .query_pairs()
+                        .any(|(k, v)| k == "peer_id" && v.as_bytes() == [b'A' + i; 20])
+            }));
+        }
+        drop(announced);
+        let stats = handle.tunnel_stats();
+        assert_eq!(stats.len(), 4);
+        assert_eq!(
+            stats.iter().map(|s| s.fetched_bytes).sum::<u64>(),
+            data.len() as u64
+        );
+        assert!(stats.iter().all(|s| s.connecting_peers + s.live_peers <= 1));
+        let removed = stats[0].id;
+        handle.remove_tunnel(removed)?;
+        while tags[0].1.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!handle.tunnel_stats().iter().any(|s| s.id == removed));
+        let fresh = handle.add_tunnel(TunnelSpec {
+            peer_id: librqbit_core::hash_id::Id20::new([b'Z'; 20]),
+            connector: Arc::new(Refuse),
+            tracker_fetch: Some({
+                let announces = announces.clone();
+                Arc::new(move |url| {
+                    announces.lock().unwrap().push((4, url));
+                    async { Ok(bytes::Bytes::from_static(b"d8:intervali1800e5:peers0:e")) }.boxed()
+                })
+            }),
+        })?;
+        while !announces.lock().unwrap().iter().any(|(tag, _)| *tag == 4) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fresh.0 > stats[3].id.0);
+        handle.remove_tunnel(fresh)?;
+        client.stop().await;
+        seed.stop().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}

@@ -195,6 +195,7 @@ pub struct ManagedTorrentShared {
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
     pub(crate) connector: Arc<StreamConnector>,
+    pub(crate) tunnels: crate::tunnels::TunnelPool,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
 
@@ -220,6 +221,19 @@ pub struct ManagedTorrent {
 }
 
 impl ManagedTorrent {
+    pub fn add_tunnel(
+        &self,
+        spec: crate::tunnels::TunnelSpec,
+    ) -> anyhow::Result<crate::tunnels::TunnelId> {
+        self.shared.tunnels.add(spec)
+    }
+    pub fn remove_tunnel(&self, id: crate::tunnels::TunnelId) -> anyhow::Result<()> {
+        self.shared.tunnels.remove(id)
+    }
+    pub fn tunnel_stats(&self) -> Vec<crate::tunnels::TunnelStats> {
+        self.shared.tunnels.stats()
+    }
+
     pub fn id(&self) -> TorrentId {
         self.shared.id
     }
