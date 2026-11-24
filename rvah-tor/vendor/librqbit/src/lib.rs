@@ -98,7 +98,7 @@ pub use session::{
 pub use stream_connect::{BoxPeerStream, ConnectionOptions, PeerConnector, PeerStream};
 pub use torrent_state::{
     FileStream, ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, PiecesRefused,
-    TorrentMetadata, TorrentStats, TorrentStatsState,
+    StorageReleaseFailed, TorrentMetadata, TorrentStats, TorrentStatsState,
 };
 pub use tracker_comms::TrackerFetch;
 pub use type_aliases::FileInfos;

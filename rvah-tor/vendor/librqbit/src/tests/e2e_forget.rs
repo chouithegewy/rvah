@@ -175,10 +175,20 @@ async fn e2e_forget() -> anyhow::Result<()> {
     let blocks_before = blocks(&path);
     assert_eq!(handle.forget_pieces(&[2])?, PIECE_LEN as u64);
     let blocks_after = blocks(&path);
-    assert!(
-        blocks_after + (PIECE_LEN / 512) as u64 <= blocks_before,
-        "the piece's blocks were not released: {blocks_before} -> {blocks_after}"
-    );
+    // Reclamation is optional on unsupported platforms/filesystems. Probe a
+    // separate file on this filesystem so logical/refetch coverage still runs.
+    let probe = tempfile::tempfile_in(client_dir.path())?;
+    probe.set_len(PIECE_LEN as u64)?;
+    use crate::storage::filesystem::OurFileExt;
+    probe.pwrite_all(0, &vec![1u8; PIECE_LEN as usize])?;
+    let probe_before = probe.metadata()?.blocks();
+    let supported = crate::storage::filesystem::punch_hole(&probe, 0, PIECE_LEN as u64)?;
+    if supported && probe.metadata()?.blocks() < probe_before {
+        assert!(
+            blocks_after + (PIECE_LEN / 512) as u64 <= blocks_before,
+            "the piece's blocks were not released: {blocks_before} -> {blocks_after}"
+        );
+    }
     assert_eq!(std::fs::metadata(&path)?.len(), len_before);
     let without_2: Vec<u32> = all.iter().copied().filter(|p| *p != 2).collect();
     assert_eq!(held(&handle), without_2);
@@ -193,7 +203,7 @@ async fn e2e_forget() -> anyhow::Result<()> {
         handle.set_piece_window(&[0..2, 3..20, 21..PIECES])?;
         let mut stream = handle.clone().stream(0).await?;
         stream.seek(SeekFrom::Start(10 * PIECE_LEN as u64)).await?;
-        let err = handle.forget_pieces(&[10, 11, 20]).unwrap_err();
+        let err = handle.forget_pieces(&[10, 10, 11, 20]).unwrap_err();
         let refused = err
             .downcast_ref::<PiecesRefused>()
             .with_context(|| format!("not a PiecesRefused: {err:#}"))?;

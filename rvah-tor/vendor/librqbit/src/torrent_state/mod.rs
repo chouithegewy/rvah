@@ -196,6 +196,7 @@ pub struct ManagedTorrentShared {
     pub(crate) options: ManagedTorrentOptions,
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) tunnels: crate::tunnels::TunnelPool,
+    pub(crate) disk_writes: parking_lot::Mutex<HashSet<ValidPieceIndex>>,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
 
@@ -709,10 +710,30 @@ impl ManagedTorrent {
     fn update_piece_window(&self, window: Option<Vec<Range<u32>>>) -> anyhow::Result<()> {
         let mut g = self.locked.write();
         match &mut g.state {
-            ManagedTorrentState::Paused(p) => match &window {
-                Some(w) => p.chunk_tracker.set_window(w),
-                None => p.chunk_tracker.clear_window(),
-            },
+            ManagedTorrentState::Paused(p) => {
+                let mut dirty = self.shared.disk_writes.lock();
+                match &window {
+                    Some(w) => p.chunk_tracker.set_window(w),
+                    None => p.chunk_tracker.clear_window(),
+                }
+                let partial: Vec<_> = dirty
+                    .iter()
+                    .copied()
+                    .filter(|piece| {
+                        !p.chunk_tracker.is_in_window(*piece)
+                            && !p.chunk_tracker.is_piece_have(*piece)
+                    })
+                    .collect();
+                for piece in partial {
+                    let lengths = p.metadata.lengths();
+                    p.files.release_piece(
+                        piece,
+                        lengths.piece_offset(piece),
+                        lengths.piece_length(piece),
+                    )?;
+                    dirty.remove(&piece);
+                }
+            }
             ManagedTorrentState::Live(l) => l.set_piece_window(window.as_deref())?,
             // Applied when the initial check builds the chunk tracker.
             ManagedTorrentState::Initializing(_)
@@ -735,18 +756,16 @@ impl ManagedTorrent {
         let mut g = self.locked.write();
         let (forgotten, released) = match &mut g.state {
             ManagedTorrentState::Paused(p) => {
+                let _disk = self.shared.disk_writes.lock();
                 let lengths = p.metadata.lengths();
                 let being_read = |x| p.streams.is_being_read(x, lengths);
                 let forgotten =
                     p.chunk_tracker
                         .forget_pieces(pieces, &p.metadata.file_infos, being_read)?;
-                // Flushed ahead of the holes, as in TorrentStateLive::forget_pieces.
-                if !forgotten.forgotten.is_empty()
-                    && let Err(e) = p.chunk_tracker.get_have_pieces_mut().flush(true)
-                {
-                    warn!(id = self.id(), "error flushing bitfield: {e:#}");
+                if !forgotten.forgotten.is_empty() {
+                    p.chunk_tracker.get_have_pieces_mut().flush(false)?;
                 }
-                let released = release_forgotten(&*p.files, lengths, &forgotten.forgotten);
+                let released = release_forgotten(&*p.files, lengths, &forgotten.forgotten)?;
                 (forgotten, released)
             }
             ManagedTorrentState::Live(l) => l.forget_pieces(pieces)?,
@@ -808,25 +827,46 @@ impl std::fmt::Display for PiecesRefused {
 
 impl std::error::Error for PiecesRefused {}
 
-// Release forgotten pieces' storage. Returns their bytes in the torrent, whether or not
-// the storage could free them.
+/// Storage reclamation failed after safe logical invalidation. The reported
+/// successful bytes were released; failed pieces remain logically missing.
+#[derive(Debug)]
+pub struct StorageReleaseFailed {
+    pub released_bytes: u64,
+    pub failed_pieces: Vec<u32>,
+}
+impl std::fmt::Display for StorageReleaseFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "storage release failed for {} piece(s) after {} bytes released",
+            self.failed_pieces.len(),
+            self.released_bytes
+        )
+    }
+}
+impl std::error::Error for StorageReleaseFailed {}
 fn release_forgotten(
     files: &dyn TorrentStorage,
     lengths: &Lengths,
     pieces: &[ValidPieceIndex],
-) -> u64 {
+) -> anyhow::Result<u64> {
     let mut bytes = 0;
+    let mut failed = Vec::new();
     for piece in pieces {
         let len = lengths.piece_length(*piece);
-        if let Err(e) = files.release_piece(*piece, lengths.piece_offset(*piece), len) {
-            warn!(
-                piece = piece.get(),
-                "error releasing a forgotten piece: {e:#}"
-            );
+        match files.release_piece(*piece, lengths.piece_offset(*piece), len) {
+            Ok(()) => bytes += len as u64,
+            Err(_) => failed.push(piece.get()),
         }
-        bytes += len as u64;
     }
-    bytes
+    if !failed.is_empty() {
+        return Err(StorageReleaseFailed {
+            released_bytes: bytes,
+            failed_pieces: failed,
+        }
+        .into());
+    }
+    Ok(bytes)
 }
 
 pub type ManagedTorrentHandle = Arc<ManagedTorrent>;
@@ -901,4 +941,25 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod reclamation_tests {
+    use super::*;
+    #[test]
+    fn release_failure_reports_partial_progress_and_failed_pieces() {
+        let storage = crate::storage::test_util::Probe::default();
+        let lengths = crate::storage::test_util::lengths();
+        let pieces: Vec<_> = (0..2)
+            .map(|i| lengths.validate_piece_index(i).unwrap())
+            .collect();
+        storage.fail_releases.lock().insert(1);
+        let err = release_forgotten(&storage, &lengths, &pieces).unwrap_err();
+        let failure = err.downcast_ref::<StorageReleaseFailed>().unwrap();
+        assert_eq!(
+            failure.released_bytes,
+            lengths.piece_length(pieces[0]) as u64
+        );
+        assert_eq!(failure.failed_pieces, [1]);
+    }
 }

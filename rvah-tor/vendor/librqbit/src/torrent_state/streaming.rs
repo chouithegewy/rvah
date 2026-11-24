@@ -424,6 +424,10 @@ impl FileStream {
             .position = new_pos;
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn len(&self) -> u64 {
         self.file_len
     }

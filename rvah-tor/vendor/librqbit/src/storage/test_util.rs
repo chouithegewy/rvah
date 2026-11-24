@@ -28,6 +28,7 @@ pub(crate) fn piece(id: u32) -> ValidPieceIndex {
 
 #[derive(Default)]
 pub(crate) struct Probe {
+    pub fail_releases: Mutex<std::collections::HashSet<u32>>,
     /// The pieces on_piece_completed() was called for, in order.
     pub completed: Mutex<Vec<u32>>,
     /// The pieces release_piece() was called for, with their offset and length.
@@ -81,6 +82,9 @@ impl TorrentStorage for Probe {
         self.released
             .lock()
             .push((piece.get(), offset_in_torrent, len));
+        if self.fail_releases.lock().contains(&piece.get()) {
+            anyhow::bail!("injected storage failure");
+        }
         Ok(())
     }
 }

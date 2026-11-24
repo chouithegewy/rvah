@@ -1368,6 +1368,7 @@ impl Session {
                 },
                 connector: self.connector.clone(),
                 tunnels: tunnels.clone(),
+                disk_writes: Default::default(),
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),

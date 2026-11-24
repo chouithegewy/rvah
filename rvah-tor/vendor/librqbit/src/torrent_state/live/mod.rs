@@ -803,7 +803,7 @@ impl TorrentStateLive {
 
     pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
         self.cancellation_token.cancel();
-
+        let _disk = self.shared.disk_writes.lock();
         let mut g = self.lock_write("pause");
 
         // It should be impossible to make a fatal error after pausing.
@@ -855,6 +855,7 @@ impl TorrentStateLive {
     /// Set (Some) or clear (None) the piece window. In-flight pieces it leaves out
     /// are released and their requests cancelled.
     pub(crate) fn set_piece_window(&self, ranges: Option<&[Range<u32>]>) -> anyhow::Result<()> {
+        let mut disk = self.shared.disk_writes.lock();
         let released = {
             let mut g = self.lock_write("set_piece_window");
             let pieces = g.get_pieces_mut()?;
@@ -866,6 +867,25 @@ impl TorrentStateLive {
                 }
             }
         };
+        // All earlier writes/hash publications have drained. Reclaim abandoned
+        // partial pieces too: they have no have bit and ordinary forget skips them.
+        let partial: Vec<_> = {
+            let g = self.lock_read("partial_outside_window");
+            let chunks = g.get_chunks()?;
+            disk.iter()
+                .copied()
+                .filter(|p| !chunks.is_in_window(*p) && !chunks.is_piece_have(*p))
+                .collect()
+        };
+        for piece in partial {
+            self.files.release_piece(
+                piece,
+                self.lengths.piece_offset(piece),
+                self.lengths.piece_length(piece),
+            )?;
+            disk.remove(&piece);
+        }
+        drop(disk);
         // With the state lock released: peer table first, then state (see the top).
         for (piece, peer) in released {
             trace!(
@@ -888,6 +908,7 @@ impl TorrentStateLive {
         &self,
         pieces: &[u32],
     ) -> anyhow::Result<(crate::chunk_tracker::Forgotten, u64)> {
+        let _disk = self.shared.disk_writes.lock();
         let lengths = self.metadata.lengths();
         let (forgotten, released) = {
             let mut g = self.lock_write("forget_pieces");
@@ -900,19 +921,18 @@ impl TorrentStateLive {
             let forgotten = locked
                 .get_pieces_mut()?
                 .forget_pieces(pieces, file_infos, being_read)?;
-            // A cleared bit is flushed like a set one, but now, ahead of the holes: a
-            // persisted bit still set over a hole would be a held piece of zeros after
-            // a restart.
-            locked.unflushed_bitv_bytes += forgotten
+            let missing_bytes = forgotten
                 .forgotten
                 .iter()
                 .map(|p| lengths.piece_length(*p) as u64)
                 .sum::<u64>();
-            locked.try_flush_bitv(&self.shared, true);
-            // Released before the lock goes: after that a peer may take a requeued
-            // piece and write it, and a hole punched then would eat the new data.
-            let released = super::release_forgotten(&*self.files, lengths, &forgotten.forgotten);
-            self.stats.have_bytes.fetch_sub(released, Ordering::Relaxed);
+            self.stats
+                .have_bytes
+                .fetch_sub(missing_bytes, Ordering::Relaxed);
+            if !forgotten.forgotten.is_empty() {
+                locked.get_pieces_mut()?.flush_have_pieces(false)?;
+            }
+            let released = super::release_forgotten(&*self.files, lengths, &forgotten.forgotten)?;
             (forgotten, released)
         };
         if !forgotten.forgotten.is_empty() {
@@ -968,20 +988,6 @@ impl TorrentStateLive {
         }
         let mut g = self.lock_write("on_piece_completed");
         let locked = &mut **g;
-        let pieces = locked.get_pieces_mut()?;
-
-        // if we have all the pieces of the file, reopen it read only
-        for (idx, file_info) in self
-            .metadata
-            .file_infos
-            .iter()
-            .enumerate()
-            .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
-            .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
-        {
-            let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
-        }
-
         self.streams
             .wake_streams_on_piece_completed(id, self.metadata.lengths());
 
@@ -1984,6 +1990,7 @@ impl PeerHandler {
             piece: &Piece<ByteBuf<'_>>,
             chunk_info: &ChunkInfo,
         ) -> anyhow::Result<()> {
+            let mut disk = state.shared.disk_writes.lock();
             let index = piece.index;
 
             // If someone stole the piece by now, ignore it.
@@ -2026,6 +2033,7 @@ impl PeerHandler {
             //
 
             if !cfg!(feature = "_disable_disk_write_net_benchmark") {
+                disk.insert(chunk_info.piece_index);
                 match state.file_ops().write_chunk(addr, piece, chunk_info) {
                     Ok(()) => {}
                     Err(e) => {
@@ -2096,7 +2104,8 @@ impl PeerHandler {
                     {
                         let mut g = state.lock_write("mark_piece_downloaded");
                         g.get_pieces_mut()?
-                            .mark_piece_hash_ok(chunk_info.piece_index);
+                            .mark_piece_hash_ok(chunk_info.piece_index, &state.metadata.file_infos);
+                        disk.remove(&chunk_info.piece_index);
                     }
 
                     // Global piece counters.
@@ -2125,6 +2134,7 @@ impl PeerHandler {
 
                     // Per-peer piece counters.
                     counters.on_piece_completed(piece_len, full_piece_download_time);
+                    drop(disk);
                     state.peers.reset_peer_backoff(addr);
 
                     trace!(piece = index, "successfully downloaded and verified");
@@ -2263,4 +2273,59 @@ fn format_peer_client_name(value: &ByteBuf<'_>) -> Option<String> {
     }
 
     Some(client_name)
+}
+
+#[cfg(test)]
+mod window_storage_tests {
+    use super::*;
+    #[tokio::test]
+    async fn shrinking_a_window_reclaims_partial_data_even_across_pause() -> anyhow::Result<()> {
+        let source = tempfile::tempdir()?;
+        std::fs::write(source.path().join("data"), vec![1u8; 65536])?;
+        let torrent = crate::create_torrent(
+            source.path(),
+            crate::CreateTorrentOptions {
+                piece_length: Some(32768),
+                ..Default::default()
+            },
+            &crate::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await?;
+        let target = tempfile::tempdir()?;
+        let session = crate::Session::new_with_opts(
+            target.path().into(),
+            crate::SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                listen: None,
+                persistence: None,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let handle = session
+            .add_torrent(
+                crate::AddTorrent::from_bytes(torrent.as_bytes()?),
+                Some(crate::AddTorrentOptions {
+                    paused: true,
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .unwrap();
+        handle.wait_until_initialized().await?;
+        session.unpause(&handle).await?;
+        let live = handle.live().unwrap();
+        let piece = live.lengths.validate_piece_index(0).unwrap();
+        live.files.pwrite_all(0, 0, &[1u8; 16384])?;
+        live.shared.disk_writes.lock().insert(piece);
+        session.pause(&handle).await?;
+        assert!(handle.shared.disk_writes.lock().contains(&piece));
+        handle.set_piece_window(&[1..2])?;
+        assert!(handle.shared.disk_writes.lock().is_empty());
+        assert_eq!(handle.have_pieces_in(0..2), Some(vec![]));
+        session.stop().await;
+        Ok(())
+    }
 }

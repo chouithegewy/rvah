@@ -341,7 +341,11 @@ impl ChunkTracker {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut out = Forgotten::default();
+        let mut seen = std::collections::HashSet::new();
         for idx in valid {
+            if !seen.insert(idx) {
+                continue;
+            }
             if !self.is_piece_have(idx) {
                 continue;
             }
