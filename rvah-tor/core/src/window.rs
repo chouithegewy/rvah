@@ -113,8 +113,9 @@ pub struct Scheduled {
 }
 /// The pinned head and tail hold what a player reads when it opens a file:
 /// the index of the container is at one end or the other. They come right
-/// after the next ten seconds, and the scheduler fetches them with what
-/// peers have to spare, also while the stream is still starting. Fetched
+/// after the next ten seconds, the tail from the end of the file backwards,
+/// and the scheduler fetches them with what peers have to spare, also while
+/// the stream is still starting. Fetched
 /// last, a player's first read at the end of the file waited for it, and
 /// what was being fetched for the read-ahead was cancelled to make way.
 ///
@@ -124,9 +125,21 @@ pub struct Scheduled {
 pub fn scheduled(plan: &Plan, pins: &[Range<u32>], staged: &[u32]) -> Scheduled {
     let near = plan.near.min(plan.urgent.len());
     let (first, rest) = plan.urgent.split_at(near);
+    // The tail from the end of the file backwards: the index a player reads
+    // there ends where the file ends, so the last piece is the one it
+    // cannot do without. (One stretch alone is a file so small that head
+    // and tail meet: in file order.)
+    let tail = pins.len().checked_sub(1).filter(|last| *last > 0);
     let pinned: Vec<u32> = pins
         .iter()
-        .flat_map(|range| range.clone())
+        .enumerate()
+        .flat_map(|(i, range)| {
+            let mut pieces: Vec<u32> = range.clone().collect();
+            if Some(i) == tail {
+                pieces.reverse();
+            }
+            pieces
+        })
         .filter(|piece| !plan.urgent.contains(piece) && !staged.contains(piece))
         .collect();
     Scheduled {
@@ -456,17 +469,30 @@ mod tests {
         let s = scheduled(&read_ahead(10..40, 5), &[0..8, 92..100], &[50, 51]);
         let expected: Vec<u32> = (10..15)
             .chain(0..8)
-            .chain(92..100)
+            .chain((92..100).rev())
             .chain(15..40)
             .chain([50, 51])
             .collect();
         assert_eq!((s.pieces, s.near, s.pinned, s.spare), (expected, 5, 16, 2));
     }
     #[test]
+    fn the_tail_is_scheduled_from_the_end_of_the_file_backwards() {
+        // The index a player reads when it opens a file ends where the file
+        // ends: the last piece is the one it cannot do without. The head is
+        // read from the start of the file.
+        let s = scheduled(&read_ahead(10..40, 5), &[0..8, 92..100], &[]);
+        assert_eq!(s.pieces[5..13], [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(s.pieces[13..21], [99, 98, 97, 96, 95, 94, 93, 92]);
+        // A file so small that head and tail are one stretch: in file order.
+        let whole = 0..6;
+        let s = scheduled(&read_ahead(0..2, 2), std::slice::from_ref(&whole), &[]);
+        assert_eq!(s.pieces, [0, 1, 2, 3, 4, 5]);
+    }
+    #[test]
     fn a_pinned_piece_inside_the_read_ahead_is_scheduled_once() {
         // From the start, the head is the beginning of the read-ahead.
         let s = scheduled(&read_ahead(0..30, 5), &[0..8, 92..100], &[]);
-        let expected: Vec<u32> = (0..5).chain(92..100).chain(5..30).collect();
+        let expected: Vec<u32> = (0..5).chain((92..100).rev()).chain(5..30).collect();
         assert_eq!((s.pieces, s.near, s.pinned, s.spare), (expected, 5, 8, 0));
         // And near the end, the tail is its end.
         let s = scheduled(&read_ahead(90..100, 3), &[0..8, 92..100], &[]);
