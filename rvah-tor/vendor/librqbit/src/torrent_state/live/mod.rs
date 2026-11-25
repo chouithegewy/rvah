@@ -1317,8 +1317,12 @@ struct PeerHandler {
 
 impl PeerConnectionHandler for &'_ PeerHandler {
     fn on_connected(&self, connection_time: Duration) {
-        if let Some(tunnel) = &self.tunnel {
-            tunnel.lock().connected();
+        // Its tunnel filled up while this address was being tried: one
+        // peer too many. It is let go, and stays known as one that answers.
+        if let Some(tunnel) = &self.tunnel
+            && !tunnel.lock().connected()
+        {
+            let _ = self.tx.send(WriterRequest::Disconnect(Ok(())));
         }
         self.counters
             .outgoing_connections

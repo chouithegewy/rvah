@@ -224,7 +224,7 @@ mod tests {
     }
     #[tokio::test]
     async fn metadata_attempts_use_all_tunnels_and_respect_their_caps() {
-        let pool = crate::tunnels::TunnelPool::new(Some(1));
+        let pool = crate::tunnels::TunnelPool::new(Some(1), None);
         let mut calls = Vec::new();
         for i in 0..4 {
             let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));

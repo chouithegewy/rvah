@@ -232,8 +232,12 @@ pub struct AddTorrentOptions {
     /// Empty uses the session transport and identity. Explicit tunnels never fall back.
     #[serde(skip)]
     pub tunnels: Vec<crate::tunnels::TunnelSpec>,
-    /// Bounds connecting plus live peers on each tunnel; the total peer limit also applies.
+    /// Bounds the peers on each tunnel; the total peer limit also applies.
+    /// Without `attempts_per_tunnel`, addresses being tried count as peers.
     pub peers_per_tunnel: Option<usize>,
+    /// How many addresses each tunnel tries at a time, beside the peers it
+    /// holds. A connection that is made when its tunnel is full is closed.
+    pub attempts_per_tunnel: Option<usize>,
     /// Start in paused state.
     #[serde(default)]
     pub paused: bool,
@@ -1218,7 +1222,8 @@ impl Session {
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
 
-        let tunnels = crate::tunnels::TunnelPool::new(opts.peers_per_tunnel);
+        let tunnels =
+            crate::tunnels::TunnelPool::new(opts.peers_per_tunnel, opts.attempts_per_tunnel);
         if opts.tunnels.is_empty() {
             tunnels.add_connector(
                 self.peer_id,

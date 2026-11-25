@@ -50,11 +50,15 @@ struct Table {
 #[derive(Clone)]
 pub(crate) struct TunnelPool {
     table: Arc<Mutex<Table>>,
+    /// The most peers a tunnel holds.
     cap: Option<usize>,
+    /// The most addresses a tunnel tries at a time. Without it, an address
+    /// being tried takes one of the tunnel's places for peers.
+    attempts: Option<usize>,
     pub changed: Arc<tokio::sync::Notify>,
 }
 impl TunnelPool {
-    pub fn new(cap: Option<usize>) -> Self {
+    pub fn new(cap: Option<usize>, attempts: Option<usize>) -> Self {
         Self {
             table: Arc::new(Mutex::new(Table {
                 next: 0,
@@ -62,7 +66,18 @@ impl TunnelPool {
                 owners: HashMap::new(),
             })),
             cap,
+            attempts,
             changed: Default::default(),
+        }
+    }
+    /// Whether a tunnel with these counts may try one more address.
+    fn has_room(&self, c: &Counters) -> bool {
+        let (live, connecting) = (c.live as usize, c.connecting as usize);
+        match self.attempts {
+            // Most addresses a tracker names never answer: a tunnel tries
+            // many at a time, and stops when it holds the peers it may.
+            Some(attempts) => self.cap.is_none_or(|cap| live < cap) && connecting < attempts,
+            None => self.cap.is_none_or(|cap| live + connecting < cap),
         }
     }
     pub fn add(&self, spec: TunnelSpec) -> anyhow::Result<TunnelId> {
@@ -130,11 +145,7 @@ impl TunnelPool {
             .filter_map(|t| {
                 let c = t.counters.lock();
                 let n = c.live as usize + c.connecting as usize;
-                if self.cap.is_some_and(|cap| n >= cap) {
-                    None
-                } else {
-                    Some((n, t.clone()))
-                }
+                self.has_room(&c).then(|| (n, t.clone()))
             })
             .min_by_key(|(n, t)| (*n, t.id))?
             .1;
@@ -186,13 +197,28 @@ impl std::ops::Deref for TunnelLease {
     }
 }
 impl TunnelLease {
-    pub fn connected(&mut self) {
-        if !self.live {
-            let mut c = self.tunnel.counters.lock();
-            c.connecting -= 1;
-            c.live += 1;
-            self.live = true;
+    /// The address answered. `false` when its tunnel already holds the
+    /// peers it may: the connection is one too many and is to be closed.
+    /// (Only where a tunnel tries more addresses than it may hold peers.)
+    #[must_use]
+    pub fn connected(&mut self) -> bool {
+        if self.live {
+            return true;
         }
+        let full = {
+            let mut c = self.tunnel.counters.lock();
+            let full = self.pool.attempts.is_some()
+                && self.pool.cap.is_some_and(|cap| c.live as usize >= cap);
+            if !full {
+                c.connecting -= 1;
+                c.live += 1;
+                self.live = true;
+            }
+            full
+        };
+        // A tunnel that has just filled up tries no more addresses, and one
+        // that turned a connection away has not changed: nobody is woken.
+        !full
     }
 }
 impl Tunnel {
@@ -226,7 +252,7 @@ impl Drop for TunnelLease {
 mod tests {
     use super::*;
     fn table(cap: Option<usize>) -> TunnelPool {
-        TunnelPool::new(cap)
+        TunnelPool::new(cap, None)
     }
     fn spec() -> TunnelSpec {
         TunnelSpec {
@@ -281,6 +307,52 @@ mod tests {
         assert_eq!(w.id, b);
         assert!(t.assign(addr(5)).is_none());
         assert_eq!((x.id, y.id, z.id), (a, b, a));
+    }
+    #[test]
+    fn a_tunnel_tries_more_addresses_than_it_may_hold_peers() {
+        // Most addresses a tracker names never answer. If each of them
+        // took one of a tunnel's few places while it was being tried, the
+        // few that do answer would wait behind them for many seconds.
+        let t = TunnelPool::new(Some(2), Some(5));
+        let a = t.add(spec()).unwrap();
+        let leases: Vec<_> = (1..=5).map(|n| t.assign(addr(n)).unwrap()).collect();
+        assert!(leases.iter().all(|l| l.id == a));
+        // Five are being tried: no sixth.
+        assert!(t.assign(addr(6)).is_none());
+        drop(leases);
+        assert!(t.assign(addr(6)).is_some());
+    }
+    #[test]
+    fn a_connection_made_when_its_tunnel_is_full_is_turned_away() {
+        let t = TunnelPool::new(Some(2), Some(5));
+        t.add(spec()).unwrap();
+        let mut leases: Vec<_> = (1..=3).map(|n| t.assign(addr(n)).unwrap()).collect();
+        assert!(leases[0].connected());
+        assert!(leases[1].connected());
+        // The third answers too, and the tunnel holds its two peers.
+        assert!(!leases[2].connected());
+        let stats = &t.stats()[0];
+        assert_eq!((stats.live_peers, stats.connecting_peers), (2, 1));
+        // A tunnel that holds all the peers it may tries no more addresses.
+        assert!(t.assign(addr(4)).is_none());
+        // One of its peers goes: there is room again, for an address that
+        // is tried now or for one that answers late.
+        leases.remove(0);
+        assert!(leases[1].connected());
+        assert!(t.assign(addr(4)).is_none());
+        leases.remove(0);
+        assert!(t.assign(addr(4)).is_some());
+    }
+    #[test]
+    fn attempts_are_spread_over_the_tunnels() {
+        let t = TunnelPool::new(Some(1), Some(3));
+        let a = t.add(spec()).unwrap();
+        let b = t.add(spec()).unwrap();
+        let leases: Vec<_> = (1..=6).map(|n| t.assign(addr(n)).unwrap()).collect();
+        let on_a = leases.iter().filter(|l| l.id == a).count();
+        let on_b = leases.iter().filter(|l| l.id == b).count();
+        assert_eq!((on_a, on_b), (3, 3));
+        assert!(t.assign(addr(7)).is_none());
     }
     #[test]
     fn removing_a_tunnel_frees_its_addresses() {
