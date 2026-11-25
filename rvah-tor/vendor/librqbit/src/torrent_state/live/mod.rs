@@ -238,7 +238,40 @@ impl TorrentStateLive {
                 return Ok(());
             }
         }
-        let _requests = self.shared.requests.write();
+        let requests = self.shared.requests.write();
+        self.set_urgent_locked(cfg, &requests)
+    }
+    /// The window and the schedule in one step, as far as any peer can
+    /// tell: no request is added while both change. Set one after the other,
+    /// a piece was in the window for a moment before it was in the schedule,
+    /// and a peer with nothing to do took it whole; those requests were
+    /// cancelled when the schedule caught up, and their answers thrown away.
+    pub(crate) fn set_piece_window_and_urgent(
+        &self,
+        ranges: &[Range<u32>],
+        cfg: crate::UrgentConfig,
+    ) -> anyhow::Result<()> {
+        let requests = self.shared.requests.write();
+        self.set_piece_window_locked(Some(ranges), &requests)?;
+        self.set_urgent_locked(cfg, &requests)
+    }
+    /// With `requests` held for writing: no peer adds a request meanwhile.
+    fn set_urgent_locked(
+        &self,
+        cfg: crate::UrgentConfig,
+        _requests: &parking_lot::RwLockWriteGuard<'_, ()>,
+    ) -> anyhow::Result<()> {
+        {
+            let mut urgent = self.shared.urgent.lock();
+            if urgent.same_plan(&cfg) {
+                let changed = urgent.set_urgency(cfg.urgency);
+                drop(urgent);
+                if changed {
+                    self.new_pieces_notify.notify_waiters();
+                }
+                return Ok(());
+            }
+        }
         let disk = self.shared.disk_writes.lock();
         let (cancel, whole) = {
             let mut g = self.lock_write("set_urgent");
@@ -254,7 +287,11 @@ impl TorrentStateLive {
             (cancel,whole)
         };
         drop(disk);
-        for (piece,peer) in whole {self.peers.with_live_mut(peer,"cancel_whole_for_urgent",|p|p.cancel_inflight_requests_for_piece(piece));}
+        let mut taken_back = 0;
+        for (piece,peer) in whole {
+            taken_back += self.peers.with_live_mut(peer,"cancel_whole_for_urgent",|p|p.cancel_inflight_requests_for_piece(piece)).unwrap_or(0);
+        }
+        if taken_back > 0 {self.shared.urgent.lock().record_taken_back(taken_back);}
         for (peer,key) in cancel {self.cancel_urgent_request(peer,key);}
         self.new_pieces_notify.notify_waiters();
         Ok(())
@@ -934,7 +971,15 @@ impl TorrentStateLive {
     /// Set (Some) or clear (None) the piece window. In-flight pieces it leaves out
     /// are released and their requests cancelled.
     pub(crate) fn set_piece_window(&self, ranges: Option<&[Range<u32>]>) -> anyhow::Result<()> {
-        let _requests = self.shared.requests.write();
+        let requests = self.shared.requests.write();
+        self.set_piece_window_locked(ranges, &requests)
+    }
+    /// With `requests` held for writing: no peer adds a request meanwhile.
+    fn set_piece_window_locked(
+        &self,
+        ranges: Option<&[Range<u32>]>,
+        _requests: &parking_lot::RwLockWriteGuard<'_, ()>,
+    ) -> anyhow::Result<()> {
         let mut disk = self.shared.disk_writes.lock();
         let released = {
             let mut g = self.lock_write("set_piece_window");
@@ -965,12 +1010,18 @@ impl TorrentStateLive {
             )?;
             disk.remove(&piece);
         }
-        let kept_urgent: HashSet<_> = {
+        let (scheduled, kept_urgent): (usize, HashSet<_>) = {
             let g=self.lock_read("urgent_window");
             let chunks=g.get_chunks()?;
-            self.shared.urgent.lock().ids().into_iter().filter(|id|self.lengths.validate_piece_index(*id).is_some_and(|p|chunks.is_in_window(p))).collect()
+            let ids=self.shared.urgent.lock().ids();
+            (ids.len(), ids.into_iter().filter(|id|self.lengths.validate_piece_index(*id).is_some_and(|p|chunks.is_in_window(p))).collect())
         };
-        let urgent_cancel = self.shared.urgent.lock().retain(|id|kept_urgent.contains(&id),std::time::Instant::now());
+        // The schedule is rebuilt only when the window drops some of it.
+        let urgent_cancel = if kept_urgent.len() == scheduled {
+            Vec::new()
+        } else {
+            self.shared.urgent.lock().retain(|id|kept_urgent.contains(&id),std::time::Instant::now())
+        };
         drop(disk);
         for (peer,key) in urgent_cancel {self.cancel_urgent_request(peer,key);}
         // With the state lock released: peer table first, then state (see the top).

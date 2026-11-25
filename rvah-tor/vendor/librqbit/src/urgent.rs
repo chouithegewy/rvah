@@ -153,6 +153,10 @@ pub struct UrgentStats {
     pub timed_out_blocks: u64,
     /// How many times the schedule was built anew.
     pub rebuilt: u64,
+    /// Requests for a piece that was being fetched whole, cancelled because
+    /// the piece came into the schedule. It stays at 0 when the window and
+    /// the schedule are set together.
+    pub taken_back_requests: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BlockKey {
@@ -413,6 +417,9 @@ impl Urgent {
     /// The index in `cfg.pieces` at which spare work begins.
     fn spare_from(&self) -> usize {
         self.cfg.pieces.len().saturating_sub(self.cfg.spare)
+    }
+    pub(crate) fn record_taken_back(&mut self, requests: usize) {
+        self.stats.taken_back_requests = self.stats.taken_back_requests.saturating_add(requests as u64);
     }
     pub(crate) fn record_cancelled_bytes(&mut self, bytes: u32) {
         self.stats.cancelled_bytes = self.stats.cancelled_bytes.saturating_add(u64::from(bytes));

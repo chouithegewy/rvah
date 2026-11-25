@@ -736,3 +736,130 @@ async fn the_same_schedule_again_is_not_rebuilt_and_only_the_urgency_is_taken() 
     client.stop().await;
     Ok(())
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_piece_that_comes_into_the_window_goes_straight_to_the_schedule() -> anyhow::Result<()> {
+    // As a player reads, the window and the schedule move forward together,
+    // a piece at a time. Between moves the four peers have nothing to do. A
+    // piece that was in the window for a moment before it was in the
+    // schedule was taken whole by one of them, and those requests were
+    // cancelled when the schedule caught up: answers thrown away, through
+    // Tor a steady tenth of a slow film.
+    let pieces = 192u32;
+    let source = tempfile::tempdir()?;
+    let data: Vec<u8> = (0..pieces as usize * 65536).map(|i| (i % 251) as u8).collect();
+    std::fs::write(source.path().join("data"), &data)?;
+    let torrent = create_torrent(
+        source.path(),
+        CreateTorrentOptions {
+            piece_length: Some(65536),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let seed = Session::new_with_opts(
+        source.path().into(),
+        SessionOptions {
+            dht: None,
+            listen: Some(crate::listen::ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            disable_local_service_discovery: true,
+            persistence: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    seed.add_torrent(
+        AddTorrent::from_bytes(torrent.as_bytes()?),
+        Some(AddTorrentOptions {
+            overwrite: true,
+            ..Default::default()
+        }),
+    )
+    .await?
+    .into_handle()
+    .unwrap()
+    .wait_until_completed()
+    .await?;
+    let gate = Arc::new(tokio::sync::Barrier::new(4));
+    let corrupted = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let tunnels = (0..4)
+        .map(|index| TunnelSpec {
+            peer_id: librqbit_core::hash_id::Id20::new([b'A' + index as u8; 20]),
+            connector: Arc::new(Proxy {
+                seed: seed.listen_addr().unwrap(),
+                index,
+                alter: Alter::Healthy,
+                gate: gate.clone(),
+                corrupted: corrupted.clone(),
+                requests: requests.clone(),
+                cancels: cancels.clone(),
+            }),
+            tracker_fetch: None,
+        })
+        .collect();
+    let target = tempfile::tempdir()?;
+    let client = Session::new_with_opts(
+        target.path().into(),
+        SessionOptions {
+            dht: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            persistence: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = client
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.as_bytes()?),
+            Some(AddTorrentOptions {
+                paused: true,
+                tunnels,
+                peers_per_tunnel: Some(1),
+                peer_limit: Some(4),
+                initial_peers: Some((1..=4).map(|p| (Ipv4Addr::LOCALHOST, p).into()).collect()),
+                keep_peers_when_window_complete: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    handle.wait_until_initialized().await?;
+    client.unpause(&handle).await?;
+    for first in 0..pieces {
+        let last = (first + 4).min(pieces);
+        #[allow(clippy::single_range_in_vec_init)]
+        handle.set_piece_window_and_urgent(
+            &[first..last],
+            UrgentConfig {
+                pieces: (first..last).collect(),
+                near: 2.min((last - first) as usize),
+                spare: 0,
+                urgency: Urgency::Calm,
+                min_tunnels: 4,
+                block_timeout: Duration::from_secs(5),
+            },
+        )?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while handle.have_pieces_in(first..first + 1).unwrap_or_default().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+    }
+    let stats = handle.urgent_stats();
+    assert_eq!(
+        (stats.taken_back_requests, stats.cancelled_bytes),
+        (0, 0),
+        "{stats:?}"
+    );
+    client.stop().await;
+    seed.stop().await;
+    Ok(())
+}

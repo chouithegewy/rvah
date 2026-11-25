@@ -358,7 +358,8 @@ impl LivePeerState {
         voided
     }
 
-    pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
+    /// Returns how many requests were cancelled.
+    pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) -> usize {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
         let before = self.inflight_requests.len();
@@ -379,6 +380,7 @@ impl LivePeerState {
         if self.inflight_requests.len() != before {
             self.request_slots_changed.notify_waiters();
         }
+        before - self.inflight_requests.len()
     }
 
     pub fn inflight_requests(&self) -> impl Iterator<Item = &InflightRequest> {

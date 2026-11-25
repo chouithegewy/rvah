@@ -249,6 +249,25 @@ impl ManagedTorrent {
             _ => bail!("set_urgent requires an initialized torrent"),
         }
     }
+    /// The window and the schedule in one step, as far as any peer can
+    /// tell. A piece that comes into both goes straight to the block
+    /// scheduler: it is never in the window alone, where a peer with nothing
+    /// to do would take it whole.
+    pub fn set_piece_window_and_urgent(
+        &self,
+        ranges: &[Range<u32>],
+        cfg: crate::UrgentConfig,
+    ) -> anyhow::Result<()> {
+        {
+            let g = self.locked.read();
+            if let ManagedTorrentState::Live(live) = &g.state {
+                return live.set_piece_window_and_urgent(ranges, cfg);
+            }
+        }
+        // Not live: nobody is asking for anything.
+        self.set_piece_window(ranges)?;
+        self.set_urgent(cfg)
+    }
     pub fn urgent_stats(&self) -> crate::UrgentStats { self.shared.urgent.lock().stats() }
     /// How short the scheduler was last told the stream is.
     pub fn urgency(&self) -> crate::Urgency {
