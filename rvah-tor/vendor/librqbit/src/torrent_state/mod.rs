@@ -859,8 +859,13 @@ impl ManagedTorrent {
     /// forgotten piece is a hole, and a hole reads as zeros. The read blocks;
     /// call it from a blocking thread. Works live and paused.
     pub fn read_piece(&self, index: u32) -> anyhow::Result<Vec<u8>> {
-        // `forget_pieces` takes this lock to write, so the piece cannot be
-        // forgotten while it is read.
+        // Live, no lock is held while the piece is read and hashed: every
+        // block's bookkeeping and every change of the schedule would wait
+        // behind it. The hash guards the read instead: a piece forgotten or
+        // rewritten meanwhile does not match and is refused.
+        if let Some(live) = self.live() {
+            return live.read_piece(index);
+        }
         let g = self.locked.read();
         match &g.state {
             ManagedTorrentState::Paused(p) => {

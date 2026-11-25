@@ -809,9 +809,10 @@ impl TorrentStateLive {
             .lengths
             .validate_piece_index(index)
             .context("the piece index is not in the torrent")?;
-        // Held for the read: forgetting a piece needs this lock to write.
-        let g = self.lock_read("read_piece");
-        anyhow::ensure!(g.get_chunks()?.is_piece_have(piece), "the piece is not held");
+        // Looked up under the lock, read without it: the hash check in the
+        // read refuses a piece that was forgotten or rewritten meanwhile.
+        let held = self.lock_read("read_piece").get_chunks()?.is_piece_have(piece);
+        anyhow::ensure!(held, "the piece is not held");
         self.file_ops().read_piece(piece)
     }
 
