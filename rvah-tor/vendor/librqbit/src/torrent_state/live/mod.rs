@@ -2136,7 +2136,10 @@ impl PeerHandler {
         // voids nothing: what is in flight then will be answered.
         if was_choked {
             let _requests = self.state.shared.requests.read();
-            self.state.peers.with_live_mut(self.addr, "unchoked", |live| live.void_inflight_requests());
+            self.state.peers.with_live_mut(self.addr, "unchoked", |live| {
+                let urgent = self.state.shared.urgent.lock();
+                live.void_inflight_requests(|piece| urgent.contains(piece.get()))
+            });
             self.state.shared.urgent.lock().unchoked(self.addr);
         }
         self.state.new_pieces_notify.notify_waiters();

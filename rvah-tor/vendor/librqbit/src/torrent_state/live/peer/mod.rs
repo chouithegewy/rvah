@@ -343,13 +343,21 @@ impl LivePeerState {
         }
     }
 
-    /// The peer serves us again after choking: what it was asked before is
-    /// gone on its side. A block that still turns up is tolerated, like one
-    /// that races a cancel.
-    pub fn void_inflight_requests(&mut self) -> usize {
-        let voided = self.inflight_requests.len();
+    /// The peer serves us again after choking: what it was asked before
+    /// should be gone on its side. Its requests for blocks of the schedule
+    /// (`scheduled` says which pieces those are) stop counting as work it
+    /// owes; the scheduler gives them out again, and still takes an answer
+    /// that comes after all. Requests for pieces fetched whole are left as
+    /// they are: a peer that did not drop them answers them, and voided,
+    /// those answers were thrown away and the pieces fetched again.
+    pub fn void_inflight_requests(
+        &mut self,
+        scheduled: impl Fn(ValidPieceIndex) -> bool,
+    ) -> usize {
+        let before = self.inflight_requests.len();
+        self.inflight_requests.retain(|req| !scheduled(req.piece_index));
+        let voided = before - self.inflight_requests.len();
         if voided > 0 {
-            self.inflight_requests.clear();
             self.late_cancelled_request_tolerance = self
                 .late_cancelled_request_tolerance
                 .saturating_add(u32::try_from(voided).unwrap_or(u32::MAX));

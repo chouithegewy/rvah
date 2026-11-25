@@ -30,6 +30,11 @@ enum Alter {
     /// fed holds a couple of seconds of requests; the first delivers this
     /// many blocks and then nothing more.
     SlowAndStopFirstAfter(usize),
+    /// The first tunnel's peer chokes us and at once serves us again, after
+    /// this many blocks, and goes on answering what it had been asked. Only
+    /// the first half of the pieces is scheduled; the rest is fetched whole,
+    /// as the pinned head and tail of a film are.
+    ChokeFlapFirstAfter(usize),
 }
 struct Outcome {
     stats: UrgentStats,
@@ -123,6 +128,13 @@ impl PeerConnector for Proxy {
                                 | Alter::SlowAndStopFirstAfter(blocks) => {
                                     if delivered >= blocks {
                                         continue;
+                                    }
+                                    delivered += 1;
+                                }
+                                Alter::ChokeFlapFirstAfter(blocks) => {
+                                    if delivered == blocks {
+                                        // choke, then unchoke
+                                        pw.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 1, 1]).await?;
                                     }
                                     delivered += 1;
                                 }
@@ -242,9 +254,13 @@ async fn download(
     handle.wait_until_initialized().await?;
     handle.set_piece_window(&[0..pieces])?;
     if urgent {
+        let scheduled = match alter {
+            Alter::ChokeFlapFirstAfter(_) => pieces / 2,
+            _ => pieces,
+        };
         handle.set_urgent(UrgentConfig {
-            pieces: (0..pieces).collect(),
-            near: pieces as usize,
+            pieces: (0..scheduled).collect(),
+            near: scheduled as usize,
             spare: 0,
             urgency,
             min_tunnels: 4,
@@ -878,5 +894,24 @@ async fn a_silent_tunnel_is_made_up_for_long_before_the_five_second_timeout() ->
         assert!(out.stats.raced_blocks > 0, "{urgency:?}");
         assert_eq!(out.stats.timed_out_blocks, 0, "{urgency:?}");
     }
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_chokes_and_serves_again_has_its_answers_kept() -> anyhow::Result<()> {
+    // Not every peer drops what it was asked when it chokes. This one chokes
+    // us, serves us again at once, and goes on answering. Its answers are
+    // to requests of two kinds: for blocks of the schedule, and for pieces
+    // fetched whole (as the pinned tail of a film is). Both are still
+    // wanted. Thrown away, the tail of a film was fetched twice at the
+    // start of one stream in three.
+    let out = download(
+        Alter::ChokeFlapFirstAfter(8),
+        Urgency::Calm,
+        true,
+        16,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert_eq!(out.stats.cancelled_bytes, 0, "{:?}", out.stats);
     Ok(())
 }
