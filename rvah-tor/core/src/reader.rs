@@ -15,6 +15,10 @@ pub(crate) struct Playback {
     pub active: AtomicBool,
     pub last_read: std::sync::Mutex<Instant>,
     pub changed: Notify,
+    /// How far ahead of real time the player has been served.
+    pub lead: std::sync::Mutex<crate::adapt::Lead>,
+    /// The stream's bitrate, for turning delivered bytes into seconds.
+    pub rate_bps: AtomicU64,
 }
 impl Default for Playback {
     fn default() -> Self {
@@ -26,6 +30,8 @@ impl Default for Playback {
             active: AtomicBool::new(false),
             last_read: std::sync::Mutex::new(Instant::now()),
             changed: Notify::new(),
+            lead: Default::default(),
+            rate_bps: AtomicU64::new(0),
         }
     }
 }
@@ -78,7 +84,17 @@ impl Reader {
         self.playback
             .position
             .store(inner.position(), Ordering::SeqCst);
-        *crate::engine::lock(&self.playback.last_read) = Instant::now();
+        let now = Instant::now();
+        *crate::engine::lock(&self.playback.last_read) = now;
+        if let Ok(delivered) = &result
+            && *delivered > 0
+        {
+            crate::engine::lock(&self.playback.lead).delivered(
+                now,
+                *delivered as u64,
+                self.playback.rate_bps.load(Ordering::Relaxed),
+            );
+        }
         drop(reading);
         drop(guard);
         result

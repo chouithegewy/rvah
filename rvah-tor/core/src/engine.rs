@@ -67,6 +67,9 @@ pub trait Transport: Send + Sync + 'static {
 /// stream is ready.
 const NEEDED_S: f32 = 10.0;
 
+/// The read-ahead the engine keeps, in seconds of playback.
+const READ_AHEAD_S: f32 = 30.0;
+
 /// The bitrate assumed when the runtime is not known: 8 Mbit/s.
 const DEFAULT_BITRATE_BPS: u64 = 8_000_000;
 
@@ -172,6 +175,8 @@ struct Stream {
     pool_start: u32,
     /// Peers to try beside those the trackers name; see `set_extra_peers`.
     extra_peers: Vec<std::net::SocketAddr>,
+    /// The read-ahead of the plan last applied, in seconds (an `f32`'s bits).
+    read_ahead_s: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -342,6 +347,7 @@ impl Engine {
                 }
             },
             extra_peers: lock(&self.extra_peers).clone(),
+            read_ahead_s: AtomicU32::new(0),
         });
         streams.insert(id.clone(), stream.clone());
         self.peers.watch(info_hash);
@@ -395,6 +401,9 @@ impl Engine {
             wasted_cancelled_bytes: 0,
             repeated_blocks: 0,
             timed_out_blocks: 0,
+            read_ahead_s: 0.0,
+            player_lead_s: 0.0,
+            urgency: "calm".into(),
             dead_reason: None,
         };
 
@@ -437,6 +446,15 @@ impl Engine {
                 status.wasted_cancelled_bytes = waste.cancelled_bytes;
                 status.repeated_blocks = waste.raced_blocks;
                 status.timed_out_blocks = waste.timed_out_blocks;
+                status.read_ahead_s = f32::from_bits(stream.read_ahead_s.load(Ordering::Relaxed));
+                status.player_lead_s = lock(&stream.playback.lead).seconds(Instant::now());
+                status.urgency =
+                    match window::urgency_for(status.buffered_s + status.player_lead_s) {
+                        librqbit::Urgency::Calm => "calm",
+                        librqbit::Urgency::Short => "short",
+                        librqbit::Urgency::Starving => "starving",
+                    }
+                    .into();
                 // A file shorter than the target is ready once it is all held.
                 if status.buffered_s >= NEEDED_S
                     || held
@@ -518,6 +536,12 @@ impl Engine {
         inner.seek(std::io::SeekFrom::Start(offset)).await?;
         stream.playback.position.store(offset, Ordering::SeqCst);
         *lock(&stream.playback.last_read) = Instant::now();
+        // A new reader, or a seek: nothing is known of the player's buffer.
+        lock(&stream.playback.lead).reset();
+        stream
+            .playback
+            .rate_bps
+            .store(chosen.bitrate_bps, Ordering::Relaxed);
         *guard = Some(inner);
         stream.playback.active.store(true, Ordering::SeqCst);
         drop(guard);
@@ -889,7 +913,16 @@ impl StreamTask {
             max: self.stream.pool_start,
         });
         // Metadata already opened the complete initial pool.
-        let _ = pool.tick(epoch, &[], 0.0, 30.0, 0, chosen.bitrate_bps, false);
+        let _ = pool.tick(
+            epoch,
+            &[],
+            0.0,
+            0.0,
+            READ_AHEAD_S,
+            0,
+            chosen.bitrate_bps,
+            false,
+        );
         let mut history: HashMap<u32, VecDeque<(Instant, u64)>> = HashMap::new();
         loop {
             ticker.tick().await;
@@ -958,14 +991,24 @@ impl StreamTask {
                 .cache
                 .cap()
                 .saturating_sub(self.stream.cache.outside(&self.stream.folder));
-            let target = window::plan(&chosen.layout, position, chosen.bitrate_bps, cap)
-                .map(|p| p.read_ahead_s.min(remaining))
-                .unwrap_or(30.0);
+            let target = window::plan(
+                &chosen.layout,
+                position,
+                chosen.bitrate_bps,
+                READ_AHEAD_S,
+                cap,
+            )
+            .map(|p| p.read_ahead_s.min(remaining))
+            .unwrap_or(READ_AHEAD_S);
+            // What the player has in hand: what is ready behind its read
+            // position, and what it already took beyond real time.
+            let player = buffered + lock(&self.stream.playback.lead).seconds(Instant::now());
             let ready = buffered >= NEEDED_S || buffered >= remaining;
             let actions = pool.tick(
                 now,
                 &samples,
                 buffered,
+                player,
                 target,
                 arrival_bps,
                 chosen.bitrate_bps,
@@ -1062,8 +1105,11 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .saturating_sub(stream.cache.outside(&stream.folder));
     let pos = stream.playback.position.load(Ordering::SeqCst);
     stream.low_storage.store(cap < 256 * MIB, Ordering::Relaxed);
-    let plan = window::plan(&chosen.layout, pos, chosen.bitrate_bps, cap)
+    let plan = window::plan(&chosen.layout, pos, chosen.bitrate_bps, READ_AHEAD_S, cap)
         .ok_or_else(|| anyhow::anyhow!("not enough free storage"))?;
+    stream
+        .read_ahead_s
+        .store(plan.read_ahead_s.to_bits(), Ordering::Relaxed);
     stream
         .low_storage
         .store(plan.low_storage || cap < 256 * MIB, Ordering::Relaxed);
@@ -1074,7 +1120,9 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .as_ref()
         .is_some_and(|(w, k, c)| *w == plan.window && *k == plan.keep_from_piece && *c == cap)
     {
-        chosen.handle.set_urgent(schedule(chosen, &plan, pos))?;
+        chosen
+            .handle
+            .set_urgent(schedule(stream, chosen, &plan, pos))?;
         return Ok(());
     }
     let mut narrowed = Vec::new();
@@ -1122,22 +1170,33 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         "cache reservation exceeds budget"
     );
     chosen.handle.set_piece_window(&plan.window)?;
-    chosen.handle.set_urgent(schedule(chosen, &plan, pos))?;
+    chosen
+        .handle
+        .set_urgent(schedule(stream, chosen, &plan, pos))?;
     *lock(&stream.applied) = Some((plan.window, plan.keep_from_piece, cap));
     Ok(())
 }
 
-/// What the engine's block scheduler is asked to fetch for this plan.
-fn schedule(chosen: &Chosen, plan: &window::Plan, pos: u64) -> librqbit::UrgentConfig {
-    let buffered = window::buffered_seconds(contiguous(chosen, pos), chosen.bitrate_bps);
+/// What the player has in hand, in seconds: what is ready behind its read
+/// position, and what it already took beyond real time.
+fn player_buffer_s(stream: &Stream, chosen: &Chosen, pos: u64) -> f32 {
+    window::buffered_seconds(contiguous(chosen, pos), chosen.bitrate_bps)
+        + lock(&stream.playback.lead).seconds(Instant::now())
+}
+
+/// What the engine's block scheduler is asked to fetch for this plan: the
+/// whole read-ahead in playback order, its first ten seconds as the near
+/// zone, and how short the player is.
+fn schedule(
+    stream: &Stream,
+    chosen: &Chosen,
+    plan: &window::Plan,
+    pos: u64,
+) -> librqbit::UrgentConfig {
     librqbit::UrgentConfig {
         pieces: plan.urgent.clone(),
-        near: plan.urgent.len(),
-        urgency: match window::copies_for(buffered) {
-            3 => librqbit::Urgency::Starving,
-            2 => librqbit::Urgency::Short,
-            _ => librqbit::Urgency::Calm,
-        },
+        near: plan.near,
+        urgency: window::urgency_for(player_buffer_s(stream, chosen, pos)),
         min_tunnels: 4,
         block_timeout: Duration::from_secs(5),
     }

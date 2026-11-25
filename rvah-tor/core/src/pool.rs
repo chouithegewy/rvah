@@ -108,6 +108,7 @@ impl Pool {
         now: Instant,
         tunnels: &[Sample],
         buffered_s: f32,
+        player_buffer_s: f32,
         read_ahead_target_s: f32,
         arrival_bps: u64,
         bitrate_bps: u64,
@@ -192,12 +193,19 @@ impl Pool {
         }
         let mut weak = Vec::new();
         let best = tunnels.iter().max_by_key(|s| s.bytes_10s).map(|s| s.id);
+        // Tunnels are compared only while the stream wants more than it
+        // gets. With a full read-ahead the scheduler hands the little there
+        // is to the fastest peers: a tunnel that got nothing was not asked.
+        let wanting = buffered_s < read_ahead_target_s * 0.9;
         for s in tunnels {
             let r = self.rated.get_mut(&s.id).expect("rated above");
             if now.duration_since(r.last_window) < Duration::from_secs(10) {
                 continue;
             }
             r.last_window = now;
+            if !wanting {
+                continue;
+            }
             r.history.push_back(s.bytes_10s);
             if r.history.len() > 3 {
                 r.history.pop_front();
@@ -273,8 +281,10 @@ impl Pool {
                 return self.eject(ids, now, false);
             }
         }
-        let behind = buffered_s < read_ahead_target_s / 2.0
-            || (buffered_s < read_ahead_target_s
+        // Behind is judged with what the player already holds: one that is
+        // filling its own buffer is not about to run dry.
+        let behind = player_buffer_s < read_ahead_target_s / 2.0
+            || (player_buffer_s < read_ahead_target_s
                 && u128::from(arrival_bps) * 2 < u128::from(bitrate_bps) * 3);
         if behind && !self.growth_stopped {
             let since = self.behind_since.get_or_insert(now);
@@ -331,11 +341,47 @@ mod tests {
             base + Duration::from_secs(t),
             s,
             buf,
+            buf,
             30.,
             rate,
             1_000_000,
             ready,
         )
+    }
+    #[test]
+    fn a_full_read_ahead_rates_nobody() {
+        let b = Instant::now();
+        let mut p = Pool::new(cfg(8, 8));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        // Every tunnel has delivered something; then one is given nothing,
+        // because the read-ahead is full and the fastest take what there is.
+        p.observe_totals(&(0..8).map(|id| (id, 1)).collect::<Vec<_>>());
+        let mut s = samples(8, 40., 1000);
+        s[0].bytes_10s = 0;
+        for t in 1..60 {
+            assert!(
+                !tick(&mut p, b, t, &s, 30., 2_000_000, true)
+                    .iter()
+                    .any(|a| matches!(a, Action::Eject(_))),
+                "a tunnel that was not asked was ejected at {t}"
+            );
+        }
+    }
+    #[test]
+    fn behind_is_judged_from_the_players_buffer() {
+        let b = Instant::now();
+        let mut p = Pool::new(cfg(4, 16));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        let s = samples(4, 30., 100);
+        // Two seconds are ready behind the read position, but the player
+        // already holds forty: nothing is behind.
+        for t in 1..40 {
+            let at = b + Duration::from_secs(t);
+            assert!(
+                p.tick(at, &s, 2., 40., 30., 1_000_000, 1_000_000, true)
+                    .is_empty()
+            );
+        }
     }
     #[test]
     fn opens_the_pool_and_uses_device_defaults() {

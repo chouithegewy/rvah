@@ -183,6 +183,15 @@ pub struct StreamStatus {
     /// Blocks asked for again because nothing came for the whole timeout.
     #[serde(default)]
     pub timed_out_blocks: u64,
+    /// The read-ahead the engine keeps, in seconds of playback.
+    #[serde(default)]
+    pub read_ahead_s: f32,
+    /// How far ahead of real time the player has been served (at most 30).
+    #[serde(default)]
+    pub player_lead_s: f32,
+    /// `calm`, `short` or `starving`: how close the player is to running dry.
+    #[serde(default)]
+    pub urgency: String,
     pub dead_reason: Option<DeadReason>,
 }
 
@@ -220,6 +229,9 @@ mod tests {
             wasted_cancelled_bytes: 0,
             repeated_blocks: 0,
             timed_out_blocks: 0,
+            read_ahead_s: 0.0,
+            player_lead_s: 0.0,
+            urgency: "calm".into(),
             dead_reason: None,
         }
     }
@@ -250,6 +262,9 @@ mod tests {
             "wasted_cancelled_bytes": 0,
             "repeated_blocks": 0,
             "timed_out_blocks": 0,
+            "read_ahead_s": 0.0,
+            "player_lead_s": 0.0,
+            "urgency": "calm",
             "dead_reason": null
         });
         let st = status();

@@ -1,7 +1,14 @@
 //! Playback window arithmetic; indices are absolute torrent pieces.
+use librqbit::Urgency;
 use std::ops::Range;
 
 pub const MIB: u64 = 1 << 20;
+/// The pieces covering this much playback from the read position are the
+/// scheduler's near zone.
+const NEAR_S: f32 = 10.0;
+/// What is kept behind the read position for rewinding, room permitting.
+const REWIND_S: f32 = 30.0;
+
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub file_offset: u64,
@@ -11,9 +18,16 @@ pub struct Layout {
 }
 #[derive(Debug, Clone)]
 pub struct Plan {
+    /// Everything the engine may fetch: the pinned head and tail, and the
+    /// read-ahead.
     pub window: Vec<Range<u32>>,
+    /// The read-ahead from the read position, in playback order: what the
+    /// block scheduler fetches.
     pub urgent: Vec<u32>,
+    /// How many leading pieces of `urgent` cover the next ten seconds.
+    pub near: usize,
     pub keep_from_piece: u32,
+    /// The budget cut the read-ahead short of its target.
     pub low_storage: bool,
     pub read_ahead_s: f32,
     pub rewind_s: f32,
@@ -36,13 +50,14 @@ pub fn buffered_seconds(contiguous_from_pos: u64, bitrate_bps: u64) -> f32 {
         (contiguous_from_pos as f64 * 8.0 / bitrate_bps as f64) as f32
     }
 }
-pub fn copies_for(buffered_s: f32) -> u8 {
-    if buffered_s < 4.0 {
-        3
-    } else if buffered_s < 10.0 {
-        2
+/// How close the player is to running dry, from the seconds it has in hand.
+pub fn urgency_for(buffer_s: f32) -> Urgency {
+    if buffer_s < 4.0 {
+        Urgency::Starving
+    } else if buffer_s < 10.0 {
+        Urgency::Short
     } else {
-        1
+        Urgency::Calm
     }
 }
 
@@ -88,51 +103,71 @@ fn cost(layout: &Layout, pins: &[Range<u32>], pos: u64, ahead: u64, rewind: u64)
         .map(|r| u64::from(r.end - r.start) * u64::from(layout.piece_len))
         .sum::<u64>()
 }
-/// Plans fetches, retaining rewind without fetching it. Whole pieces and the
-/// union of overlapping pins are charged before permitting any window.
-pub fn plan(layout: &Layout, play_pos: u64, bitrate_bps: u64, budget: u64) -> Option<Plan> {
+/// The largest value up to `most` that `fits`, or 0 when none does. `fits`
+/// must hold for every value below one it holds for.
+fn largest(most: u64, fits: impl Fn(u64) -> bool) -> u64 {
+    let (mut lo, mut hi) = (0, most);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+/// Plans fetches for a read-ahead of `target_s` seconds at `rate_bps`,
+/// retaining rewind without fetching it. Whole pieces and the union of
+/// overlapping pins are charged before permitting any window. When the
+/// budget is short, what is kept behind shrinks first, to nothing if need
+/// be; only then is the read-ahead cut.
+pub fn plan(
+    layout: &Layout,
+    play_pos: u64,
+    rate_bps: u64,
+    target_s: f32,
+    budget: u64,
+) -> Option<Plan> {
     if budget < 32 * MIB || layout.piece_len == 0 {
         return None;
     }
     let pos = play_pos.min(layout.file_len);
-    let rate = bitrate_bps.max(1);
-    let thirty = ((rate as u128 * 30) / 8).min(u64::MAX as u128) as u64;
-    let mut ahead = thirty.max(8 * MIB).min(layout.file_len.saturating_sub(pos));
-    let mut rewind = thirty.min(pos);
+    let rate = rate_bps.max(1);
+    // NaN and negative seconds count as none; the cast saturates.
+    let bytes_for = |seconds: f32| (rate as f64 / 8.0 * f64::from(seconds.max(0.0))) as u64;
+    let wanted = bytes_for(target_s)
+        .max(8 * MIB)
+        .min(layout.file_len.saturating_sub(pos));
     let available = budget.saturating_sub(16 * MIB);
     let pins = layout.pins();
-    let mut low = false;
-    if cost(layout, &pins, pos, ahead, rewind) > available {
+    let fits = |ahead: u64, rewind: u64| cost(layout, &pins, pos, ahead, rewind) <= available;
+
+    let mut ahead = wanted;
+    let mut rewind = bytes_for(REWIND_S).min(pos);
+    if !fits(ahead, rewind) {
+        rewind = largest(rewind, |rewind| fits(ahead, rewind));
+    }
+    if !fits(ahead, rewind) {
         rewind = 0;
-        low = true;
+        ahead = largest(ahead, |ahead| fits(ahead, 0));
     }
-    if cost(layout, &pins, pos, ahead, rewind) > available {
-        let (mut lo, mut hi) = (0, ahead);
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if cost(layout, &pins, pos, mid, rewind) <= available {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        ahead = lo;
-    }
-    if cost(layout, &pins, pos, ahead, rewind) > available {
+    if !fits(ahead, rewind) {
         return None;
     }
     let mut window = pins;
     window.push(layout.pieces(pos, pos.saturating_add(ahead)));
     let window = merge(window);
-    let ten = ((rate as u128 * 10) / 8).min(u64::MAX as u128) as u64;
-    let urgent = layout
-        .pieces(pos, pos.saturating_add(ten.min(ahead)))
-        .collect();
+    let urgent: Vec<u32> = layout.pieces(pos, pos.saturating_add(ahead)).collect();
+    let near = layout
+        .pieces(pos, pos.saturating_add(bytes_for(NEAR_S).min(ahead)))
+        .len();
     Some(Plan {
         window,
+        near: near.min(urgent.len()),
         urgent,
         keep_from_piece: layout.pieces(pos.saturating_sub(rewind), pos).start,
-        low_storage: low,
+        low_storage: ahead < wanted,
         read_ahead_s: buffered_seconds(ahead, rate),
         rewind_s: buffered_seconds(rewind, rate),
     })
@@ -141,6 +176,7 @@ pub fn plan(layout: &Layout, play_pos: u64, bitrate_bps: u64, budget: u64) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use librqbit::Urgency::{Calm, Short, Starving};
     fn layout() -> Layout {
         Layout {
             file_offset: 0,
@@ -161,26 +197,49 @@ mod tests {
         assert_eq!(bitrate_bps(1, None, None), 8_000_000);
     }
     #[test]
-    fn thirty_seconds_with_pins_and_urgency() {
-        let p = plan(&layout(), 1024 * MIB, 9_000_000, 256 * MIB).unwrap();
+    fn the_whole_read_ahead_is_scheduled_and_ten_seconds_are_near() {
+        let p = plan(&layout(), 1024 * MIB, 9_000_000, 30.0, 256 * MIB).unwrap();
         assert!(!p.low_storage);
         assert_eq!((p.read_ahead_s.round(), p.rewind_s.round()), (30.0, 30.0));
         assert_eq!(p.window, vec![0..1, 256..265, 1023..1024]);
-        assert_eq!(p.urgent, vec![256, 257, 258]);
+        assert_eq!(p.urgent, (256..265).collect::<Vec<_>>());
+        assert_eq!(p.near, 3);
         assert_eq!(p.keep_from_piece, 247);
     }
     #[test]
     fn low_bitrate_has_eight_mib_ahead() {
-        let p = plan(&layout(), 100 * MIB, 1_000_000, 256 * MIB).unwrap();
+        let p = plan(&layout(), 100 * MIB, 1_000_000, 30.0, 256 * MIB).unwrap();
         assert!(p.window.contains(&(25..27)));
     }
     #[test]
-    fn drops_rewind_before_ahead_and_refuses_under_floor() {
-        let p = plan(&layout(), 1024 * MIB, 9_000_000, 48 * MIB).unwrap();
+    fn what_is_kept_behind_shrinks_to_fit_before_the_read_ahead_does() {
+        // 40 Mbit/s: 30 s are 143 MiB, and twice that does not fit 256 MiB.
+        let p = plan(&layout(), 2048 * MIB, 40_000_000, 30.0, 256 * MIB).unwrap();
+        assert!(!p.low_storage);
+        assert_eq!(p.read_ahead_s.round(), 30.0);
+        assert!(p.rewind_s > 5.0 && p.rewind_s < 30.0, "{}", p.rewind_s);
+    }
+    #[test]
+    fn low_storage_only_when_the_read_ahead_is_cut() {
+        let p = plan(&layout(), 2048 * MIB, 80_000_000, 30.0, 256 * MIB).unwrap();
+        assert!(p.low_storage);
+        assert_eq!(p.rewind_s, 0.0);
+        assert!(p.read_ahead_s > 10.0 && p.read_ahead_s < 30.0);
+    }
+    #[test]
+    fn a_longer_target_asks_for_more_and_the_near_zone_stays_ten_seconds() {
+        let p = plan(&layout(), 1024 * MIB, 9_000_000, 60.0, 256 * MIB).unwrap();
+        assert_eq!(p.read_ahead_s.round(), 60.0);
+        assert_eq!(p.urgent.len(), 17);
+        assert_eq!(p.near, 3);
+    }
+    #[test]
+    fn a_small_budget_drops_what_is_behind_first_and_refuses_under_the_floor() {
+        let p = plan(&layout(), 1024 * MIB, 9_000_000, 30.0, 48 * MIB).unwrap();
         assert!(p.low_storage);
         assert_eq!(p.rewind_s, 0.0);
         assert!(p.read_ahead_s >= 10.0 && p.read_ahead_s < 30.0);
-        assert!(plan(&layout(), 0, 1, 31 * MIB).is_none());
+        assert!(plan(&layout(), 0, 1, 30.0, 31 * MIB).is_none());
     }
     #[test]
     fn clips_merges_and_handles_unaligned_file() {
@@ -190,15 +249,15 @@ mod tests {
             piece_len: MIB as u32,
             total_pieces: 13,
         };
-        let p = plan(&l, 11 * MIB, 8_000_000, 256 * MIB).unwrap();
+        let p = plan(&l, 11 * MIB, 8_000_000, 30.0, 256 * MIB).unwrap();
         assert_eq!(p.window, vec![0..5, 8..13]);
         assert!(p.urgent.iter().all(|i| *i < 13));
     }
     #[test]
-    fn rounded_ranges_fit_and_urgent_stays_inside() {
+    fn rounded_ranges_fit_and_the_scheduled_pieces_stay_inside() {
         for budget in 32..100 {
             for pos in [0, 123 * MIB + 1, 4096 * MIB - 1] {
-                let p = plan(&layout(), pos, 99_000_000, budget * MIB).unwrap();
+                let p = plan(&layout(), pos, 99_000_000, 30.0, budget * MIB).unwrap();
                 let fetched: u64 = p
                     .window
                     .iter()
@@ -210,25 +269,21 @@ mod tests {
                         .iter()
                         .all(|i| p.window.iter().any(|r| r.contains(i)))
                 );
+                assert!(p.near <= p.urgent.len());
             }
         }
     }
     #[test]
     fn zero_and_overflow_inputs_are_safe() {
-        assert!(
-            plan(
-                &Layout {
-                    file_offset: 0,
-                    file_len: 0,
-                    piece_len: 1,
-                    total_pieces: 0
-                },
-                0,
-                0,
-                32 * MIB
-            )
-            .is_some()
-        );
+        let empty = Layout {
+            file_offset: 0,
+            file_len: 0,
+            piece_len: 1,
+            total_pieces: 0,
+        };
+        assert!(plan(&empty, 0, 0, 30.0, 32 * MIB).is_some());
+        assert!(plan(&empty, 0, 0, f32::NAN, 32 * MIB).is_some());
+        assert!(plan(&layout(), 0, u64::MAX, f32::INFINITY, u64::MAX).is_some());
         assert!(
             plan(
                 &Layout {
@@ -239,6 +294,7 @@ mod tests {
                 },
                 0,
                 u64::MAX,
+                30.0,
                 u64::MAX
             )
             .is_none()
@@ -246,10 +302,10 @@ mod tests {
         assert!(bitrate_bps(u64::MAX, Some(1), None) > 0);
     }
     #[test]
-    fn copies_and_seconds() {
+    fn urgency_levels_and_seconds() {
         assert_eq!(
-            (copies_for(12.0), copies_for(9.9), copies_for(3.9)),
-            (1, 2, 3)
+            (urgency_for(3.9), urgency_for(9.9), urgency_for(10.0)),
+            (Starving, Short, Calm)
         );
         assert_eq!(buffered_seconds(10_000_000, 8_000_000), 10.0);
         assert_eq!(buffered_seconds(1, 0), 0.0);

@@ -705,3 +705,39 @@ async fn equally_slow_tunnels_reach_ready_without_relative_ejections() {
     assert_eq!(transport.created.load(Ordering::SeqCst), 8);
     engine.clear_cache().await;
 }
+
+#[tokio::test]
+async fn a_reader_that_fills_its_own_buffer_is_seen_as_calm() {
+    // 64 MiB said to last 512 s is about 1 Mbit/s. A player takes 8 MiB of
+    // it, a minute of video, as fast as it comes: it is far ahead of real
+    // time, so nothing is urgent, although little is ready behind its read
+    // position.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(512);
+    let id = engine.prepare(request).await.unwrap();
+    let ready = support::wait_for(
+        &engine,
+        &id,
+        |s| s.state != State::Starting,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(ready.state, State::Ready);
+    assert_eq!(ready.player_lead_s, 0.0);
+
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut taken = 0;
+    while taken < 8 << 20 {
+        taken += reader.read(&mut buffer).await.unwrap();
+    }
+    let status = engine.status(&id).unwrap();
+    assert!(status.player_lead_s > 20.0, "{}", status.player_lead_s);
+    assert_eq!(status.urgency, "calm");
+    assert!(status.read_ahead_s >= 30.0, "{}", status.read_ahead_s);
+    assert_eq!(status.wasted_race_bytes, 0);
+}

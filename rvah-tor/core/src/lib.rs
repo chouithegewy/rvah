@@ -3,6 +3,7 @@
 //! Nothing in this crate opens a network connection except through the Tor
 //! client in [`tor`]; names are never resolved locally.
 
+pub mod adapt;
 pub mod api;
 pub mod cache;
 pub mod engine;

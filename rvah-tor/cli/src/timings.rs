@@ -94,6 +94,9 @@ mod tests {
             wasted_cancelled_bytes: 0,
             repeated_blocks: 0,
             timed_out_blocks: 0,
+            read_ahead_s: 0.0,
+            player_lead_s: 0.0,
+            urgency: "calm".into(),
             dead_reason: None,
         }
     }
