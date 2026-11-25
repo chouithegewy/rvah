@@ -3,11 +3,13 @@
 //! Error messages never repeat a value from the command line: the info hash
 //! and the tracker URLs stay out of anything printed.
 
+use rvah_tor::dir_sink::Want;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: rvah-tor-cli start --state DIR --cache DIR --info-hash HEX \
-[--tracker URL]... [--runtime-s N] [--timeout-s N] [--pool N] [--play-s N] [--player-buffer-s N] [--peer ADDR]... [--audit-peers FILE]";
+[--tracker URL]... [--runtime-s N] [--timeout-s N] [--pool N] [--play-s N] [--player-buffer-s N] [--play-from-s N] \
+[--cache-dir DIR [--cache-want nothing|file|everything]] [--peer ADDR]... [--audit-peers FILE]";
 
 /// The default for `--timeout-s`.
 const DEFAULT_TIMEOUT_S: u64 = 180;
@@ -34,6 +36,13 @@ pub struct StartArgs {
     /// Where to write every peer address the transport was asked to dial,
     /// one a line, on the way out. For the leak audit; the file is private.
     pub audit_peers: Option<PathBuf>,
+    /// Where playback starts, in seconds into the film.
+    pub play_from_s: u64,
+    /// A folder that stands in for the person's own cache: every verified
+    /// piece is handed to it, and it is kept on exit.
+    pub cache_dir: Option<PathBuf>,
+    /// What that cache asks to have fetched beyond what is played.
+    pub cache_want: Want,
 }
 
 /// Parses the arguments after the program name.
@@ -56,6 +65,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
     let mut player_buffer_s = 0;
     let mut peers = Vec::new();
     let mut audit_peers = None;
+    let mut play_from_s = 0;
+    let mut cache_dir = None;
+    let mut cache_want = None;
     while let Some(flag) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match flag.as_str() {
@@ -96,6 +108,20 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
                     .map_err(|_| "--peer must be an address and a port, like 127.0.0.1:6881")?,
             ),
             "--audit-peers" => audit_peers = Some(PathBuf::from(value("--audit-peers")?)),
+            "--play-from-s" => {
+                play_from_s = value("--play-from-s")?
+                    .parse()
+                    .map_err(|_| "--play-from-s must be a nonnegative whole number of seconds")?;
+            }
+            "--cache-dir" => cache_dir = Some(PathBuf::from(value("--cache-dir")?)),
+            "--cache-want" => {
+                cache_want = Some(match value("--cache-want")?.as_str() {
+                    "nothing" => Want::Nothing,
+                    "file" => Want::PlayingFile,
+                    "everything" => Want::Everything,
+                    _ => return Err("--cache-want must be nothing, file or everything".into()),
+                });
+            }
             "--player-buffer-s" => {
                 player_buffer_s = value("--player-buffer-s")?.parse().map_err(
                     |_| "--player-buffer-s must be a nonnegative whole number of seconds",
@@ -112,6 +138,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
         }
     }
 
+    if cache_want.is_some() && cache_dir.is_none() {
+        return Err("--cache-want needs --cache-dir".into());
+    }
     Ok(StartArgs {
         state: state.ok_or("--state is required")?,
         cache: cache.ok_or("--cache is required")?,
@@ -124,6 +153,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
         player_buffer_s,
         peers,
         audit_peers,
+        play_from_s,
+        cache_dir,
+        cache_want: cache_want.unwrap_or(Want::PlayingFile),
     })
 }
 
@@ -266,5 +298,37 @@ mod tests {
         assert!(parse(full(&["--player-buffer-s", "-1"])).is_err());
         assert!(parse(full(&["--player-buffer-s", "long"])).is_err());
         assert!(parse(full(&["--player-buffer-s"])).is_err());
+    }
+    #[test]
+    fn a_folder_cache_is_optional_and_wants_the_playing_file_unless_told() {
+        let parsed = parse(full(&[])).unwrap();
+        assert_eq!(parsed.cache_dir, None);
+        let parsed = parse(full(&["--cache-dir", "kept"])).unwrap();
+        assert_eq!(parsed.cache_dir, Some(PathBuf::from("kept")));
+        assert_eq!(parsed.cache_want, Want::PlayingFile);
+        for (word, want) in [
+            ("nothing", Want::Nothing),
+            ("file", Want::PlayingFile),
+            ("everything", Want::Everything),
+        ] {
+            let parsed = parse(full(&["--cache-want", word, "--cache-dir", "kept"])).unwrap();
+            assert_eq!(parsed.cache_want, want);
+        }
+        let err = parse(full(&["--cache-dir", "kept", "--cache-want", "all-of-it"])).unwrap_err();
+        assert!(err.contains("--cache-want"), "{err}");
+        assert!(!err.contains("all-of-it"), "{err}");
+        // What a cache should want means nothing without a cache.
+        let err = parse(full(&["--cache-want", "everything"])).unwrap_err();
+        assert!(err.contains("--cache-dir"), "{err}");
+        assert!(parse(full(&["--cache-dir"])).is_err());
+    }
+    #[test]
+    fn playback_can_start_some_seconds_into_the_film() {
+        assert_eq!(parse(full(&[])).unwrap().play_from_s, 0);
+        let parsed = parse(full(&["--play-from-s", "367"])).unwrap();
+        assert_eq!(parsed.play_from_s, 367);
+        assert!(parse(full(&["--play-from-s", "-1"])).is_err());
+        assert!(parse(full(&["--play-from-s", "half"])).is_err());
+        assert!(parse(full(&["--play-from-s"])).is_err());
     }
 }

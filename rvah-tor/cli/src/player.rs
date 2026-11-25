@@ -1,6 +1,6 @@
 //! A player with its own buffer. It reads as fast as it can until it holds
 //! `buffer_s` seconds of video beyond its playback clock, then only as fast
-//! as it plays. Playback starts at the first byte and runs in real time
+//! as it plays. Playback starts at the byte it is given and runs in real time
 //! while anything is held; when the clock catches up with what was
 //! delivered it stops, and a stop of over a second is a stall.
 //!
@@ -117,17 +117,31 @@ impl Model {
     }
 }
 
-/// Plays `play_s` seconds through the model, reading from the engine.
+/// The byte at which `from_s` seconds into a film of `bitrate_bps` fall:
+/// where a player that starts there opens the stream. Never past the last
+/// byte of a file of `file_bytes`.
+pub fn start_offset(from_s: u64, bitrate_bps: u64, file_bytes: Option<u64>) -> u64 {
+    let offset =
+        (u128::from(from_s) * u128::from(bitrate_bps) / 8).min(u128::from(u64::MAX)) as u64;
+    match file_bytes {
+        Some(len) => offset.min(len.saturating_sub(1)),
+        None => offset,
+    }
+}
+
+/// Plays `play_s` seconds through the model, reading from the engine from
+/// the byte `from`.
 pub async fn play(
     engine: Arc<Engine>,
     id: StreamId,
     play_s: u64,
     buffer_s: f64,
     bitrate_bps: u64,
+    from: u64,
     stats: Shared,
 ) -> Result<(), ()> {
     let began = Instant::now();
-    let mut reader = engine.open(&id, 0).await.map_err(|_| ())?;
+    let mut reader = engine.open(&id, from).await.map_err(|_| ())?;
     let mut model = Model::new(buffer_s, bitrate_bps);
     let mut buffer = vec![0u8; 64 * 1024];
     let mut eof = false;
@@ -231,5 +245,15 @@ mod tests {
         m.next(t + Duration::from_secs(30));
         assert_eq!(m.played_s(t + Duration::from_secs(30)), 0.0);
         assert_eq!(m.stalls(), (0, 0.0));
+    }
+    #[test]
+    fn playback_starts_where_the_given_second_falls_at_the_films_bitrate() {
+        // 8 Mbit/s is a megabyte a second.
+        assert_eq!(start_offset(0, 8_000_000, Some(100_000_000)), 0);
+        assert_eq!(start_offset(30, 8_000_000, Some(100_000_000)), 30_000_000);
+        // Never past the end: the last byte at most.
+        assert_eq!(start_offset(500, 8_000_000, Some(100_000_000)), 99_999_999);
+        assert_eq!(start_offset(30, 8_000_000, None), 30_000_000);
+        assert_eq!(start_offset(30, 8_000_000, Some(0)), 0);
     }
 }

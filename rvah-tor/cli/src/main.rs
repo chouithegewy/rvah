@@ -73,6 +73,18 @@ async fn run(args: StartArgs) -> i32 {
     };
     engine.set_pool(args.pool);
     engine.set_extra_peers(args.peers.clone());
+    if let Some(dir) = &args.cache_dir {
+        match rvah_tor::dir_sink::DirSink::new(dir.clone(), args.cache_want) {
+            Ok(sink) => engine.set_cache_sink(Some(std::sync::Arc::new(sink))),
+            Err(e) => {
+                eprintln!(
+                    "rvah-tor-cli: could not open the cache folder: {}",
+                    e.kind()
+                );
+                return 1;
+            }
+        }
+    }
     let request = PrepareRequest {
         info_hash: args.info_hash.clone(),
         name: String::new(),
@@ -97,6 +109,8 @@ async fn run(args: StartArgs) -> i32 {
     // Lost races, cancelled requests, repeated blocks, timed-out blocks.
     let mut waste = (0u64, 0u64, 0u64, 0u64);
     let mut last_tunnels = 0u32;
+    // Handed to the cache, fetched for it alone, and pieces it missed.
+    let mut cache = (0u64, 0u64, 0u64);
 
     let (result, code) = loop {
         let now = Instant::now();
@@ -130,6 +144,11 @@ async fn run(args: StartArgs) -> i32 {
                 status.timed_out_blocks,
             );
             last_tunnels = status.tunnels;
+            cache = (
+                status.cache_handed_off_bytes,
+                status.cache_fill_bytes,
+                status.cache_missed_pieces,
+            );
         }
 
         if args.play_s > 0
@@ -141,6 +160,8 @@ async fn run(args: StartArgs) -> i32 {
                 .as_ref()
                 .and_then(|s| s.bitrate_bps)
                 .unwrap_or(8_000_000);
+            let file_bytes = status.as_ref().and_then(|s| s.file_bytes);
+            let from = player::start_offset(args.play_from_s, rate, file_bytes);
             player = Some(if args.player_buffer_s > 0 {
                 tokio::spawn(player::play(
                     engine.clone(),
@@ -148,6 +169,7 @@ async fn run(args: StartArgs) -> i32 {
                     args.play_s,
                     args.player_buffer_s as f64,
                     rate,
+                    from,
                     play_stats.clone(),
                 ))
             } else {
@@ -156,6 +178,7 @@ async fn run(args: StartArgs) -> i32 {
                     id,
                     args.play_s,
                     rate,
+                    from,
                     play_stats.clone(),
                 ))
             });
@@ -235,6 +258,10 @@ async fn run(args: StartArgs) -> i32 {
     final_line["player"] = json!({"buffer_s": stats.buffer_s, "played_s": tenths(stats.played_s)});
     final_line["cpu_s"] = json!(cpu_seconds().map(tenths));
     final_line["dialled_peers"] = json!(dialled.len());
+    if args.cache_dir.is_some() {
+        final_line["cache"] = json!({"handed_off_bytes": cache.0, "fill_bytes": cache.1,
+            "missed_pieces": cache.2});
+    }
     println!("{final_line}");
     code
 }

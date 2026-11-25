@@ -34,11 +34,13 @@ pub async fn play(
     id: StreamId,
     seconds: u64,
     bitrate_bps: u64,
+    from: u64,
     stats: Shared,
 ) -> Result<(), ()> {
     let began = Instant::now();
-    let mut reader = engine.open(&id, 0).await.map_err(|_| ())?;
-    let target = ((bitrate_bps as u128 * seconds as u128) / 8).min(reader.len() as u128) as u64;
+    let mut reader = engine.open(&id, from).await.map_err(|_| ())?;
+    let left = (reader.len() as u128).saturating_sub(u128::from(from));
+    let target = ((bitrate_bps as u128 * seconds as u128) / 8).min(left) as u64;
     let bytes_per_s = (bitrate_bps as f64 / 8.0).max(1.0);
     let mut consumed = 0u64;
     let mut buffer = vec![0u8; 64 * 1024];
