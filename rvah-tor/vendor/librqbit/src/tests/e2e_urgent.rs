@@ -229,6 +229,7 @@ async fn download(
         handle.set_urgent(UrgentConfig {
             pieces: (0..pieces).collect(),
             near: pieces as usize,
+            spare: 0,
             urgency,
             min_tunnels: 4,
             block_timeout,
@@ -274,6 +275,7 @@ async fn download(
         handle.set_urgent(UrgentConfig {
             pieces: Vec::new(),
             near: 0,
+            spare: 0,
             urgency,
             min_tunnels: 4,
             block_timeout,

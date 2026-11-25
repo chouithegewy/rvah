@@ -1018,7 +1018,7 @@ mod reclamation_tests {
 type BlockSizes=std::collections::BTreeMap<u32,Vec<u32>>;
 /// The block sizes of each scheduled piece, and which of the pieces are held already.
 fn validate_urgent(cfg:&crate::UrgentConfig,chunks:&ChunkTracker)->anyhow::Result<(BlockSizes,Vec<u32>)> {
-    anyhow::ensure!(cfg.near<=cfg.pieces.len(),"the near zone is longer than the scheduled pieces");
+    anyhow::ensure!(cfg.near.saturating_add(cfg.spare)<=cfg.pieces.len(),"the near zone and the spare work are longer than the scheduled pieces");
     anyhow::ensure!(cfg.min_tunnels>0 && !cfg.block_timeout.is_zero(),"urgent tunnel count and timeout must be positive");
     let mut sizes=std::collections::BTreeMap::new();
     let mut held=Vec::new();

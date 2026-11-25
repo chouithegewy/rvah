@@ -110,6 +110,10 @@ pub struct UrgentConfig {
     pub pieces: Vec<u32>,
     /// How many leading pieces are the near zone.
     pub near: usize,
+    /// How many trailing pieces are spare work, fetched for a cache and not
+    /// for the player: asked for last, only while the stream is calm, only of
+    /// peers with a short queue, repeated only when lost and never raced.
+    pub spare: usize,
     pub urgency: Urgency,
     /// A near-zone piece is shared across this many tunnels.
     pub min_tunnels: u8,
@@ -246,6 +250,7 @@ impl Default for Urgent {
             UrgentConfig {
                 pieces: Vec::new(),
                 near: 0,
+                spare: 0,
                 urgency: Urgency::Calm,
                 min_tunnels: 1,
                 block_timeout: Duration::from_secs(5),
@@ -328,6 +333,14 @@ impl Urgent {
     #[cfg(test)]
     pub fn near(&self) -> usize {
         self.cfg.near
+    }
+    #[cfg(test)]
+    pub fn spare(&self) -> usize {
+        self.cfg.spare
+    }
+    /// The index in `cfg.pieces` at which spare work begins.
+    fn spare_from(&self) -> usize {
+        self.cfg.pieces.len().saturating_sub(self.cfg.spare)
     }
     pub(crate) fn record_cancelled_bytes(&mut self, bytes: u32) {
         self.stats.cancelled_bytes = self.stats.cancelled_bytes.saturating_add(u64::from(bytes));
@@ -430,6 +443,13 @@ impl Urgent {
             .take(self.cfg.near)
             .filter(|p| keep(**p))
             .count();
+        let spare = self
+            .cfg
+            .pieces
+            .iter()
+            .skip(self.spare_from())
+            .filter(|p| keep(**p))
+            .count();
         let ids: Vec<_> = self
             .cfg
             .pieces
@@ -445,6 +465,7 @@ impl Urgent {
             UrgentConfig {
                 pieces: ids,
                 near,
+                spare,
                 ..self.cfg.clone()
             },
             sizes,
@@ -481,7 +502,7 @@ impl Urgent {
                 None => self.next_scan = Some(now + SCAN_EVERY),
             }
         }
-        if let Some(key) = self.take_first(peer, tunnel, &has, available, room.near, now) {
+        if let Some(key) = self.take_first(peer, tunnel, &has, available, &room, now) {
             return Some(key);
         }
         if self.cfg.urgency != Urgency::Calm
@@ -583,6 +604,7 @@ impl Urgent {
     ) -> Option<(u32, usize, bool)> {
         let timeout = self.cfg.block_timeout;
         let urgency = self.cfg.urgency;
+        let spare_from = self.spare_from();
         let mut first_missing = true;
         for (idx, &id) in self.cfg.pieces.iter().enumerate() {
             let near = idx < self.cfg.near;
@@ -629,7 +651,8 @@ impl Urgent {
                 let wanted = match (racing, near) {
                     (true, _) => old && b.attempts.len() < urgency.copies(),
                     (false, true) => late && b.attempts.len() < urgency.copies(),
-                    (false, false) => overdue && b.attempts.len() < 2,
+                    // Spare work is asked again only when it is lost.
+                    (false, false) => idx < spare_from && overdue && b.attempts.len() < 2,
                 };
                 if wanted {
                     return Some((id, block, false));
@@ -676,10 +699,11 @@ impl Urgent {
         tunnel: TunnelId,
         has: &impl Fn(u32) -> bool,
         available: usize,
-        near_room: bool,
+        room: &Room,
         now: Instant,
     ) -> Option<BlockKey> {
         let timeout = self.cfg.block_timeout;
+        let spare_from = self.spare_from();
         let spread = (self.cfg.min_tunnels as usize).min(available.max(1));
         let mut idx = self.first_open;
         while idx < self.cfg.pieces.len() {
@@ -688,6 +712,11 @@ impl Urgent {
             // A stream that is short works on the near zone alone: what it
             // has goes to the pieces the player needs next.
             if !near && self.cfg.urgency != Urgency::Calm {
+                break;
+            }
+            // Spare work goes only to a peer that keeps room for the player.
+            let spare = idx >= spare_from;
+            if spare && !room.quick {
                 break;
             }
             idx += 1;
@@ -707,7 +736,7 @@ impl Urgent {
                 }
                 continue;
             }
-            if (near && !near_room) || !has(id) {
+            if (near && !room.near) || !has(id) {
                 continue;
             }
             let age = p.started.map(|s| now.saturating_duration_since(s));
@@ -734,8 +763,13 @@ impl Urgent {
             p.blocks[block]
                 .attempts
                 .insert(peer, Attempt { tunnel, since: now });
-            let urgency = self.cfg.urgency;
-            self.budget = (self.budget + urgency.budget_share()).min(urgency.budget_cap().max(self.budget));
+            // Repeats are a share of what the player is asked for; spare
+            // work does not pay for them.
+            if !spare {
+                let urgency = self.cfg.urgency;
+                self.budget = (self.budget + urgency.budget_share())
+                    .min(urgency.budget_cap().max(self.budget));
+            }
             let key = BlockKey {
                 piece: id,
                 block: u32::try_from(block).expect("piece block index fits the protocol"),
@@ -879,6 +913,7 @@ mod tests {
         UrgentConfig {
             pieces: pieces.to_vec(),
             near,
+            spare: 0,
             urgency,
             min_tunnels,
             block_timeout: Duration::from_secs(5),
@@ -1325,11 +1360,106 @@ mod tests {
         assert_eq!(cancelled, vec![(peer(1), key)]);
         assert!(!u.knows(peer(1), key));
     }
+    /// `[7]` is the read-ahead and `[8, 9]` is spare work for the cache.
+    fn with_spare(urgency: Urgency, blocks: usize) -> Urgent {
+        let pieces = [7, 8, 9];
+        Urgent::new(
+            UrgentConfig {
+                spare: 2,
+                ..cfg(&pieces, 1, urgency, 1)
+            },
+            pieces.iter().map(|p| (*p, vec![16384; blocks])).collect(),
+        )
+    }
+    #[test]
+    fn spare_pieces_come_after_the_read_ahead_and_only_while_the_stream_is_calm() {
+        let t = Instant::now();
+        for (urgency, spare) in [(Calm, true), (Short, false), (Starving, false)] {
+            let mut u = with_spare(urgency, 4);
+            teach(&mut u, 1, 64 * MIB, t);
+            for inflight in 0..4 {
+                assert_eq!(ask(&mut u, 1, 0, inflight, t).unwrap().piece, 7);
+            }
+            assert_eq!(
+                ask(&mut u, 1, 0, 4, t).map(|b| b.piece),
+                spare.then_some(8),
+                "{urgency:?}"
+            );
+        }
+    }
+    #[test]
+    fn spare_pieces_are_given_only_to_a_peer_with_a_short_queue() {
+        let t = Instant::now();
+        let mut u = with_spare(Calm, 4);
+        // 16 KiB/s: with one request out, one more makes two seconds of
+        // queue. That is fine for the read-ahead, too long for spare work.
+        teach(&mut u, 1, 16384, t);
+        assert_eq!(ask(&mut u, 1, 0, 1, t).unwrap().piece, 7);
+        for _ in 0..3 {
+            ask(&mut u, 2, 1, 0, t).unwrap();
+        }
+        assert!(ask(&mut u, 1, 0, 1, t).is_none());
+        assert_eq!(ask(&mut u, 1, 0, 0, t).unwrap().piece, 8);
+    }
+    #[test]
+    fn spare_requests_are_repeated_only_when_lost_and_never_raced() {
+        let t = Instant::now();
+        let mut u = with_spare(Calm, 1);
+        teach(&mut u, 1, 64 * MIB, t);
+        teach(&mut u, 2, 64 * MIB, t);
+        for inflight in 0..3 {
+            ask(&mut u, 1, 0, inflight, t).unwrap();
+        }
+        assert!(matches!(
+            u.arrive(peer(1), BlockKey { piece: 7, block: 0 }, 16384, t),
+            Arrival::Keep(_)
+        ));
+        // Peer 1 still delivers other things: its spare requests are old
+        // after five seconds, but nobody races or repeats them.
+        for i in 1..=10 {
+            u.note_arrival(peer(1), 16384, 2, t + ms(500 * i));
+        }
+        assert!(ask(&mut u, 2, 1, 0, t + ms(5100)).is_none());
+        assert_eq!(u.stats().raced_blocks, 0);
+        // Silent for the whole timeout, they are lost and asked again.
+        assert_eq!(
+            ask(&mut u, 2, 1, 0, t + ms(10_200)),
+            Some(BlockKey { piece: 8, block: 0 })
+        );
+        assert_eq!(u.stats().timed_out_blocks, 1);
+    }
+    #[test]
+    fn spare_requests_do_not_pay_for_repeats() {
+        let t = Instant::now();
+        let pieces = [7, 8];
+        let mut u = Urgent::new(
+            UrgentConfig {
+                spare: 1,
+                ..cfg(&pieces, 1, Calm, 1)
+            },
+            pieces.iter().map(|p| (*p, vec![16384; 200])).collect(),
+        );
+        fast_peer_takes_all(&mut u, 400, t);
+        let later = t + ms(1100);
+        teach(&mut u, 2, 64 * MIB, later);
+        let mut repeats = 0;
+        while ask(&mut u, 2, 1, repeats, later).is_some() {
+            repeats += 1;
+        }
+        // 16 to start with and a tenth of the read-ahead's 200 requests;
+        // the 200 spare requests add nothing.
+        assert_eq!(repeats, 36);
+    }
     #[test]
     fn dropping_pieces_keeps_the_near_zone_on_the_pieces_that_stay() {
         let mut u = book(&[7, 8, 9], 2, Calm, 1, 4);
         u.retain(|p| p != 7, Instant::now());
         assert_eq!(u.ids(), vec![8, 9]);
         assert_eq!(u.near(), 1);
+        // And the spare pieces stay spare.
+        let mut u = with_spare(Calm, 4);
+        u.retain(|p| p != 8, Instant::now());
+        assert_eq!(u.ids(), vec![7, 9]);
+        assert_eq!((u.near(), u.spare()), (1, 1));
     }
 }
