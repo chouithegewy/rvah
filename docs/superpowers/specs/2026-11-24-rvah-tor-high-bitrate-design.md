@@ -1,6 +1,7 @@
 # rvah-tor: high-bitrate streaming on the tunnel pool
 
-Status: design, being built (2026-11-24). Second step for the companion
+Status: built and measured (2026-11-25); see
+`rvah-tor/docs/measurements/2026-11-high-bitrate.md`. Second step for the companion
 described in `2026-11-23-companion-tor-streaming-design.md`, which stays the
 reference for everything not changed here. The owner asked for this work in
 one line and then said to go ahead without a design conversation, so **every
@@ -97,11 +98,21 @@ reading the code and the measurements:
   file stay with the engine's whole-piece picker.
 - The pieces covering the next 10 s are the **near zone**; the rest of the
   read-ahead is the **far zone**.
-- **Focus** (owner, 2026-11-23). A stream that is short or starving works on
-  the near zone alone: nothing of the far zone is asked for until the stream
-  is calm again. A first trial without this spread a 37 Mbit/s start over
-  the whole read-ahead: 50 Mbit/s arrived, a third of it at the front, and
-  the stream took 54 s to be ready instead of about 30.
+- **Focus** (owner, 2026-11-23). The near zone comes first. A stream that is
+  starving works on it alone: nothing of the far zone is asked for. A first
+  trial without this spread a 37 Mbit/s start over the whole read-ahead:
+  50 Mbit/s arrived, a third of it at the front, and the stream took 54 s to
+  be ready instead of about 30.
+- A stream that is short goes on past the near zone only with what a peer
+  has to spare (a queue under 1.5 s). *(Changed 2026-11-25; the owner's rule
+  had it work on the near zone alone, like a starving one.)* Ten seconds are
+  the near zone and ten seconds are where short ends, so a short stream that
+  asked for nothing else could never hold more than ten seconds: with a
+  reader that keeps no buffer of its own, one measured stream stayed short
+  for its whole two minutes with capacity to spare, racing ten blocks a
+  second (24 % of what it played was thrown away). Where capacity is scarce,
+  as in the 37 Mbit/s start, the near zone is never all asked for and
+  nothing changes.
 - Nothing "becomes urgent" any more, so nothing is discarded on the way.
 
 ### Each peer gets what it can deliver soon
@@ -132,9 +143,9 @@ reading the code and the measurements:
   others get a quarter of a second to join in; after that the fastest take
   what is left. (Waiting the full 5 s, as before, forced a slow tunnel into
   every piece: a test with one tunnel at 64 KiB/s took 6.6 s for 16 MiB.)
-- A peer that chokes us drops what it was asked for. Its blocks go back to
-  the others at once and stop counting as work it owes. The engine used to
-  leave them to time out.
+- A peer that chokes us is asked for nothing more, and what it was asked
+  counts as lost after a second (below). The engine used to leave it all to
+  time out.
 
 ### Late blocks are asked again; nothing is duplicated up front
 
@@ -159,6 +170,26 @@ reading the code and the measurements:
 - A block whose requests are lost is asked again on another tunnel at
   once, and on the tunnel it was lost on when the others have left it lying
   for a second (their peers may not have the piece).
+- At most 64 lost requests a second are given up for nothing; beyond that a
+  lost request is asked again like a late one, from the budget. All of a
+  device's circuits go through the same few guards and can stall together:
+  in one measured run 803 blocks were given up at once, asked again of
+  peers that were just as stalled, and both copies arrived when the stall
+  ended.
+- A request that is lost is not a copy on its way: it does not count
+  toward the 2 or 3.
+- A peer that chokes us should drop what it was asked; after a second its
+  requests count as lost. Many peers do not drop anything: they choke,
+  serve again a moment later, and go on answering. So when a peer serves us
+  again, what it was asked before stays asked of it, and counted as work it
+  owes, for two seconds. What is unanswered then is given up, cancelled at
+  the peer, and free to be asked for again; an answer that comes even later
+  is kept if its block is still missing. Requests for pieces fetched whole
+  (the pinned head and tail) are never touched by a choke. *(The first
+  version voided everything at the unchoke and handed the blocks out again
+  at once, to the same peer first: each came in twice. One slow film threw
+  away 6.9 MiB in eight seconds that way, and the tail of a film was fetched
+  twice at the start of about one stream in three.)*
 - **Racing, when nothing is left to ask for.** A stream that is short has
   the near zone to itself. Once every block of it has been asked for, a
   peer with room races requests that are merely old, whether or not their
@@ -190,6 +221,12 @@ reading the code and the measurements:
 - A player's every read hands the engine its schedule again. While the
   read position stays inside one piece nothing in it has changed: it is not
   rebuilt and nobody is woken, unless how short the stream is has changed.
+- When the window moves, the window and the schedule change in one step. Set
+  one after the other, the piece that came into the window was for a moment
+  not yet in the schedule; a peer with nothing to do took it whole, and
+  those requests were cancelled when the schedule caught up. Through Tor
+  that was a steady trickle of answers thrown away, most of a slow film's
+  waste, before this work and after its first version.
 - Late blocks are looked for at most every 50 ms when the last look found
   none for anyone. A look that found some, but none the peer that asked
   could take, holds back only that peer.
@@ -223,9 +260,17 @@ reading the code and the measurements:
 - It is sized in bytes from the larger of the average bitrate and what the
   player really reads: the typical (median) ten seconds of the last minute,
   counting spans in which the player read in every second and had to wait
-  for the engine in at most two of them. A film with no known runtime no
-  longer gets a window for 8 Mbit/s once it is playing: it is sized by what
-  the player reads.
+  for the engine in at most two of them. It takes 24 seconds of such reading
+  before a rate is believed, and with a known runtime it counts for three
+  times the average at most: ten or fifteen seconds of a player filling its
+  own buffer are not the film. A film with no known runtime no longer gets
+  a window for 8 Mbit/s once it is playing: it is sized by what the player
+  reads.
+- What the read-ahead already reaches is not given back while the reader is
+  inside it. When the estimate of the bitrate falls, or the target shrinks,
+  its far end waits; planned afresh it ended sooner, and what had been
+  asked for beyond that was cancelled and thrown away as it arrived, up to
+  ten megabytes at a time.
 - What is kept behind the player shrinks smoothly to fit the budget instead
   of all at once. "Low storage" is shown only when the budget cuts into the
   thirty seconds every stream starts with, or is under 256 MiB; a budget
@@ -323,7 +368,9 @@ so it is offered, not done.
   lateness multiples and floors, 2 and 3 copies, the 10/25/50 % budget, the
   30 s lead cap, 4 s and 10 s levels, 30 to 120 s read-ahead, the dip and
   calm rules, two seconds of memory for a peer's speed, one second before a
-  lost block goes back to its own tunnel.
+  lost block goes back to its own tunnel, 64 lost requests a second, 24
+  seconds of reading for a rate and three times the average at most.
+- Softening focus for a stream that is short (above).
 - The budget is not lifted for a dead tunnel: what it held beyond 64, 128
   or 256 blocks waits for budget or for the 5 s rule. It is what bounds the
   waste when a stalled circuit comes back.
@@ -337,11 +384,53 @@ was being fed, that the scheduler was not told how short the player was
 while a read waited, that the lead was counted at an assumed bitrate, that a
 burst inflated a peer's speed, that a peer that never delivers was handed
 the first blocks again, and that the audit could pass a run that never
-played. The rules above are the corrected ones; each correction has a test
-that failed before it.
+played. Reading the measurements second by second then showed where the
+remaining waste came from: the window and the schedule set in two steps, a
+read-ahead given back when an estimate fell, a short stream that could not
+get past ten seconds, and everything given up at once when all circuits
+stalled together. A second review caught one correction that was wrong (a
+clock that ran only while the swarm was heard from, which could stand
+still); it was withdrawn. The rules above are the corrected ones; each
+correction has a test that failed before it.
 
 ## Open
 
+- **A peer's speed is measured over the round trip.** Speed is bytes over
+  the time requests were outstanding. For a peer that is asked little and
+  sits a second or more away, that is the round trip, not what the circuit
+  carries: asked two blocks, it shows two blocks per round trip, and is
+  then asked for what that speed delivers in 3 s (1.5 s for the near zone
+  of a starving stream). Under about a second the queue still doubles or
+  better with every round trip. At 1.5 s a starving stream never asks such
+  a peer for more than two blocks at a time: in a local test with one peer
+  1.5 s away and nothing fetched whole, the stream took 32 KiB every 1.5 s
+  for the 30 s the test waited. At the start of a stream the pinned
+  pieces, fetched whole, show every peer's real speed, which hides this
+  there. The round trip of the circuits was not measured in this work, so
+  it is not known how often it bites: where circuits are a second or more
+  away, it keeps a stream that has fallen behind from catching up. The
+  repair is a speed measured over the time a peer was actually sending,
+  with the round trip kept as a second number that the lateness rules add
+  to what they allow. That changes what every one of those rules is
+  measured against, so it was not done at the end of this work.
+- **The pinned head and tail are still fetched whole**, by the engine's own
+  logic, in which a peer may take a piece over from a slower one; the
+  answers to the cancelled requests still arrive and are thrown away. It
+  is the one source of waste left outside the scheduler. A probe of eight
+  starts found all cancelled work to be this (19 pieces taken over, one of
+  them seven times in 29 s, 4 MiB thrown away in all), and one measured
+  run in twenty threw away 9.2 MiB in its first 24 s. Giving the pinned
+  pieces to the block scheduler removes it, and was tried: it also removes
+  what shows the peers' speed at the start (the point above), so the two
+  have to be done together.
+- **What the pool cannot rotate away.** All circuits of a pool leave
+  through the same guard relay (Tor's default), and the pool replaces a
+  tunnel only when it is weak next to the others. When everything is slow
+  together there is nothing to rotate to. At 37 Mbit/s some runs on the
+  same build had what they needed from the first second and three in a row
+  did not (see the measurements); what separated them was not found.
+  Whether a pool should spread over more than one guard is a question of
+  anonymity as much as of speed, and is the owner's.
 - **Where the Shield's CPU goes.** About one core per 10 Mbit/s is the
   ceiling on what it can play through Tor. A profile on the device would say
   whether that is Tor's cell encryption, TLS, hashing or copying, and

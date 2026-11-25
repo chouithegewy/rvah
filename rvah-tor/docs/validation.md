@@ -104,3 +104,106 @@ sees this machine's interface: it cannot show what a peer on the internet
 sees, which would take a listener on a public host that records where
 connections come from. On the Shield there is still no packet capture; the
 trap peer has not been run there yet.
+
+
+## High bitrate and cache duty, 2026-11-25
+
+Built on top of the above: one block scheduler for the read-ahead
+(`vendor/librqbit/src/urgent.rs`), urgency judged from the player's side, a
+read-ahead sized from what the player reads, a player model and playback
+from the middle in the CLI, and cache duty with a folder as the cache. The
+designs are `2026-11-24-rvah-tor-high-bitrate-design.md` and
+`2026-11-24-rvah-tor-cache-duty-design.md`. The Android app was not changed
+or rebuilt, and nothing was installed on a device.
+
+Checks on the final commit of this work (`e671d78` and the documents after
+it):
+
+| Check | Result |
+|---|---|
+| Vendored engine unit and loopback tests | 157 passed, 6 ignored; four consecutive passes |
+| Core unit tests | 145 passed |
+| Core integration: local swarm | 33 passed |
+| Core integration: cache duty | 6 passed |
+| Core integration: no sockets outside the transport | 3 passed |
+| Core integration: trap peer | 1 passed |
+| CLI tests | 23 passed |
+| UniFFI tests | 6 passed |
+| Live Tor tests in default test run | 2 ignored |
+| Clippy with warnings denied; companion rustfmt | Passed |
+| Python network-auditor tests | 28 passed |
+| Android native targets | armv7 and arm64 release builds of the CLI and the library passed; nothing was installed |
+
+Changes of behaviour were made test first, each with a test seen to fail
+before it. Three small ones have no test of their own: how long a lock is
+held while a piece is read back, which plan the cache's room is reckoned
+with, and the companion's side of setting the window and the schedule in
+one call (the engine's test covers that one). Two reviews with fresh eyes
+were run, one after the scheduler and one after cache duty; what they
+graded Critical or Important was fixed, each with a failing test first, and
+one correction of the first fix pass was withdrawn after the second review
+showed it wrong.
+
+Measured through Tor on this desktop, pool of 8 (see
+[high bitrate](measurements/2026-11-high-bitrate.md) and
+[cache duty](measurements/2026-11-cache-duty.md)):
+
+- 15 of 15 runs at the films' own bitrate and at three times it played
+  120 s without a stall, and 19 of 20 runs were ready within 60 s.
+- In those runs what is thrown away fell from 17–139 % of the video to
+  0–16 %, and CPU per run to about half for the larger film read by the
+  player model.
+- The gate "duplicates under 15 %" was missed by one run in twelve
+  (15.5 %).
+- At six times the larger film's bitrate (37 Mbit/s, not a gate) two of
+  five runs stalled in the pass; in a paired comparison afterwards none of
+  nine did.
+- Handing every piece to a cache cost nothing measurable; fetching for the
+  cache brought 174 to 266 MiB in two minutes beside playback.
+
+Peer audit on the final build, with the smaller film (about 1.2 Mbit/s),
+90 s played through the player model, the desktop's default pool of 16:
+
+```
+{"result": "PASS", "scope": "host CLI", "socket_samples": 184, "relay_endpoints": 5, "bootstrap_fallback_endpoints": 3, "audited_connect_endpoints": 7, "attributed_packets": 11202, "ready_observed": true, "udp_sockets": 0, "peers_dialled": 485, "trap_peers": 4, "trap_hits": 0, "packets_checked_against_peers": 32503, "capture_drops": 0, "local_name_lookups": 0, "last_result": "played", "tunnels_ejected": 11, "addresses": "masked"}
+```
+
+485 swarm peers were dialled through Tor, and none of the 32,503 packets on
+the interface went to or came from any of them. The four trap peers
+(loopback and this machine's private addresses, IPv4 and IPv6) were each
+tried through the transport and received nothing. The capture dropped no
+packet, no name was looked up locally, the companion played what it was
+asked to, and 11 tunnels were ejected and replaced during the run.
+
+Negative control, same build:
+
+```
+{"result": "PASS", "scope": "negative control", "detail": "the planted packet to a peer address was caught"}
+```
+
+Limits and what is left open:
+
+- **Nothing here ran on the Shield.** It was asleep throughout and is
+  never woken for a test. CPU is its limit; that CPU per megabit halved on
+  the desktop is a reason to expect more of it, not a measurement.
+- One machine, two films with one swarm each, three to five runs a row:
+  ranges, not distributions. No real player decoded anything; the player
+  model reads like one.
+- The sender to a cache server, Veilid, the server itself, and the channel
+  from the Android app do not exist. Cache duty was measured with a folder.
+- The audit's trap peer has not been run on a device, and no listener on a
+  public host has recorded where connections come from.
+- Open in the design: a peer's speed is measured over the round trip; the
+  pinned head and tail are fetched outside the scheduler; a pool cannot
+  rotate away circuits that are slow together.
+- Smaller things known and not done: the pool's shrink picks by the last
+  10 s of bytes, which mean little when the read-ahead is full; the
+  read-ahead can see a false dip when the measured rate jumps, when a
+  player gulps, and at the end of a film; the last reading-rate measurement
+  never expires and the lead is not rescaled when the rate changes; a
+  successful `nscd` connection is treated as benign by the audit's name
+  check; `Engine::open` assumes clients open only after "ready"; the CLI's
+  `player` object lacks the stall fields (they are under `playback`); no
+  test has several peers on one tunnel, a paced player with a cache slower
+  than the film and fill on, or a cache that hangs, and a budget that
+  shrinks with pieces staged is tested in the planner only.

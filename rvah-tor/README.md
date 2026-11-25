@@ -10,8 +10,8 @@ This directory is an independent Cargo workspace.
 
 | Directory | Purpose |
 |---|---|
-| `core/` | Tor transport, isolated tunnel pool, file selection, reader and cache |
-| `cli/` | Native startup and paced-reader measurements |
+| `core/` | Tor transport, isolated tunnel pool, file selection, reader, cache and cache duty |
+| `cli/` | Native startup, paced-reader and player-model measurements |
 | `ffi/` | UniFFI interface and Kotlin generator |
 | `android/` | Foreground service, signature-protected provider and TV screen |
 | `vendor/` | Engine patch series; see [UPSTREAM.md](vendor/UPSTREAM.md) |
@@ -28,6 +28,28 @@ storage. A moving read-ahead and retained rewind share that budget with pinned
 file headers/tail and a reserve. Linux/Android release evicted data with sparse
 file hole punching. Status reports allocated disk bytes, the cap, the pool,
 ejections, duplicate traffic and low-storage warnings.
+
+The read-ahead is fetched block by block in playback order by one scheduler
+(`vendor/librqbit/src/urgent.rs`). Each peer is asked for what it can deliver
+within a few seconds at its measured speed; a block is asked for again, on
+another tunnel, only when its request is late, and within a budget. How short
+the stream is (calm, short, starving) is judged from the player's side: what
+is ready behind its read position plus what it has already taken beyond real
+time. The design and its numbers are in
+`docs/superpowers/specs/2026-11-24-rvah-tor-high-bitrate-design.md` at the
+top of the repository; measurements are in
+[docs/measurements](docs/measurements).
+
+**Cache duty.** With a cache attached (`Engine::set_cache_sink`), every
+verified piece is handed to it before it is deleted, what was played first,
+and capacity that playback leaves over fetches what this session will not
+play (what lies before the place playback started from). Fetching for the
+cache starts only in a stream that is calm with a full read-ahead, takes
+32 MiB of the cache budget at most, and stops while the cache is not
+keeping up with the film. Without a cache nothing changes.
+`core/src/dir_sink.rs` is a cache that is a folder, for tests and
+measurements; the sender to the person's own cache server will implement
+the same `CacheSink` trait.
 
 ## Build and verify
 
@@ -60,9 +82,18 @@ target/release/rvah-tor-cli start --state /tmp/rvah-tor-state \
   --pool 8 --play-s 120 --timeout-s 180
 ```
 
+`--player-buffer-s 50` reads like a real player: as fast as it is served until
+it holds 50 s of video of its own, then at playback speed, counting a stall
+when its clock catches up with what it was given. `--play-from-s N` starts N
+seconds into the film. `--cache-dir DIR` attaches a folder cache, and
+`--cache-want nothing|file|everything` says what it asks for beyond what is
+played. A runtime shorter than the film's real one plays it faster, which
+stands in for a higher bitrate.
+
 Hashes are runtime input. Keep raw CLI status logs private because they include
 selected file names. Measurement summaries omit hashes and network addresses.
-Use [measure-start.sh](scripts/measure-start.sh) for repeated cold/warm starts.
+Use [measure-start.sh](scripts/measure-start.sh) for repeated cold/warm starts
+(`-B` for the player model, `-f` to start mid-film, `-c` for a folder cache).
 
 ## Android and Shield
 
@@ -109,11 +140,13 @@ companion may connect; it does not say that the swarm's peers were left
 alone. The host audit therefore plays the film through the tunnel pool
 (90 s by default, with the player model) and checks four more things:
 
-- *Trap peers.* The auditor listens, on TCP and UDP, on this machine's
-  loopback and LAN addresses, which Tor cannot reach, and gives them to the
+- *Trap peers.* The auditor listens, on TCP and UDP, on addresses of this
+  machine that Tor cannot reach (loopback, and the capture interface's
+  private IPv4 and unique-local IPv6 addresses), and gives them to the
   companion as peers (`--peer`). The companion must have tried them through
   its transport, and nothing may arrive. Each run first proves that the trap
-  sees a direct connection.
+  sees a direct connection. A public address is never a trap: an exit could
+  reach it. Not being able to list the interface's addresses fails the audit.
 - *The real peers on the wire.* The companion writes every address its
   transport was asked to dial to a private file (`--audit-peers`). No packet
   of the whole capture, in either direction and from any program on this
@@ -125,6 +158,12 @@ alone. The host audit therefore plays the film through the tunnel pool
 - *The negative control* (`--plant-leak`): the auditor itself sends one
   datagram to an address in the range reserved for documentation and names
   that address to the companion as a peer. The audit must catch it.
+
+A run is evidence only if the companion played the film for the time asked:
+one that died, timed out or was stopped before that fails the audit (give it
+a longer `--duration`). The packet checks cover the capture interface and fail
+if the capture dropped packets; the connect calls are traced on every
+interface. The result reports how many tunnels were ejected during the run.
 
 The offline test `core/tests/peer_trap.rs` does the same against the engine
 alone: a trap peer and trap trackers beside a real local seeder, and a
