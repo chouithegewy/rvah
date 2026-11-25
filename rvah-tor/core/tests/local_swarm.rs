@@ -818,3 +818,67 @@ async fn a_stream_read_to_its_end_stays_ready_and_calm() {
     assert_eq!(status.state, State::Ready);
     assert_eq!(status.urgency, "calm");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_read_still_tells_the_scheduler_how_short_the_player_is() {
+    // 64 MiB said to last 64 s: a megabyte of video a second. Every
+    // connection goes silent once 16 MiB have come through. The player takes
+    // what there is as fast as it comes, a good ten seconds in hand, and its
+    // next read waits.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::LoopbackTransport::cut_after(swarm.seeder_addr(), 16 << 20);
+    let engine = Engine::new(transport.clone(), swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(64);
+    let id = engine.prepare(request).await.unwrap();
+    let ready = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(ready.state, State::Ready);
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let reading = tokio::spawn(async move {
+        let mut buffer = vec![0u8; 64 * 1024];
+        while matches!(reader.read(&mut buffer).await, Ok(n) if n > 0) {}
+    });
+    // The read that waits holds the stream's storage lock for as long as it
+    // waits. The player's lead runs out meanwhile, and the scheduler must
+    // hear of it: this is when it matters most.
+    let blocked = support::wait_for(&engine, &id, |s| s.player_lead_s >= 10.0, WAIT).await;
+    assert_eq!(blocked.urgency, "calm", "lead {}", blocked.player_lead_s);
+    let status = support::wait_for(
+        &engine,
+        &id,
+        |s| s.urgency == "starving" || s.state == State::Dead,
+        WAIT,
+    )
+    .await;
+    assert_eq!(
+        (status.state, status.urgency.as_str()),
+        (State::Ready, "starving"),
+        "lead {}, buffered {}",
+        status.player_lead_s,
+        status.buffered_s
+    );
+    reading.abort();
+}
+
+#[tokio::test]
+async fn with_no_runtime_and_no_measurement_the_player_is_credited_with_no_lead() {
+    // No runtime is given, so 8 Mbit/s is assumed, and the film may run at
+    // five times that. Until the player's reading has been measured, what it
+    // takes says nothing about how long that will last it.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let ready = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(ready.state, State::Ready);
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut taken = 0;
+    while taken < 8 << 20 {
+        taken += reader.read(&mut buffer).await.unwrap();
+    }
+    assert_eq!(engine.status(&id).unwrap().player_lead_s, 0.0);
+}

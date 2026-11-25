@@ -8,6 +8,9 @@ pub const MIB: u64 = 1 << 20;
 const NEAR_S: f32 = 10.0;
 /// What is kept behind the read position for rewinding, room permitting.
 const REWIND_S: f32 = 30.0;
+/// The read-ahead every stream starts with. Storage is low when the budget
+/// cuts into this, not when it only stops the read-ahead from growing.
+const BASE_READ_AHEAD_S: f32 = 30.0;
 
 #[derive(Debug, Clone)]
 pub struct Layout {
@@ -27,7 +30,8 @@ pub struct Plan {
     /// How many leading pieces of `urgent` cover the next ten seconds.
     pub near: usize,
     pub keep_from_piece: u32,
-    /// The budget cut the read-ahead short of its target.
+    /// The budget cut the read-ahead short of the thirty seconds every
+    /// stream starts with (or of its target, when that is less).
     pub low_storage: bool,
     pub read_ahead_s: f32,
     pub rewind_s: f32,
@@ -142,9 +146,11 @@ pub fn plan(
     let rate = rate_bps.max(1);
     // NaN and negative seconds count as none; the cast saturates.
     let bytes_for = |seconds: f32| (rate as f64 / 8.0 * f64::from(seconds.max(0.0))) as u64;
-    let wanted = bytes_for(target_s)
+    let left = layout.file_len.saturating_sub(pos);
+    let wanted = bytes_for(target_s).max(8 * MIB).min(left);
+    let base = bytes_for(target_s.min(BASE_READ_AHEAD_S))
         .max(8 * MIB)
-        .min(layout.file_len.saturating_sub(pos));
+        .min(left);
     let available = budget.saturating_sub(16 * MIB);
     let pins = layout.pins();
     let fits = |ahead: u64, rewind: u64| cost(layout, &pins, pos, ahead, rewind) <= available;
@@ -173,7 +179,7 @@ pub fn plan(
         near: near.min(urgent.len()),
         urgent,
         keep_from_piece: layout.pieces(pos.saturating_sub(rewind), pos).start,
-        low_storage: ahead < wanted,
+        low_storage: ahead < base,
         read_ahead_s: buffered_seconds(ahead, rate),
         rewind_s: buffered_seconds(rewind, rate),
     })
@@ -315,5 +321,23 @@ mod tests {
         );
         assert_eq!(buffered_seconds(10_000_000, 8_000_000), 10.0);
         assert_eq!(buffered_seconds(1, 0), 0.0);
+    }
+    #[test]
+    fn a_budget_that_only_stops_the_read_ahead_from_growing_is_not_low_storage() {
+        let layout = Layout {
+            file_offset: 0,
+            file_len: 4096 * MIB,
+            piece_len: MIB as u32,
+            total_pieces: 4096,
+        };
+        // 37 Mbit/s in 256 MiB. The read-ahead has grown to 67.5 s, which
+        // does not fit; the thirty seconds every stream starts with do.
+        let p = plan(&layout, 1024 * MIB, 37_000_000, 67.5, 256 * MIB).unwrap();
+        assert!((30.0..67.5).contains(&p.read_ahead_s), "{}", p.read_ahead_s);
+        assert!(!p.low_storage);
+        // Cut below those thirty seconds, storage is low.
+        let p = plan(&layout, 1024 * MIB, 37_000_000, 67.5, 128 * MIB).unwrap();
+        assert!(p.read_ahead_s < 30.0, "{}", p.read_ahead_s);
+        assert!(p.low_storage);
     }
 }

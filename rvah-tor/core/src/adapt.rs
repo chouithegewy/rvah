@@ -71,15 +71,20 @@ impl ReadAhead {
 const MEMORY_S: u64 = 60;
 /// The length of the spans the reading rate is taken over.
 const SPAN_S: u64 = 10;
+/// A span still counts as steady reading with this many seconds in which a
+/// read had to wait.
+const WAITS_TOLERATED: usize = 2;
 
 /// How fast the player really reads, for sizing the read-ahead when the
 /// film's bitrate is not known or runs above its average.
 ///
 /// The rate is the typical (median) ten seconds of the last minute, counting
-/// only spans in which the player read in every second and never had to
-/// wait for the engine. A reader that waits is being served as fast as the
-/// engine can, which says nothing about what it needs; a second without a
-/// read is a pause or a burst; a single gulp does not move a median.
+/// only spans in which the player read in every second and hardly ever had
+/// to wait for the engine. A reader that waits is being served as fast as
+/// the engine can, which says nothing about what it needs; a second without
+/// a read is a pause or a burst; a single gulp does not move a median. A
+/// wait now and then is let pass: a player that is only just kept up with
+/// would otherwise never be measured, and it is the one whose rate matters.
 #[derive(Debug, Default)]
 pub struct Consumption {
     origin: Option<Instant>,
@@ -133,10 +138,14 @@ impl Consumption {
                     read[(second.index - start) as usize] = Some((second.bytes, second.waited));
                 }
             }
-            let steady = read
+            let every_second = read
                 .iter()
-                .all(|second| matches!(second, Some((bytes, false)) if *bytes > 0));
-            if steady {
+                .all(|second| matches!(second, Some((bytes, _)) if *bytes > 0));
+            let waits = read
+                .iter()
+                .filter(|second| matches!(second, Some((_, true))))
+                .count();
+            if every_second && waits <= WAITS_TOLERATED {
                 spans.push(read.iter().flatten().map(|(bytes, _)| bytes).sum::<u64>());
             }
         }
@@ -177,8 +186,14 @@ impl Lead {
         })
     }
     /// `bytes` of a stream of `rate_bps` were handed to the player at `now`.
+    /// A rate of 0 says it is not known (no runtime, and the player's reading
+    /// not yet measured): the bytes may be a second of video or a minute of
+    /// it, so they are credited as nothing.
     pub fn delivered(&mut self, now: Instant, bytes: u64, rate_bps: u64) {
-        let added = bytes as f64 * 8.0 / rate_bps.max(1) as f64;
+        let added = match rate_bps {
+            0 => 0.0,
+            rate => bytes as f64 * 8.0 / rate as f64,
+        };
         self.seconds = (self.drained(now) + added).min(LEAD_CAP_S);
         self.at = Some(now);
     }
@@ -327,5 +342,28 @@ mod tests {
             lead.delivered(t + s(i), 1_000_000, 8_000_000);
         }
         assert!(lead.seconds(t + s(60)) < 0.01);
+    }
+    #[test]
+    fn nothing_is_credited_while_the_rate_is_not_known() {
+        let t = Instant::now();
+        let mut lead = Lead::new();
+        // No runtime and no measurement yet: these bytes may be a second of
+        // video or a minute of it.
+        lead.delivered(t, 20_000_000, 0);
+        assert_eq!(lead.seconds(t), 0.0);
+        // What was credited before goes on draining.
+        lead.delivered(t, 10_000_000, 8_000_000);
+        lead.delivered(t + s(4), 10_000_000, 0);
+        assert!((lead.seconds(t + s(4)) - 6.0).abs() < 0.01);
+    }
+    #[test]
+    fn a_read_that_waited_now_and_then_does_not_stop_the_measurement() {
+        let t = Instant::now();
+        let mut reads = Consumption::new();
+        // A minute at 5 MB/s; every ninth second the read had to wait.
+        for i in 0..60 {
+            reads.record(t + s(i), 5_000_000, i % 9 == 0);
+        }
+        assert_eq!(reads.typical_bps(t + s(60)), Some(40_000_000));
     }
 }

@@ -528,10 +528,11 @@ impl Engine {
                     >= chosen
                         .file_bytes
                         .saturating_sub(stream.playback.position.load(Ordering::SeqCst));
+                // What the scheduler works by, not a second reckoning of it.
                 let urgency = if held_to_the_end {
                     librqbit::Urgency::Calm
                 } else {
-                    window::urgency_for(status.buffered_s + status.player_lead_s)
+                    chosen.handle.urgency()
                 };
                 status.urgency = match urgency {
                     librqbit::Urgency::Calm => "calm",
@@ -1024,6 +1025,10 @@ impl StreamTask {
             .playback
             .rate_bps
             .store(chosen.bitrate_bps, Ordering::Relaxed);
+        self.stream.playback.lead_rate_bps.store(
+            lead_rate(&self.stream, chosen.bitrate_bps),
+            Ordering::Relaxed,
+        );
         if refresh_window(&self.stream, &chosen).await.is_err() {
             self.die(DeadReason::Stalled).await;
             return None;
@@ -1127,6 +1132,10 @@ impl StreamTask {
             }
             let rate = sizing_rate(&self.stream, &chosen);
             self.stream.playback.rate_bps.store(rate, Ordering::Relaxed);
+            self.stream
+                .playback
+                .lead_rate_bps
+                .store(lead_rate(&self.stream, rate), Ordering::Relaxed);
             let position = self.stream.playback.position.load(Ordering::SeqCst);
             let buffered = window::buffered_seconds(contiguous(&chosen, position), rate);
             let remaining =
@@ -1148,6 +1157,10 @@ impl StreamTask {
             // What the player has in hand: what is ready behind its read
             // position, and what it already took beyond real time.
             let player = buffered + lock(&self.stream.playback.lead).seconds(Instant::now());
+            // The scheduler hears of it on every tick, also while a read
+            // holds the stream's storage lock waiting for a piece and the
+            // window cannot be refreshed: that is when it matters most.
+            chosen.handle.set_urgency(window::urgency_for(player));
             let ready = buffered >= NEEDED_S || buffered >= remaining;
             let spare_work =
                 self.plan_cache_duty(&chosen, position, buffered, player, target, cap, rate);
@@ -1299,6 +1312,15 @@ fn sizing_rate(stream: &Stream, chosen: &Chosen) -> u64 {
     } else {
         chosen.bitrate_bps
     }
+}
+
+/// The rate for turning what the player took into seconds of video: the
+/// rate the stream is sized for, or 0 while that is only an assumption (no
+/// runtime given, and the player's reading not measured yet).
+fn lead_rate(stream: &Stream, sizing: u64) -> u64 {
+    let known = stream.runtime_s.is_some_and(|runtime| runtime > 0)
+        || stream.measured_bps.load(Ordering::Relaxed) > 0;
+    if known { sizing } else { 0 }
 }
 
 /// The rate last set by the stream's watch task, or the file's own before
