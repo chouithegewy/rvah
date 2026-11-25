@@ -222,10 +222,15 @@ impl Duty {
     /// window; the ones not held yet are spare work for the scheduler.
     ///
     /// Staged pieces the cache has, or that playback now needs, leave. So do
-    /// unfinished ones when fill is not allowed, and the last ones when the
-    /// room has shrunk. While fill is allowed, wanted pieces that this
-    /// session will not play are added, as far as the room, the staging
-    /// limit and the rate cap go.
+    /// the last ones when the room has shrunk, and unfinished ones while the
+    /// cache is not taking what it is given. While fill is allowed, wanted
+    /// pieces that this session will not play are added, as far as the room,
+    /// the staging limit and the rate cap go.
+    ///
+    /// A stream that stops being calm for a moment adds nothing, and gives
+    /// nothing back: the scheduler asks for no spare work while a stream is
+    /// short, and what is on its way arrives. Given back each time, it was
+    /// cancelled, thrown away as it arrived, and fetched again.
     pub fn plan_fill(&mut self, fill: Fill<'_>) -> Vec<u32> {
         let piece = u64::from(fill.piece_len.max(1));
         if let Some(cap) = fill.rate_cap_bps {
@@ -235,12 +240,13 @@ impl Duty {
         }
         self.refilled = Some(fill.now);
 
-        let active = fill.allowed && !self.paused(fill.now);
+        let paused = self.paused(fill.now);
+        let active = fill.allowed && !paused;
         let playback_needs =
             |p: u32| fill.will_play.contains(&p) || fill.playback.iter().any(|r| r.contains(&p));
         let done = &self.done;
         self.staged.retain(|p| {
-            !done.contains(p) && !playback_needs(*p) && (active || fill.held.contains(p))
+            !done.contains(p) && !playback_needs(*p) && (!paused || fill.held.contains(p))
         });
         let fits = usize::try_from(fill.room.min(STAGING) / piece).unwrap_or(usize::MAX);
         self.staged.truncate(fits);
@@ -387,7 +393,7 @@ mod tests {
         assert_eq!(staged.len(), (STAGING >> 20) as usize);
     }
     #[test]
-    fn fill_waits_for_permission_and_gives_unfinished_work_back_without_it() {
+    fn fill_waits_for_permission_and_keeps_what_it_has_begun() {
         let t = Instant::now();
         let mut duty = Duty::new();
         let nothing = set(&[]);
@@ -400,10 +406,22 @@ mod tests {
         };
         assert!(plan(&mut duty, false, &nothing).is_empty());
         assert_eq!(plan(&mut duty, true, &nothing), vec![0, 1, 2]);
-        // Piece 1 has arrived when the stream stops being calm: it is kept
-        // for the cache; what had not arrived is given back.
+        // Piece 1 has arrived when the stream stops being calm for a moment.
+        // What is being fetched for the cache stays on the list: the
+        // scheduler asks for none of it while the stream is short, and what
+        // is already on its way arrives. Given back, it was cancelled, what
+        // arrived was thrown away, and five seconds later it was all
+        // fetched again. Nothing new is added meanwhile.
         let one = set(&[1]);
-        assert_eq!(plan(&mut duty, false, &one), vec![1]);
+        assert_eq!(plan(&mut duty, false, &one), vec![0, 1, 2]);
+        let more_room = |duty: &mut Duty, allowed| {
+            duty.plan_fill(Fill {
+                room: 5 << 20,
+                ..fill(t, allowed, &[0..100], &one, &[], 0..0)
+            })
+        };
+        assert_eq!(more_room(&mut duty, false), vec![0, 1, 2]);
+        assert_eq!(more_room(&mut duty, true), vec![0, 1, 2, 3, 4]);
     }
     #[test]
     fn a_piece_playback_now_needs_is_no_longer_spare_work() {
@@ -523,5 +541,26 @@ mod tests {
         assert_eq!(duty.next_hand_offs(&[3], t), vec![3]);
         duty.handed_off(3, 100);
         assert_eq!(duty.stats().missed_pieces, 1);
+    }
+    #[test]
+    fn a_cache_that_stops_taking_gets_nothing_more_fetched_for_it() {
+        let t = Instant::now();
+        let mut duty = Duty::new();
+        let held = set(&[51]);
+        let staged = duty.plan_fill(fill(t, true, &[50..53], &held, &[], 0..0));
+        assert_eq!(staged, vec![50, 52]);
+        // A hand-off fails. What had been begun for the cache and has not
+        // arrived is given back; what is held waits for the cache.
+        duty.hand_off_failed(9, t);
+        let held = set(&[50, 51]);
+        let paused = duty.plan_fill(fill(
+            t + Duration::from_secs(1),
+            true,
+            &[50..53],
+            &held,
+            &[],
+            0..0,
+        ));
+        assert_eq!(paused, vec![50]);
     }
 }
