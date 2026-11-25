@@ -22,6 +22,21 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
     private var player: ExoPlayer? = null
     private var streamId: String? = null
     private var pending = false
+    // The player opens the stream as soon as its file is known, without waiting for "ready".
+    private var openEarly = false
+    private var playingSeen = false
+    // While a test stream waits to start, its status is read ten times a second: the activity's own loop reads once a second.
+    private val watchPending = object : Runnable {
+        override fun run() {
+            val id = streamId
+            if (closed || !pending || id == null) return
+            executor.execute {
+                val status = try { JSONObject(Core.get(activity).statusJson(id)) } catch (_: Exception) { null }
+                if (status != null && !status.has("error")) activity.runOnUiThread { status(status) }
+            }
+            handler.postDelayed(this, 100)
+        }
+    }
     private var external = false
     private var externalPackage: String? = null
     private var rendered = 0L
@@ -106,6 +121,7 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
         val matches=signatureResult == android.content.pm.PackageManager.SIGNATURE_MATCH
         Log.i("RVAHTorTest",JSONObject().put("event","control").put("host_signature_match",matches).put("host_signature_result",signatureResult).toString())
         playLimitMs = intent.getLongExtra("debug_play_ms", playLimitMs).coerceIn(1000, 1_800_000)
+        openEarly = intent.getBooleanExtra("debug_open_early", false)
         if (intent.hasExtra("debug_seek_ms")) {
             val position = intent.getLongExtra("debug_seek_ms", 0).coerceAtLeast(0)
             seekToMs = position
@@ -139,7 +155,7 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
                         if (result.has("stream_id")) Thread({ Core.peek()?.stop(result.getString("stream_id")) }, "test-cleanup").start()
                         return@runOnUiThread
                     }
-                    if (result.has("stream_id")) { streamId = result.getString("stream_id"); pending = true; emit("prepared", 0) }
+                    if (result.has("stream_id")) { streamId = result.getString("stream_id"); pending = true; emit("prepared", 0); handler.removeCallbacks(watchPending); handler.post(watchPending) }
                     else { metrics.text = "Prepare failed: ${result.optJSONObject("error")?.optString("code")}"; emit("prepare_failed", 0) }
                 }
             } catch (_: Exception) { activity.runOnUiThread { metrics.text = "Prepare failed"; emit("prepare_failed", 0) } }
@@ -159,14 +175,17 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
         urgency = status?.optString("urgency") ?: ""
         playerLeadS = status?.optDouble("player_lead_s") ?: 0.0
         bufferedS = status?.optDouble("buffered_s") ?: 0.0
-        if (!pending || status == null || status.optString("stream_id") != streamId || status.optString("state") != "ready") return
+        if (!pending || status == null || status.optString("stream_id") != streamId) return
+        val ready = status.optString("state") == "ready"
+        if (!ready && !(openEarly && !status.isNull("file_bytes"))) return
         pending = false
+        emit(if (ready) "ready" else "file_known", 0)
         val uri = Uri.parse("content://com.rvah.tor.stream/stream/$streamId")
         if (external) {
             try { activity.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).apply { clipData = ClipData.newRawUri("Stream", uri); externalPackage?.let { setPackage(it) } }) }
             catch (_: ActivityNotFoundException) { metrics.text = "No video player installed" }
         } else {
-            rendered = 0; dropped = 0; stalls = 0; seekBuffers = 0; stallMs = 0; bufferingSince = 0; bufferingForSeek = false; firstFrame = 0; seekLatencyMs = -1; seekStarted = 0; everReady = false; started = SystemClock.elapsedRealtime()
+            rendered = 0; dropped = 0; stalls = 0; seekBuffers = 0; stallMs = 0; bufferingSince = 0; bufferingForSeek = false; firstFrame = 0; seekLatencyMs = -1; seekStarted = 0; everReady = false; playingSeen = false; started = SystemClock.elapsedRealtime()
             activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             player = ExoPlayer.Builder(activity).build().also { p ->
                 // Tests never request audio focus or emit audio; TV volume is untouched.
@@ -196,6 +215,7 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
                         emit("state", p.currentPosition)
                     }
                     override fun onRenderedFirstFrame() { if (firstFrame == 0L) firstFrame = SystemClock.elapsedRealtime() - started; surface.requestRectangleOnScreen(android.graphics.Rect(0, 0, surface.width, surface.height), true); emit("first_frame", p.currentPosition) }
+                    override fun onIsPlayingChanged(isPlaying: Boolean) { if (isPlaying && !playingSeen) { playingSeen = true; emit("playing", p.currentPosition) } }
                     override fun onPlayerError(error: PlaybackException) { Log.i("RVAHTorTest", JSONObject().put("event", "player_error").put("code", error.errorCode).toString()) }
                 })
                 p.setMediaItem(MediaItem.fromUri(uri)); p.prepare(); p.play()

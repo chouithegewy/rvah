@@ -67,6 +67,14 @@ do not overwrite explicit test controls. Optional long extras: `debug_play_ms` (
 `debug_seek_after_ms`, and `debug_seek_ms`. A subsequent protected broadcast can send `debug_seek_ms` to seek immediately, or `debug_stop=true` to
 stop. No hashes belong in saved scripts or committed commands. Playback starts
 when the core reports `ready`; the test duration begins when the player starts.
+With the boolean extra `debug_open_early` the player opens the stream as soon
+as its file is known and decides for itself when it has enough to play: what a
+host does that does not wait for `ready`. While a test stream waits to start,
+its status is read ten times a second.
+
+Events carry `from_prepare_ms`, the time since the request: `ready` (or
+`file_known`), `player_started`, `first_frame` (the first picture, which a
+player shows before it plays) and `playing`.
 
 Logcat tag `RVAHTorTest` emits JSON events and one-second samples with elapsed
 and playback time, rendered and dropped video frames, unexpected rebuffer count and duration, intentional seek-buffer count, first
