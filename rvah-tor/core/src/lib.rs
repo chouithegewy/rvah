@@ -7,6 +7,7 @@ pub mod adapt;
 pub mod api;
 pub mod cache;
 pub mod cache_duty;
+pub mod dir_sink;
 pub mod engine;
 mod peer_book;
 pub mod pick;
