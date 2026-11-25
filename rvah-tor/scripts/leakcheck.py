@@ -9,13 +9,19 @@ Device: leakcheck.py --device [--pid N | --package com.rvah.tor]
 
 On the host the companion plays the film through its tunnel pool while four
 things are checked beside the relay catalog:
-  * trap peers: listeners on this machine's own addresses, which Tor cannot
-    reach, are given to the companion as peers; it must try them and nothing
+  * trap peers: listeners on this machine's own addresses that Tor cannot
+    reach (loopback and the capture interface's private addresses, IPv4 and
+    IPv6) are given to the companion as peers; it must try them and nothing
     may arrive;
   * the real peers: no packet in the whole capture, in either direction, and
     no connect call, may involve an address the companion dialled as a peer;
   * names: the companion must not look a name up with the system resolver;
   * no UDP socket and no listener, as before.
+
+The run is evidence only if the companion played the film for the time
+asked: one that died, timed out or was stopped before that fails the audit.
+The packet check covers the capture interface, and fails if the capture
+dropped packets; the connect calls are traced on every interface.
 
 The auditor (not the companion) fetches Onionoo over HTTPS. Temporary traces
 and packet captures can contain addresses, are private, and are deleted on
@@ -204,12 +210,55 @@ class Trap:
         self._selector.close()
 
 
+# Addresses a Tor exit cannot reach: private, shared and IPv4 link-local
+# ranges, and IPv6 unique local addresses. A public address can be reached
+# from an exit, so a listener on it would see Tor's own traffic; an IPv6
+# link-local address cannot be named as a peer.
+UNREACHABLE=[ipaddress.ip_network(net) for net in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','100.64.0.0/10','169.254.0.0/16','fc00::/7')]
+def own_addresses(listing):
+    """From `ip -j addr`: this machine's addresses that Tor cannot reach."""
+    found=[]
+    for link in json.loads(listing or '[]'):
+        for info in link.get('addr_info',[]):
+            try: address=ipaddress.ip_address(info.get('local',''))
+            except ValueError: continue
+            if any(address in net for net in UNREACHABLE): found.append(str(address))
+    return found
+
+
 def interface_addresses(interface):
-    """This machine's IPv4 addresses on the capture interface."""
-    if not shutil.which('ip'): return []
-    result=subprocess.run(['ip','-j','-4','addr','show','dev',interface],capture_output=True,text=True)
-    if result.returncode: return []
-    return [info['local'] for link in json.loads(result.stdout or '[]') for info in link.get('addr_info',[]) if info.get('local')]
+    """This machine's addresses on the capture interface that can be traps.
+    Not being able to list them is a failure: the audit would go on with
+    fewer traps than it says."""
+    unlisted=RuntimeError("cannot list this machine's addresses on the capture interface: the traps could not be set")
+    if not shutil.which('ip'): raise unlisted
+    result=subprocess.run(['ip','-j','addr','show','dev',interface],capture_output=True,text=True)
+    if result.returncode: raise unlisted
+    return own_addresses(result.stdout)
+
+
+def loopback_addresses():
+    """Loopback in both families, where this machine has them."""
+    hosts=['127.0.0.1']
+    try:
+        with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as probe: probe.bind(('::1',0))
+        hosts.append('::1')
+    except OSError: pass
+    return hosts
+
+
+def capture_complete(log):
+    """The capture's own account of itself must show that nothing was dropped."""
+    account=re.search(r"Packets received/dropped on interface '[^']*': (\d+)/(\d+)",log)
+    if not account: raise RuntimeError('the capture gave no account of itself: it cannot be shown to be whole')
+    if int(account.group(2)): raise RuntimeError('the capture dropped packets: the wire was not seen whole')
+
+
+def played_check(code,last_result):
+    """Only a run that played what it was asked to shows anything about
+    playback: not one that died, timed out, or was stopped before that."""
+    if code!=0 or last_result!='played':
+        raise RuntimeError('the companion did not play the film for the time asked (it ended as %s): nothing is shown about playback; a longer --duration may be needed'%(last_result or 'nothing'))
 
 
 def read_peers(path):
@@ -321,10 +370,6 @@ def packet_check(capture,ports,allowed):
     return count
 
 
-def audit_exit_allowed(code,intentionally_stopped,last_result):
-    return code in (0,2,3) or (intentionally_stopped and code in (1,-signal.SIGINT) and last_result=='interrupted')
-
-
 def host(args,allowed):
     for program in ('dumpcap','tshark','ss','strace'):
         if not shutil.which(program): raise RuntimeError(f'missing prerequisite: {program}')
@@ -334,8 +379,10 @@ def host(args,allowed):
     with tempfile.TemporaryDirectory(prefix='rvah-leakcheck-') as tmp:
         tmp=Path(tmp); os.chmod(tmp,0o700)
         trace=tmp/'syscalls';capture=tmp/'capture.pcapng';peer_list=tmp/'peers'
-        cap=None;process=None;ports=set();seen=set();ready=False;samples=0;intentionally_stopped=False;last_result=None
-        trap=Trap(['127.0.0.1']+interface_addresses(args.interface))
+        cap=None;process=None;ports=set();seen=set();ready=False;samples=0;last_result=None;ejected=0
+        lan=interface_addresses(args.interface)
+        if not lan: print('note: the capture interface has no private address; only loopback traps are set',file=sys.stderr)
+        trap=Trap(loopback_addresses()+lan)
         with (tmp/'capture.log').open('w+') as caplog, (tmp/'cli.log').open('w+') as log:
             try:
                 trap.self_test()
@@ -369,7 +416,6 @@ def host(args,allowed):
                         subprocess.run(['ss','-tunpH'],stdout=snapshot,stderr=subprocess.DEVNULL,check=True)
                     time.sleep(.5)
             finally:
-                intentionally_stopped=process is not None and process.poll() is None
                 stop_group(process);stop_group(cap)
                 trap_hits=trap.hits();trap_addresses=trap.addresses();trap.close()
             if process is None: raise RuntimeError('companion process never started')
@@ -385,6 +431,7 @@ def host(args,allowed):
             lookups=name_lookups(trace_text,require_opens=True)
             if lookups: raise RuntimeError('the companion looked a name up on this machine instead of through Tor')
             examined=peer_packet_check(capture,swarm,allowed)
+            caplog.seek(0);capture_complete(caplog.read())
             if trace_targets-allowed: raise RuntimeError('syscall attempted a non-relay TCP connection (address masked)')
             if not seen or not samples: raise RuntimeError('no live companion sockets were observed')
             packets=packet_check(capture,ports,allowed)
@@ -394,16 +441,15 @@ def host(args,allowed):
                     row=json.loads(line)
                     ready |= row.get('state')=='ready' or row.get('result')=='ready'
                     last_result=row.get('result',last_result)
-                except json.JSONDecodeError: continue
-            # A fast successful startup may exit before 40s. Other early exits are not evidence.
-            if not audit_exit_allowed(process.returncode,intentionally_stopped,last_result):
-                raise RuntimeError('companion failed during the audit')
+                    ejected=row.get('tunnels_ejected',ejected)
+                except (json.JSONDecodeError,AttributeError): continue
+            played_check(process.returncode,last_result)
             print(json.dumps({'result':'PASS','scope':'host CLI','socket_samples':samples,
                 'relay_endpoints':len(seen),'bootstrap_fallback_endpoints':len(seen & getattr(args,'fallbacks',set())), 'audited_connect_endpoints':len(trace_targets),
                 'attributed_packets':packets,'ready_observed':ready,'udp_sockets':0,
                 'peers_dialled':len(swarm),'trap_peers':len(trap_addresses),'trap_hits':trap_hits,
-                'packets_checked_against_peers':examined,'local_name_lookups':lookups,
-                'last_result':last_result,'addresses':'masked'}))
+                'packets_checked_against_peers':examined,'capture_drops':0,'local_name_lookups':lookups,
+                'last_result':last_result,'tunnels_ejected':ejected,'addresses':'masked'}))
 
 
 def adb_shell(serial,command):

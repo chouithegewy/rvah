@@ -2,6 +2,7 @@
 """Behavioral tests for the network auditor's packet and syscall decisions."""
 import datetime as dt
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -45,11 +46,44 @@ class AuditTests(unittest.TestCase):
                 if good:self.assertEqual(check.packet_check(Path('unused'),{('127.0.0.1',1234)},{RELAY}),1)
                 else:
                     with self.assertRaises(RuntimeError):check.packet_check(Path('unused'),{('127.0.0.1',1234)},{RELAY})
-    def test_deliberate_timed_interrupt_is_accepted_but_a_crash_is_not(self):
-        self.assertTrue(check.audit_exit_allowed(1,True,'interrupted'))
-        self.assertFalse(check.audit_exit_allowed(1,False,'interrupted'))
-        self.assertFalse(check.audit_exit_allowed(1,True,'error'))
-        self.assertFalse(check.audit_exit_allowed(-11,True,'interrupted'))
+    def test_only_a_run_that_played_what_was_asked_is_evidence(self):
+        check.played_check(0,'played')
+        # Dead, timed out, stopped by the auditor before the film was played,
+        # ready and no more, crashed: none of them shows playback.
+        for code,last in [(2,'dead'),(3,'timeout'),(1,'interrupted'),(-2,'interrupted'),(0,'ready'),(-11,'played'),(0,None)]:
+            with self.assertRaisesRegex(RuntimeError,'did not play'):check.played_check(code,last)
+    def test_a_capture_that_dropped_packets_is_not_the_whole_wire(self):
+        account="Capturing on 'x'\nPackets captured: 4\nPackets received/dropped on interface 'x': 4/0 (pcap:0/dumpcap:0/flushed:0/ps_ifdrop:0) (100.0%)\n"
+        check.capture_complete(account)
+        with self.assertRaisesRegex(RuntimeError,'dropped'):check.capture_complete(account.replace('4/0','9/5'))
+        with self.assertRaisesRegex(RuntimeError,'account'):check.capture_complete("Capturing on 'x'\n")
+    def test_trap_addresses_are_this_machines_own_that_tor_cannot_reach(self):
+        listing=json.dumps([{'addr_info':[
+            {'family':'inet','local':'192.168.7.10','scope':'global'},
+            {'family':'inet','local':'198.51.100.4','scope':'global'},
+            {'family':'inet6','local':'fd12:3456::10','scope':'global'},
+            {'family':'inet6','local':'2001:db8::10','scope':'global'},
+            {'family':'inet6','local':'fe80::1','scope':'link'}]}])
+        # A public address (the documentation ranges stand in for one) can be
+        # reached by a Tor exit, and an IPv6 link-local one cannot be named
+        # as a peer: neither is a trap.
+        self.assertEqual(check.own_addresses(listing),['192.168.7.10','fd12:3456::10'])
+        self.assertEqual(check.own_addresses('[]'),[])
+    def test_a_machine_whose_addresses_cannot_be_listed_is_not_audited(self):
+        with patch.object(check.shutil,'which',return_value=None):
+            with self.assertRaisesRegex(RuntimeError,'addresses'):check.interface_addresses('x')
+        failed=subprocess.CompletedProcess([],1,stdout='')
+        with patch.object(check.shutil,'which',return_value='/sbin/ip'),patch.object(check.subprocess,'run',return_value=failed):
+            with self.assertRaisesRegex(RuntimeError,'addresses'):check.interface_addresses('x')
+    def test_loopback_traps_cover_both_families_where_the_machine_has_them(self):
+        hosts=check.loopback_addresses()
+        self.assertEqual(hosts[0],'127.0.0.1')
+        self.assertTrue(set(hosts)<={'127.0.0.1','::1'})
+        trap=check.Trap(hosts)
+        try:
+            trap.self_test()
+            self.assertEqual((len(trap.addresses()),trap.hits()),(len(hosts),0))
+        finally:trap.close()
     def test_empty_or_unattributable_capture_never_passes(self):
         with patch.object(check.subprocess,'run',return_value=subprocess.CompletedProcess([],0,stdout='')):
             with self.assertRaises(RuntimeError):check.packet_check(Path('unused'),set(),{RELAY})
