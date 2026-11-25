@@ -1015,3 +1015,51 @@ async fn a_swarm_where_most_addresses_never_answer_starts_at_once() {
     .await;
     assert!(began.elapsed() < Duration::from_secs(8));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_the_end_of_the_file_does_not_cost_the_read_ahead() {
+    // A player reads the index at the end of a file when it opens it, and
+    // comes straight back to play from the start. 64 MiB said to last 64 s,
+    // over a connection that carries 2 MiB a second: when the first ten
+    // seconds and the tail are held, most of the thirty-second read-ahead
+    // is still being fetched. If the window followed the player to the end
+    // of the file, all of that would be cancelled, and arrive for nothing.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::LoopbackTransport::throttled(swarm.seeder_addr(), 2 << 20);
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(64);
+    let id = engine.prepare(request).await.unwrap();
+    support::wait_for(
+        &engine,
+        &id,
+        |s| s.state == State::Ready && s.cache_bytes >= 16 << 20,
+        WAIT,
+    )
+    .await;
+    let mut data = vec![0; 64 << 10];
+    // The player opens the file, reads its start, looks at its end, and
+    // starts playing.
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    reader.read(&mut data).await.unwrap();
+    let end = 63 << 20;
+    let mut reader = engine.open(&id, end).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_millis(300), reader.read(&mut data))
+        .await
+        .expect("the end of the file was held")
+        .unwrap();
+    assert_eq!(&data[..n], swarm.bytes(0, end..end + n as u64));
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let n = reader.read(&mut data).await.unwrap();
+    assert_eq!(&data[..n], swarm.bytes(0, 0..n as u64));
+    // Whatever was cancelled on the way has arrived by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let status = engine.status(&id).unwrap();
+    assert_eq!(
+        status.wasted_cancelled_bytes, 0,
+        "the read-ahead was dropped for a look at the end of the file"
+    );
+    assert_eq!(status.urgency, "calm");
+}

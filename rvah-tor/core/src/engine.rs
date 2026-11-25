@@ -502,7 +502,7 @@ impl Engine {
                 let held = chosen
                     .handle
                     .with_metadata(|_| {
-                        contiguous(&chosen, stream.playback.position.load(Ordering::SeqCst))
+                        contiguous(&chosen, stream.playback.planned.load(Ordering::SeqCst))
                     })
                     .unwrap_or(0);
                 let rate = rate_bps(&stream, &chosen);
@@ -541,7 +541,7 @@ impl Engine {
                 let held_to_the_end = held
                     >= chosen
                         .file_bytes
-                        .saturating_sub(stream.playback.position.load(Ordering::SeqCst));
+                        .saturating_sub(stream.playback.planned.load(Ordering::SeqCst));
                 // What the scheduler works by, not a second reckoning of it.
                 let urgency = if held_to_the_end {
                     librqbit::Urgency::Calm
@@ -637,10 +637,13 @@ impl Engine {
         *lock(&stream.playback.last_read) = Instant::now();
         // Whoever reads has been told the stream is ready.
         stream.was_ready.store(true, Ordering::Relaxed);
-        // A new reader, or a seek: nothing is known of the player's buffer.
-        lock(&stream.playback.lead).reset();
-        // The read-ahead starts again from empty, which is no dip.
-        lock(&stream.read_ahead).reset();
+        if !settle(&stream, &chosen) {
+            // A new reader, or a seek: nothing is known of the player's
+            // buffer.
+            lock(&stream.playback.lead).reset();
+            // The read-ahead starts again from empty, which is no dip.
+            lock(&stream.read_ahead).reset();
+        }
         *guard = Some(inner);
         stream.playback.active.store(true, Ordering::SeqCst);
         drop(guard);
@@ -737,6 +740,7 @@ impl Engine {
             Phase::Chosen(c) => c,
             _ => anyhow::bail!("reader closed"),
         };
+        settle(&stream, &chosen);
         refresh_window(&stream, &chosen).await
     }
 
@@ -1152,7 +1156,7 @@ impl StreamTask {
                 .playback
                 .lead_rate_bps
                 .store(lead_rate(&self.stream, rate), Ordering::Relaxed);
-            let position = self.stream.playback.position.load(Ordering::SeqCst);
+            let position = self.stream.playback.planned.load(Ordering::SeqCst);
             let buffered = window::buffered_seconds(contiguous(&chosen, position), rate);
             let remaining =
                 window::buffered_seconds(chosen.file_bytes.saturating_sub(position), rate);
@@ -1389,6 +1393,51 @@ fn contiguous(chosen: &Chosen, pos: u64) -> u64 {
 }
 /// Serializes window changes with the storage read critical section. Cancelling
 /// an old reader wakes its pending read before any seek-driven eviction.
+/// A reader that jumps to something already held, outside the read-ahead,
+/// is taken to be looking something up until it has read this much there.
+const LOOK_BYTES: u64 = 4 * MIB;
+
+/// Decides where the stream is planned from, and says whether the reader is
+/// only looking at something.
+///
+/// A player reads the index at the end of a file when it opens it, and
+/// comes straight back. If the window followed it there, the read-ahead
+/// being fetched at the start would be cancelled, its answers would arrive
+/// for nothing, and it would all be asked for again a moment later. On a
+/// Fire TV that was 5 MiB thrown away in the six seconds after the player
+/// opened, and a stream that went from calm to starving.
+///
+/// So a jump out of the read-ahead to pieces that are held moves nothing:
+/// not the window, not what is known of the player's buffer. The stream
+/// follows once the reader has read on for a while there, or needs
+/// something that is not held.
+fn settle(stream: &Stream, chosen: &Chosen) -> bool {
+    let pos = stream.playback.position.load(Ordering::SeqCst);
+    let piece = |at: u64| chosen.layout.pieces(at, at.saturating_add(1)).start;
+    let mut look = lock(&stream.playback.look);
+    let inside = lock(&stream.reaches)
+        .as_ref()
+        .is_none_or(|reach| reach.contains(&piece(pos)));
+    let looking = !inside && {
+        let began = *look.get_or_insert(pos);
+        let next = pos
+            .saturating_add(u64::from(chosen.layout.piece_len))
+            .min(chosen.layout.file_len.saturating_sub(1));
+        let wanted = piece(pos)..piece(next) + 1;
+        pos >= began
+            && pos - began < LOOK_BYTES
+            && chosen
+                .handle
+                .have_pieces_in(wanted.clone())
+                .is_some_and(|held| held.len() == wanted.len())
+    };
+    if !looking {
+        *look = None;
+        stream.playback.planned.store(pos, Ordering::SeqCst);
+    }
+    looking
+}
+
 async fn refresh_window(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()> {
     let _reading = stream.playback.io.lock().await;
     refresh_window_locked(stream, chosen)
@@ -1399,7 +1448,7 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .cache
         .cap()
         .saturating_sub(stream.cache.outside(&stream.folder));
-    let pos = stream.playback.position.load(Ordering::SeqCst);
+    let pos = stream.playback.planned.load(Ordering::SeqCst);
     stream.low_storage.store(cap < 256 * MIB, Ordering::Relaxed);
     let wanted = lock(&stream.read_ahead).target_s();
     // What the read-ahead already reaches is not given back while the
@@ -1560,7 +1609,7 @@ async fn hand_off(
     let total_pieces = layout.total_pieces;
     // The piece the reader is on: what lies before it is deleted first.
     let reading = || {
-        let pos = playback.position.load(Ordering::SeqCst);
+        let pos = playback.planned.load(Ordering::SeqCst);
         layout.pieces(pos, pos.saturating_add(1)).start
     };
     let mut in_hand = tokio::task::JoinSet::new();

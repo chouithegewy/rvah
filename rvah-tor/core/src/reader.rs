@@ -13,7 +13,14 @@ const WAITED: std::time::Duration = std::time::Duration::from_millis(100);
 pub(crate) struct Playback {
     pub io: Mutex<Option<FileStream>>,
     pub generation: AtomicU64,
+    /// Where the reader is.
     pub position: AtomicU64,
+    /// Where the stream is planned from: the reader's position, except
+    /// while the reader is only looking at something that is already held
+    /// (see `Engine::settle`).
+    pub planned: AtomicU64,
+    /// Where such a look began.
+    pub look: std::sync::Mutex<Option<u64>>,
     pub reading: AtomicBool,
     pub active: AtomicBool,
     pub last_read: std::sync::Mutex<Instant>,
@@ -34,6 +41,8 @@ impl Default for Playback {
             io: Mutex::new(None),
             generation: AtomicU64::new(0),
             position: AtomicU64::new(0),
+            planned: AtomicU64::new(0),
+            look: std::sync::Mutex::new(None),
             reading: AtomicBool::new(false),
             active: AtomicBool::new(false),
             last_read: std::sync::Mutex::new(Instant::now()),
