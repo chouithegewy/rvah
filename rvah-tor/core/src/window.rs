@@ -122,9 +122,19 @@ pub struct Scheduled {
 /// Left out of the schedule, they were fetched a whole piece at a time by
 /// the engine, where one peer takes a piece over from another: megabytes of
 /// answers to cancelled requests were thrown away at every other start.
-pub fn scheduled(plan: &Plan, pins: &[Range<u32>], staged: &[u32]) -> Scheduled {
+///
+/// `looked_at`: pinned pieces the reader is at while the read-ahead is
+/// elsewhere (a player reading the index at the end of the file before
+/// that has been fetched). They are what the player waits for: they come
+/// first of all, as part of the near zone.
+pub fn scheduled(plan: &Plan, pins: &[Range<u32>], staged: &[u32], looked_at: &[u32]) -> Scheduled {
     let near = plan.near.min(plan.urgent.len());
     let (first, rest) = plan.urgent.split_at(near);
+    let looked_at: Vec<u32> = looked_at
+        .iter()
+        .copied()
+        .filter(|piece| !plan.urgent.contains(piece) && !staged.contains(piece))
+        .collect();
     // The tail from the end of the file backwards: the index a player reads
     // there ends where the file ends, so the last piece is the one it
     // cannot do without. (One stretch alone is a file so small that head
@@ -140,13 +150,15 @@ pub fn scheduled(plan: &Plan, pins: &[Range<u32>], staged: &[u32]) -> Scheduled 
             }
             pieces
         })
-        .filter(|piece| !plan.urgent.contains(piece) && !staged.contains(piece))
+        .filter(|piece| {
+            !plan.urgent.contains(piece) && !staged.contains(piece) && !looked_at.contains(piece)
+        })
         .collect();
     Scheduled {
-        near,
+        near: looked_at.len() + near,
         pinned: pinned.len(),
         spare: staged.len(),
-        pieces: [first, &pinned, rest, staged].concat(),
+        pieces: [&looked_at, first, &pinned, rest, staged].concat(),
     }
 }
 /// A window with single pieces added to it.
@@ -462,11 +474,26 @@ mod tests {
         }
     }
     #[test]
+    fn what_a_reader_is_looking_at_comes_first() {
+        // The read-ahead is at the start of the film, and the reader is at
+        // piece 97 in the pinned tail, which is not held yet: that piece
+        // and what follows it are what the player waits for, ahead of the
+        // next ten seconds and as much part of the near zone.
+        let s = scheduled(&read_ahead(0..30, 5), &[0..8, 92..100], &[], &[97, 98, 99]);
+        let expected: Vec<u32> = [97, 98, 99]
+            .into_iter()
+            .chain(0..5)
+            .chain((92..97).rev())
+            .chain(5..30)
+            .collect();
+        assert_eq!((s.pieces, s.near, s.pinned, s.spare), (expected, 8, 5, 0));
+    }
+    #[test]
     fn the_pinned_pieces_are_scheduled_after_the_near_zone() {
         // Playing from the middle: the next ten seconds, then the head and
         // the tail of the file, then the rest of the read-ahead, and last
         // what is fetched for a cache.
-        let s = scheduled(&read_ahead(10..40, 5), &[0..8, 92..100], &[50, 51]);
+        let s = scheduled(&read_ahead(10..40, 5), &[0..8, 92..100], &[50, 51], &[]);
         let expected: Vec<u32> = (10..15)
             .chain(0..8)
             .chain((92..100).rev())
@@ -480,22 +507,22 @@ mod tests {
         // The index a player reads when it opens a file ends where the file
         // ends: the last piece is the one it cannot do without. The head is
         // read from the start of the file.
-        let s = scheduled(&read_ahead(10..40, 5), &[0..8, 92..100], &[]);
+        let s = scheduled(&read_ahead(10..40, 5), &[0..8, 92..100], &[], &[]);
         assert_eq!(s.pieces[5..13], [0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(s.pieces[13..21], [99, 98, 97, 96, 95, 94, 93, 92]);
         // A file so small that head and tail are one stretch: in file order.
         let whole = 0..6;
-        let s = scheduled(&read_ahead(0..2, 2), std::slice::from_ref(&whole), &[]);
+        let s = scheduled(&read_ahead(0..2, 2), std::slice::from_ref(&whole), &[], &[]);
         assert_eq!(s.pieces, [0, 1, 2, 3, 4, 5]);
     }
     #[test]
     fn a_pinned_piece_inside_the_read_ahead_is_scheduled_once() {
         // From the start, the head is the beginning of the read-ahead.
-        let s = scheduled(&read_ahead(0..30, 5), &[0..8, 92..100], &[]);
+        let s = scheduled(&read_ahead(0..30, 5), &[0..8, 92..100], &[], &[]);
         let expected: Vec<u32> = (0..5).chain((92..100).rev()).chain(5..30).collect();
         assert_eq!((s.pieces, s.near, s.pinned, s.spare), (expected, 5, 8, 0));
         // And near the end, the tail is its end.
-        let s = scheduled(&read_ahead(90..100, 3), &[0..8, 92..100], &[]);
+        let s = scheduled(&read_ahead(90..100, 3), &[0..8, 92..100], &[], &[]);
         let expected: Vec<u32> = (90..93).chain(0..8).chain(93..100).collect();
         assert_eq!((s.pieces, s.pinned), (expected, 8));
     }

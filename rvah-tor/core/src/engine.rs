@@ -1189,7 +1189,9 @@ impl StreamTask {
             // The scheduler hears of it on every tick, also while a read
             // holds the stream's storage lock waiting for a piece and the
             // window cannot be refreshed: that is when it matters most.
-            chosen.handle.set_urgency(window::urgency_for(player));
+            chosen
+                .handle
+                .set_urgency(urgency_of(&self.stream, &chosen, player));
             let ready = buffered >= NEEDED_S
                 || buffered >= remaining
                 || self.stream.was_ready.load(Ordering::Relaxed);
@@ -1422,6 +1424,11 @@ const LOOK_BYTES: u64 = 4 * MIB;
 /// not the window, not what is known of the player's buffer. The stream
 /// follows once the reader has read on for a while there, or needs
 /// something that is not held.
+///
+/// Nor does a jump into the pinned head or tail of the file, held or not:
+/// those pieces are in the window whatever is played, and a stream that is
+/// ready with five seconds is opened before its tail has been fetched. They
+/// go to the head of the schedule instead (see `looked_at`).
 fn settle(stream: &Stream, chosen: &Chosen) -> bool {
     let pos = stream.playback.position.load(Ordering::SeqCst);
     let piece = |at: u64| chosen.layout.pieces(at, at.saturating_add(1)).start;
@@ -1435,12 +1442,18 @@ fn settle(stream: &Stream, chosen: &Chosen) -> bool {
             .saturating_add(u64::from(chosen.layout.piece_len))
             .min(chosen.layout.file_len.saturating_sub(1));
         let wanted = piece(pos)..piece(next) + 1;
-        pos >= began
-            && pos - began < LOOK_BYTES
-            && chosen
-                .handle
-                .have_pieces_in(wanted.clone())
-                .is_some_and(|held| held.len() == wanted.len())
+        let pinned = chosen
+            .layout
+            .pins()
+            .iter()
+            .any(|pin| pin.contains(&piece(pos)));
+        pinned
+            || (pos >= began
+                && pos - began < LOOK_BYTES
+                && chosen
+                    .handle
+                    .have_pieces_in(wanted.clone())
+                    .is_some_and(|held| held.len() == wanted.len()))
     };
     if !looking {
         *look = None;
@@ -1658,6 +1671,40 @@ async fn hand_off(
 
 /// What the player has in hand, in seconds: what is ready behind its read
 /// position, and what it already took beyond real time.
+/// The pinned pieces a reader that is looking at something reads next: from
+/// where it is to the end of that stretch.
+fn looked_at(stream: &Stream, chosen: &Chosen) -> Vec<u32> {
+    if lock(&stream.playback.look).is_none() {
+        return Vec::new();
+    }
+    let pos = stream.playback.position.load(Ordering::SeqCst);
+    let at = chosen.layout.pieces(pos, pos.saturating_add(1)).start;
+    chosen
+        .layout
+        .pins()
+        .into_iter()
+        .find(|pin| pin.contains(&at))
+        .map(|pin| (at..pin.end).collect())
+        .unwrap_or_default()
+}
+
+/// How short the player is, with `player_s` seconds in hand. One that
+/// waits for something it is looking at has nothing, whatever is ready
+/// where it will play.
+fn urgency_of(stream: &Stream, chosen: &Chosen, player_s: f32) -> librqbit::Urgency {
+    let waits = looked_at(stream, chosen).first().is_some_and(|piece| {
+        chosen
+            .handle
+            .have_pieces_in(*piece..piece.saturating_add(1))
+            .is_none_or(|held| held.is_empty())
+    });
+    if waits {
+        librqbit::Urgency::Starving
+    } else {
+        window::urgency_for(player_s)
+    }
+}
+
 fn player_buffer_s(stream: &Stream, chosen: &Chosen, pos: u64) -> f32 {
     window::buffered_seconds(contiguous(chosen, pos), rate_bps(stream, chosen))
         + lock(&stream.playback.lead).seconds(Instant::now())
@@ -1680,13 +1727,18 @@ fn schedule(
         near,
         pinned,
         spare,
-    } = window::scheduled(plan, &chosen.layout.pins(), staged);
+    } = window::scheduled(
+        plan,
+        &chosen.layout.pins(),
+        staged,
+        &looked_at(stream, chosen),
+    );
     librqbit::UrgentConfig {
         pieces,
         near,
         pinned,
         spare,
-        urgency: window::urgency_for(player_buffer_s(stream, chosen, pos)),
+        urgency: urgency_of(stream, chosen, player_buffer_s(stream, chosen, pos)),
         min_tunnels: 4,
         block_timeout: Duration::from_secs(5),
     }

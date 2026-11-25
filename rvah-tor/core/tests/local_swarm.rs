@@ -1103,3 +1103,41 @@ async fn a_stream_that_barely_keeps_up_is_ready_with_ten_seconds() {
     let st = support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
     assert!(st.buffered_s >= 10.0, "{st:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_the_end_of_the_file_before_it_is_held_is_served_first() {
+    // The stream is ready with five seconds, and the player opens it: the
+    // end of the file, where its index is, has not been fetched yet. It
+    // comes first, and what was being fetched at the start goes on: the
+    // window does not follow the player to the end and back.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::LoopbackTransport::throttled(swarm.seeder_addr(), 2 << 20);
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(64);
+    let id = engine.prepare(request).await.unwrap();
+    let ready = support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    assert!(ready.cache_bytes < 10 << 20, "{ready:?}");
+    let mut data = vec![0; 64 << 10];
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    reader.read(&mut data).await.unwrap();
+    let end = 63 << 20;
+    let mut reader = engine.open(&id, end).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(6), reader.read(&mut data))
+        .await
+        .expect("the end of the file came")
+        .unwrap();
+    assert_eq!(&data[..n], swarm.bytes(0, end..end + n as u64));
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let n = reader.read(&mut data).await.unwrap();
+    assert_eq!(&data[..n], swarm.bytes(0, 0..n as u64));
+    // Whatever was cancelled on the way has arrived by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let status = engine.status(&id).unwrap();
+    assert_eq!(
+        status.wasted_cancelled_bytes, 0,
+        "the read-ahead was dropped for a look at the end of the file"
+    );
+}
