@@ -156,7 +156,7 @@ reading the code and the measurements:
   the same missing block is asked for on several tunnels and each piece is
   built from blocks that arrived on different circuits.
 
-#### Waking peers
+### Waking peers
 
 - A peer with nothing to ask for used to be woken by every block any peer
   received. With a peer held to what it can deliver soon, most peers are in
@@ -165,7 +165,7 @@ reading the code and the measurements:
   is answered, when a piece completes, when the schedule changes, and ten
   times a second to notice a request turning late.
 
-## How short the stream is, seen from the player
+### How short the stream is, seen from the player
 
 - **Buffer** = seconds ready ahead of the read position **plus the player's
   lead**: how much more video it has taken since it opened than real time
