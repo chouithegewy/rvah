@@ -1005,8 +1005,8 @@ impl Urgent {
                         // waits for is raced as soon as its requests are
                         // old, anything else once its answer is due. It
                         // costs copies and buys seconds: with a stricter
-                        // rule a start took a median of three seconds
-                        // longer.
+                        // rule a start took one and a half to three
+                        // seconds longer.
                         (Some(_), _) if urgency == Urgency::Starving => {
                             old && (waited_for || due) && copies < urgency.copies()
                         }

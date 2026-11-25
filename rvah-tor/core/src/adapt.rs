@@ -217,8 +217,8 @@ pub const NEEDED_S: f32 = 10.0;
 /// has five more in hand five seconds later.
 ///
 /// Measured on eighteen starts of a 6 Mbit/s film: five seconds were held a
-/// median of 1.1 s before ten were (up to 4.2 s), and replayed from there
-/// none of them ran dry.
+/// median of one second before ten were (up to 4.2 s), and replayed from
+/// there none of them ran dry.
 pub const QUICK_NEEDED_S: f32 = 5.0;
 const QUICK_INFLOW: f64 = 2.0;
 const INFLOW_WINDOW: Duration = Duration::from_secs(2);
