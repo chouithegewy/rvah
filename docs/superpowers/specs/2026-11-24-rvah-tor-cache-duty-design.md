@@ -1,6 +1,7 @@
 # rvah-tor: cache duty for tunnels playback does not need
 
-Status: decided and being built (2026-11-24). The owner took the three
+Status: built and measured (2026-11-25), with a folder as the cache; see
+`rvah-tor/docs/measurements/2026-11-cache-duty.md`. Decided 2026-11-24. The owner took the three
 recommendations below ("go with your recommendations for cache duty, build
 it"). It covers the companion's side of roadmap items 2 and 3 of
 `2026-11-23-companion-tor-streaming-design.md`: the hand-off, the fill, and
@@ -87,22 +88,36 @@ What fill fetches:
   playback leaves over, and no tunnel is assigned to one duty or the other.
 - Cache pieces are never raced and never hedged; a request is repeated only
   when its peer has been silent for the timeout.
-- **Cache duty runs only while the stream is calm and its read-ahead is
-  full.** When the stream turns short, or the reader seeks, the cache pieces
-  leave the list and their requests are cancelled. Focus already keeps a
-  short stream on the near zone alone.
+- **Cache duty starts work only while the stream is calm and its read-ahead
+  is full**, and the scheduler asks for cache pieces only while the stream
+  is calm. Work that has been begun stays on the list when the stream stops
+  being calm for a moment: it is asked for no further, and what is on its
+  way arrives. *(Changed 2026-11-25. As first built, the cache pieces left
+  the list and their requests were cancelled; measured through Tor, that
+  threw away 7 to 32 MiB a run and fetched it again five seconds later.)*
+  A piece leaves the list when playback needs it (a seek), when the room
+  shrinks, and when the cache stops taking what it is given.
 - **The pool** does not shrink toward four while cache work is waiting.
   Rating, ejecting and rotating apply to it as they do when playback wants
   more than it gets.
 
 ### Hand-off
 
-- Every verified piece of the playing file is offered to the cache once,
-  oldest first, before it is deleted. What is kept behind the read position
-  (about 30 s) is the time the cache has to take it.
+- Every verified piece of the playing file is offered to the cache once
+  before it is deleted. What is kept behind the read position (about 30 s)
+  is the time the cache has to take it.
+- Order: what lies behind the reader first, oldest first, since it is the
+  next to be deleted; then what was fetched for the cache, which holds its
+  room; then what lies ahead of the reader.
 - Hand-off never holds playback back. If the cache is slower than the film,
   pieces are deleted when their room is needed, and counted as missed.
-- The cache says what it already holds; that is not sent.
+- **Nothing is fetched for a cache that is not keeping up.** While a played
+  piece behind the reader is waiting for the cache, no new piece is fetched
+  for it. *(Added 2026-11-25 after review: otherwise what the cache missed
+  was wanted, fetched again, handed off ahead of what was being played, and
+  that was missed in turn: two thirds of a film came through Tor twice in a
+  simulation.)*
+- The cache says what it already holds; that is neither sent nor fetched.
 
 ### Limits
 
@@ -110,7 +125,8 @@ What fill fetches:
   32 MiB of the cache budget, and the hard cap inside the engine counts
   them like any other piece.
 - **Rate:** a setting, for fill only. Default 4 Mbit/s on devices with four
-  cores or fewer (under half a Shield core), no cap elsewhere. *(Call: a
+  cores or fewer (under half a Shield core), no cap elsewhere. The allowance
+  is earned with time, from nothing. *(Call: a
   plain rate, not "what leaves one core idle": an Android app cannot read
   how busy the device is, only how busy it is itself.)*
 - **Started by playback:** fill begins once a reader has opened and the
@@ -122,6 +138,10 @@ What fill fetches:
 
 ```rust
 pub trait CacheSink: Send + Sync + 'static {
+    /// A stream of this torrent has started: its info dictionary (which
+    /// holds the piece hashes, so the cache can check every piece itself),
+    /// its files, and which of them is being played.
+    fn started(&self, _torrent: &Torrent) {}
     /// Pieces of this torrent the cache wants beyond what is being played.
     fn wanted(&self, info_hash: [u8; 20]) -> Vec<Range<u32>>;
     /// Whether the cache already holds this piece.
@@ -132,7 +152,15 @@ pub trait CacheSink: Send + Sync + 'static {
 ```
 
 A sink that writes to a folder comes first, for tests and for measuring what
-fill costs through Tor. The Veilid sender implements the same trait later.
+fill costs through Tor (`core/src/dir_sink.rs`: `<folder>/<info hash>/info`
+and `<folder>/<info hash>/pieces/<index>`). The Veilid sender implements the
+same trait later.
+
+Two pieces are handed off at a time. A hand-off that fails, or takes over a
+minute, rests cache duty for five seconds, and what had been begun for the
+cache and has not arrived is given back. While a hand-off hangs, played
+pieces soon wait behind the reader, and then nothing more is fetched for
+the cache either (at most the 32 MiB of staging before that).
 
 ### What it would touch
 
