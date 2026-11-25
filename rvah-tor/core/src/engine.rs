@@ -209,8 +209,14 @@ struct Stream {
     /// The stream has been ready once. It stays ready: what happens to the
     /// buffer after playback starts is the player's business.
     was_ready: std::sync::atomic::AtomicBool,
-    /// How fast the stream takes data in, read whenever its status is.
+    /// How fast the stream takes data in, read whenever its status is and
+    /// once a second by its own task.
     inflow: Mutex<crate::adapt::Inflow>,
+    /// The first buffer has been there: what makes a stream ready, held or
+    /// taken by a player that opened early. That a reader has opened the
+    /// stream does not say so, and the pool waits for this before it
+    /// replaces the tunnels that have delivered nothing.
+    first_buffer: std::sync::atomic::AtomicBool,
     /// The player's typical reading rate in bit/s, once one was measured.
     measured_bps: std::sync::atomic::AtomicU64,
     /// Cache duty for this stream, when a cache is attached.
@@ -414,6 +420,7 @@ impl Engine {
             reaches: Mutex::default(),
             was_ready: std::sync::atomic::AtomicBool::new(false),
             inflow: Mutex::default(),
+            first_buffer: std::sync::atomic::AtomicBool::new(false),
             measured_bps: std::sync::atomic::AtomicU64::new(0),
             duty: lock(&self.cache_sink).clone().map(|sink| {
                 Arc::new(DutyShared {
@@ -565,11 +572,11 @@ impl Engine {
                 .into();
                 // A file shorter than the target is ready once it is all
                 // held, and a stream that was ready stays ready.
-                if status.buffered_s >= status.needed_s
-                    || held_to_the_end
-                    || stream.was_ready.load(Ordering::Relaxed)
-                {
+                if status.buffered_s >= status.needed_s || held_to_the_end {
+                    stream.first_buffer.store(true, Ordering::Relaxed);
                     stream.was_ready.store(true, Ordering::Relaxed);
+                }
+                if stream.was_ready.load(Ordering::Relaxed) {
                     status.state = State::Ready;
                 } else {
                     status.stage = Some(if transport_ready {
@@ -1192,9 +1199,19 @@ impl StreamTask {
             chosen
                 .handle
                 .set_urgency(urgency_of(&self.stream, &chosen, player));
-            let ready = buffered >= NEEDED_S
-                || buffered >= remaining
-                || self.stream.was_ready.load(Ordering::Relaxed);
+            // The first buffer is there: held, or already taken by a
+            // player that opened the stream before it was ready.
+            let needed = {
+                let mut inflow = lock(&self.stream.inflow);
+                if let Some(live) = chosen.handle.live() {
+                    inflow.observe(Instant::now(), live.stats_snapshot().fetched_bytes);
+                }
+                crate::adapt::needed_s(inflow.bytes_per_s(), rate)
+            };
+            if player >= needed || buffered >= remaining {
+                self.stream.first_buffer.store(true, Ordering::Relaxed);
+            }
+            let ready = self.stream.first_buffer.load(Ordering::Relaxed);
             let spare_work =
                 self.plan_cache_duty(&chosen, position, buffered, player, target, cap, rate);
             let actions = pool.tick(

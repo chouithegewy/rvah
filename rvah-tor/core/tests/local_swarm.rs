@@ -1141,3 +1141,32 @@ async fn a_look_at_the_end_of_the_file_before_it_is_held_is_served_first() {
         "the read-ahead was dropped for a look at the end of the file"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_opened_before_its_first_buffer_keeps_its_tunnels() {
+    // A host may open a stream as soon as its file is known and let the
+    // player decide when it has enough. That is not the moment the pool
+    // waits for to replace the tunnels that have delivered nothing: three
+    // seconds in they have hardly been asked. 64 MiB said to last 64 s over
+    // a connection that carries what the film plays: the first buffer takes
+    // ten seconds.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::LoopbackTransport::throttled(swarm.seeder_addr(), 1 << 20);
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(64);
+    let id = engine.prepare(request).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut data = vec![0; 64 << 10];
+    reader.read(&mut data).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let st = engine.status(&id).unwrap();
+    assert!(st.buffered_s < 9.0, "{st:?}");
+    assert_eq!(st.tunnels_ejected, 0, "{st:?}");
+    // Once the first buffer is there, those that delivered nothing go.
+    let st = support::wait_for(&engine, &id, |s| s.tunnels_ejected > 0, WAIT).await;
+    assert!(st.buffered_s + st.player_lead_s >= 5.0, "{st:?}");
+}
