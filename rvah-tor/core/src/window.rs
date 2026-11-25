@@ -139,6 +139,25 @@ pub fn plan(
     target_s: f32,
     budget: u64,
 ) -> Option<Plan> {
+    plan_keeping(layout, play_pos, rate_bps, target_s, budget, None)
+}
+/// The piece up to which a read-ahead is kept: the end of the one last
+/// applied, as long as the reader is still inside it. After a seek out of
+/// it there is nothing to keep.
+pub fn keep_until(previous: Option<&Range<u32>>, reading: u32) -> Option<u32> {
+    previous.filter(|r| r.contains(&reading)).map(|r| r.end)
+}
+/// Plans as [`plan`] does, without giving back what the read-ahead already
+/// reaches: every piece before `keep_until` stays in it, the budget
+/// permitting.
+pub fn plan_keeping(
+    layout: &Layout,
+    play_pos: u64,
+    rate_bps: u64,
+    target_s: f32,
+    budget: u64,
+    keep_until: Option<u32>,
+) -> Option<Plan> {
     if budget < 32 * MIB || layout.piece_len == 0 {
         return None;
     }
@@ -147,7 +166,13 @@ pub fn plan(
     // NaN and negative seconds count as none; the cast saturates.
     let bytes_for = |seconds: f32| (rate as f64 / 8.0 * f64::from(seconds.max(0.0))) as u64;
     let left = layout.file_len.saturating_sub(pos);
-    let wanted = bytes_for(target_s).max(8 * MIB).min(left);
+    // From the read position to the start of the piece the read-ahead is
+    // kept up to.
+    let kept = keep_until.map_or(0, |until| {
+        (u64::from(until) * u64::from(layout.piece_len))
+            .saturating_sub(layout.file_offset.saturating_add(pos))
+    });
+    let wanted = bytes_for(target_s).max(8 * MIB).max(kept).min(left);
     let base = bytes_for(target_s.min(BASE_READ_AHEAD_S))
         .max(8 * MIB)
         .min(left);
@@ -339,5 +364,40 @@ mod tests {
         let p = plan(&layout, 1024 * MIB, 37_000_000, 67.5, 128 * MIB).unwrap();
         assert!(p.read_ahead_s < 30.0, "{}", p.read_ahead_s);
         assert!(p.low_storage);
+    }
+    #[test]
+    fn a_smaller_estimate_does_not_give_back_what_the_read_ahead_already_reaches() {
+        let l = layout();
+        // Sized for 40 Mbit/s, thirty seconds reach this far.
+        let big = plan(&l, 1024 * MIB, 40_000_000, 30.0, 256 * MIB).unwrap();
+        let reached = big.urgent.last().unwrap() + 1;
+        // A moment later the estimate is 10 Mbit/s. Planned afresh, the
+        // read-ahead would end much sooner, and everything asked for beyond
+        // that would be cancelled and thrown away as it arrived.
+        let afresh = plan(&l, 1024 * MIB, 10_000_000, 30.0, 256 * MIB).unwrap();
+        assert!(afresh.urgent.len() < big.urgent.len());
+        let kept =
+            plan_keeping(&l, 1024 * MIB, 10_000_000, 30.0, 256 * MIB, Some(reached)).unwrap();
+        assert_eq!(kept.urgent, big.urgent);
+        assert!(!kept.low_storage);
+        // As the reader moves on, the far end stays where it was until the
+        // read-ahead is shorter than its target again.
+        let later =
+            plan_keeping(&l, 1040 * MIB, 10_000_000, 30.0, 256 * MIB, Some(reached)).unwrap();
+        assert_eq!(later.urgent.last().unwrap() + 1, reached);
+        // The budget still rules.
+        let tight =
+            plan_keeping(&l, 1024 * MIB, 10_000_000, 30.0, 64 * MIB, Some(reached)).unwrap();
+        assert!(tight.urgent.len() < big.urgent.len());
+    }
+    #[test]
+    fn the_read_ahead_is_kept_only_while_the_reader_is_inside_it() {
+        assert_eq!(keep_until(None, 5), None);
+        // Reading on inside it.
+        assert_eq!(keep_until(Some(&(10..40)), 10), Some(40));
+        assert_eq!(keep_until(Some(&(10..40)), 39), Some(40));
+        // A seek out of it, forwards or back: nothing of it is kept.
+        assert_eq!(keep_until(Some(&(10..40)), 40), None);
+        assert_eq!(keep_until(Some(&(10..40)), 3), None);
     }
 }

@@ -767,8 +767,9 @@ async fn an_unknown_runtime_is_resized_from_what_the_player_reads() {
     let mut buffer = vec![0u8; 250_000];
     let began = Instant::now();
     let mut taken = 0u64;
-    // 5 MB a second for 16 seconds, never ahead of the clock.
-    while began.elapsed() < Duration::from_secs(16) {
+    // 5 MB a second for 28 seconds, never ahead of the clock: a rate is
+    // taken from 24 seconds of steady reading at least.
+    while began.elapsed() < Duration::from_secs(28) {
         let due = (began.elapsed().as_secs_f64() * 5_000_000.0) as u64;
         if taken >= due {
             tokio::time::sleep(Duration::from_millis(10)).await;

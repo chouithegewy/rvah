@@ -74,6 +74,10 @@ const SPAN_S: u64 = 10;
 /// A span still counts as steady reading with this many seconds in which a
 /// read had to wait.
 const WAITS_TOLERATED: usize = 2;
+/// A rate is taken from this many spans of steady reading at least: 24
+/// seconds of it. A player that fills a buffer of its own reads far faster
+/// than it plays for ten or fifteen seconds; alone, that is no measurement.
+const SPANS_NEEDED: usize = 15;
 
 /// How fast the player really reads, for sizing the read-ahead when the
 /// film's bitrate is not known or runs above its average.
@@ -148,6 +152,9 @@ impl Consumption {
             if every_second && waits <= WAITS_TOLERATED {
                 spans.push(read.iter().flatten().map(|(bytes, _)| bytes).sum::<u64>());
             }
+        }
+        if spans.len() < SPANS_NEEDED {
+            return None;
         }
         spans.sort_unstable();
         spans
@@ -314,23 +321,23 @@ mod tests {
             reads.record(t + s(i), 3_000_000, true);
         }
         assert_eq!(reads.typical_bps(t + s(60)), None);
-        // Then it is paced by the player for twenty seconds.
-        for i in 60..80 {
+        // Then it is paced by the player for thirty seconds.
+        for i in 60..90 {
             reads.record(t + s(i), 1_000_000, false);
         }
-        assert_eq!(reads.typical_bps(t + s(80)), Some(8_000_000));
+        assert_eq!(reads.typical_bps(t + s(90)), Some(8_000_000));
     }
     #[test]
-    fn under_ten_seconds_of_reading_there_is_no_rate_and_old_reads_are_forgotten() {
+    fn under_24_seconds_of_steady_reading_there_is_no_rate_and_old_reads_are_forgotten() {
         let t = Instant::now();
         let mut reads = Consumption::new();
         assert_eq!(reads.typical_bps(t), None);
-        for i in 0..9 {
+        for i in 0..23 {
             reads.record(t + s(i), 1_000_000, false);
         }
-        assert_eq!(reads.typical_bps(t + s(9)), None);
-        reads.record(t + s(9), 1_000_000, false);
-        assert_eq!(reads.typical_bps(t + s(10)), Some(8_000_000));
+        assert_eq!(reads.typical_bps(t + s(23)), None);
+        reads.record(t + s(23), 1_000_000, false);
+        assert_eq!(reads.typical_bps(t + s(24)), Some(8_000_000));
         // Two minutes without a read: nothing recent to go by.
         assert_eq!(reads.typical_bps(t + s(130)), None);
     }
@@ -365,5 +372,21 @@ mod tests {
             reads.record(t + s(i), 5_000_000, i % 9 == 0);
         }
         assert_eq!(reads.typical_bps(t + s(60)), Some(40_000_000));
+    }
+    #[test]
+    fn a_player_filling_its_buffer_is_not_a_measurement() {
+        let t = Instant::now();
+        let mut reads = Consumption::new();
+        // Fourteen seconds at five times the film's megabyte a second, never
+        // waiting: a player taking what is ready into a buffer of its own.
+        for i in 0..14 {
+            reads.record(t + s(i), 5_000_000, false);
+        }
+        assert_eq!(reads.typical_bps(t + s(14)), None);
+        // Then it reads as it plays. Soon most of what is remembered is that.
+        for i in 14..60 {
+            reads.record(t + s(i), 1_000_000, false);
+        }
+        assert_eq!(reads.typical_bps(t + s(60)), Some(8_000_000));
     }
 }

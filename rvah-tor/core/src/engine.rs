@@ -195,6 +195,8 @@ struct Stream {
     read_ahead_s: AtomicU32,
     /// How long a read-ahead this stream needs, learnt as it plays.
     read_ahead: Mutex<crate::adapt::ReadAhead>,
+    /// The pieces of the read-ahead as it was last applied.
+    reaches: Mutex<Option<std::ops::Range<u32>>>,
     /// The stream has been ready once. It stays ready: what happens to the
     /// buffer after playback starts is the player's business.
     was_ready: std::sync::atomic::AtomicBool,
@@ -398,6 +400,7 @@ impl Engine {
             extra_peers: lock(&self.extra_peers).clone(),
             read_ahead_s: AtomicU32::new(0),
             read_ahead: Mutex::default(),
+            reaches: Mutex::default(),
             was_ready: std::sync::atomic::AtomicBool::new(false),
             measured_bps: std::sync::atomic::AtomicU64::new(0),
             duty: lock(&self.cache_sink).clone().map(|sink| {
@@ -1305,12 +1308,23 @@ fn bitrate_bps(file_bytes: u64, runtime_s: Option<u32>) -> u64 {
 /// 8 Mbit/s until then.
 fn sizing_rate(stream: &Stream, chosen: &Chosen) -> u64 {
     let measured = stream.measured_bps.load(Ordering::Relaxed);
-    if stream.runtime_s.is_some_and(|runtime| runtime > 0) {
-        chosen.bitrate_bps.max(measured)
-    } else if measured > 0 {
-        measured
-    } else {
-        chosen.bitrate_bps
+    let average = stream
+        .runtime_s
+        .is_some_and(|runtime| runtime > 0)
+        .then_some(chosen.bitrate_bps);
+    sized_for(average, measured)
+}
+
+/// The bitrate to size a stream for, from the film's average (when its
+/// runtime is known) and what the player was measured to read (0 when it
+/// was not).
+fn sized_for(average: Option<u64>, measured: u64) -> u64 {
+    match average {
+        // More than three times the film's average is a player filling a
+        // buffer of its own, not the film.
+        Some(average) => average.max(measured.min(average.saturating_mul(3))),
+        None if measured > 0 => measured,
+        None => DEFAULT_BITRATE_BPS,
     }
 }
 
@@ -1367,8 +1381,21 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
     let pos = stream.playback.position.load(Ordering::SeqCst);
     stream.low_storage.store(cap < 256 * MIB, Ordering::Relaxed);
     let wanted = lock(&stream.read_ahead).target_s();
-    let plan = window::plan(&chosen.layout, pos, rate_bps(stream, chosen), wanted, cap)
+    // What the read-ahead already reaches is not given back while the
+    // reader is inside it: a lower estimate of the bitrate, or a target
+    // that has shrunk, only stops its far end from moving on for a while.
+    // Giving pieces back cancelled what had been asked for, and megabytes
+    // of answers were thrown away as they arrived.
+    let reading = chosen.layout.pieces(pos, pos.saturating_add(1)).start;
+    let keep = window::keep_until(lock(&stream.reaches).as_ref(), reading);
+    let rate = rate_bps(stream, chosen);
+    let plan = window::plan_keeping(&chosen.layout, pos, rate, wanted, cap, keep)
         .ok_or_else(|| anyhow::anyhow!("not enough free storage"))?;
+    *lock(&stream.reaches) = plan
+        .urgent
+        .first()
+        .zip(plan.urgent.last())
+        .map(|(first, last)| *first..*last + 1);
     stream
         .read_ahead_s
         .store(plan.read_ahead_s.to_bits(), Ordering::Relaxed);
@@ -1593,6 +1620,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stream_is_sized_for_the_film_and_for_what_the_player_reads_within_reason() {
+        // Nothing known: 8 Mbit/s. Only a measurement: that.
+        assert_eq!(sized_for(None, 0), 8_000_000);
+        assert_eq!(sized_for(None, 40_000_000), 40_000_000);
+        // The film's average, and more when this part of it runs above it.
+        assert_eq!(sized_for(Some(6_000_000), 0), 6_000_000);
+        assert_eq!(sized_for(Some(6_000_000), 4_000_000), 6_000_000);
+        assert_eq!(sized_for(Some(6_000_000), 9_000_000), 9_000_000);
+        // Not five times its average: that is a player filling a buffer of
+        // its own, not the film. Three times is the most that is believed.
+        assert_eq!(sized_for(Some(6_000_000), 30_000_000), 18_000_000);
+    }
     #[test]
     fn bitrate_comes_from_the_runtime_or_defaults_to_8_mbit() {
         assert_eq!(bitrate_bps(1_000_000, Some(8)), 1_000_000);
