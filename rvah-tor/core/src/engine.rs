@@ -1068,7 +1068,8 @@ impl StreamTask {
                 duty,
                 chosen.handle.clone(),
                 self.stream.info_hash,
-                chosen.layout.total_pieces,
+                chosen.layout.clone(),
+                self.stream.playback.clone(),
             )))
         });
         loop {
@@ -1249,7 +1250,11 @@ impl StreamTask {
         };
         let layout = &chosen.layout;
         let wanted_s = lock(&self.stream.read_ahead).target_s();
-        let Some(plan) = window::plan(layout, position, rate, wanted_s, cap) else {
+        // The plan the window is applied with: what the read-ahead already
+        // reaches is kept, and that room is not the cache's to take.
+        let reading = layout.pieces(position, position.saturating_add(1)).start;
+        let keep = window::keep_until(lock(&self.stream.reaches).as_ref(), reading);
+        let Some(plan) = window::plan_keeping(layout, position, rate, wanted_s, cap, keep) else {
             return false;
         };
         let held: HashSet<u32> = chosen
@@ -1276,11 +1281,15 @@ impl StreamTask {
             held: &held,
             playback: &plan.window,
             will_play: layout.pieces(position, layout.file_len),
+            reading,
+            cache_has: &|piece| duty.sink.has(self.stream.info_hash, piece),
             piece_len: layout.piece_len,
             room,
             rate_cap_bps: duty.rate_cap_bps,
         });
-        !staged.is_empty()
+        // Spare work for the tunnels is what is still to be fetched: pieces
+        // that only wait to be handed off give them nothing to do.
+        staged.iter().any(|piece| !held.contains(piece))
     }
 
     /// Reports the stream dead, then removes its torrent and files. Dead
@@ -1479,17 +1488,33 @@ fn apply_window(
                         && *p >= chosen.layout.pieces(pos, pos.saturating_add(1)).start)
         })
         .collect();
-    chosen.handle.forget_pieces(&forget)?;
-    if let Some(duty) = &stream.duty {
-        lock(&duty.state).forgotten(&forget);
+    // The engine does not let go of the piece a reader is on, nor of the one
+    // after it. Such a piece stays for now: it is charged with what is held
+    // below, and it is let go at a later refresh. (A piece of the next file,
+    // fetched for the cache, can be that piece when the reader is at the
+    // end of this file; failing here ended the stream.)
+    if let Err(error) = chosen.handle.forget_pieces(&forget)
+        && error.downcast_ref::<librqbit::PiecesRefused>().is_none()
+    {
+        return Err(error);
     }
     // Charge every held or permitted piece once, including missing pieces in
     // flight. The additional reserve covers work finishing during cancellation.
-    let held = chosen
+    let held: HashSet<u32> = chosen
         .handle
         .have_pieces_in(0..chosen.layout.total_pieces)
-        .unwrap_or_default();
-    let mut reserved: HashSet<u32> = held.into_iter().collect();
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if let Some(duty) = &stream.duty {
+        let gone: Vec<u32> = forget
+            .iter()
+            .copied()
+            .filter(|p| !held.contains(p))
+            .collect();
+        lock(&duty.state).forgotten(&gone);
+    }
+    let mut reserved: HashSet<u32> = held;
     for range in &window {
         reserved.extend(range.clone());
     }
@@ -1517,8 +1542,15 @@ async fn hand_off(
     duty: Arc<DutyShared>,
     handle: Arc<ManagedTorrent>,
     info_hash: InfoHash,
-    total_pieces: u32,
+    layout: window::Layout,
+    playback: Arc<crate::reader::Playback>,
 ) {
+    let total_pieces = layout.total_pieces;
+    // The piece the reader is on: what lies before it is deleted first.
+    let reading = || {
+        let pos = playback.position.load(Ordering::SeqCst);
+        layout.pieces(pos, pos.saturating_add(1)).start
+    };
     let mut in_hand = tokio::task::JoinSet::new();
     let mut again = tokio::time::interval(Duration::from_millis(200));
     again.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1528,7 +1560,7 @@ async fn hand_off(
             Some(_) = in_hand.join_next() => {}
         }
         let held = handle.have_pieces_in(0..total_pieces).unwrap_or_default();
-        let next = lock(&duty.state).next_hand_offs(&held, Instant::now());
+        let next = lock(&duty.state).next_hand_offs(&held, reading(), Instant::now());
         for piece in next {
             let (duty, handle) = (duty.clone(), handle.clone());
             in_hand.spawn(async move {

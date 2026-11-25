@@ -237,3 +237,42 @@ async fn without_a_cache_nothing_is_staged_or_counted() {
         (0, 0, 0, 0)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piece_of_the_next_file_held_for_the_cache_does_not_end_the_stream() {
+    // A pack of two files; the cache wants all of it, so the next episode
+    // is fetched for it while this one plays. The player then seeks into
+    // the last piece of the file it is playing. The first piece of the next
+    // file lies right behind that one, and the engine will not let go of
+    // the piece after a reader's position. When the cache has taken that
+    // piece and the companion tries to delete it, it is refused: it has to
+    // wait, not bring the stream down.
+    let swarm = Swarm::with_files(&[("e02.mkv", 16 * MIB), ("e01.mkv", 24 * MIB)]).await;
+    // Four seconds a piece, two at a time.
+    let sink = RecordingSink::new(true, Duration::from_secs(4));
+    let (engine, id) = ready(&swarm, &sink, 256 * MIB, 24).await;
+    let reader = engine.open(&id, 0).await.unwrap();
+    until(
+        "something to be staged for the cache",
+        Duration::from_secs(30),
+        || engine.status(&id).unwrap().cache_staged_bytes > 0,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop(reader);
+    let mut reader = engine.open(&id, 23 * MIB + 10).await.unwrap();
+    let mut byte = [0u8; 16];
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(25) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let read = reader.read(&mut byte).await;
+        let status = engine.status(&id).unwrap();
+        assert!(
+            read.is_ok() && status.state != State::Dead,
+            "{:.1} s after the seek: read {read:?}, {:?} {:?}",
+            began.elapsed().as_secs_f32(),
+            status.state,
+            status.dead_reason
+        );
+    }
+}
