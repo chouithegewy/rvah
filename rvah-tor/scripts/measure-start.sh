@@ -2,7 +2,7 @@
 # Measures how long rvah-tor-cli takes to go from a bare info hash to a stream
 # that is ready (10 s of video buffered), and prints a table.
 #
-# Usage: scripts/measure-start.sh [-n RUNS] [-t TIMEOUT_S] [-b CLI] [-l LOGDIR] [-p POOL] [-w PLAY_S] [-B BUFFER_S] [-a] FILM=HASH[:RUNTIME_S]...
+# Usage: scripts/measure-start.sh [-n RUNS] [-t TIMEOUT_S] [-b CLI] [-l LOGDIR] [-p POOL] [-w PLAY_S] [-B BUFFER_S] [-f FROM_S] [-c WANT] [-a] FILM=HASH[:RUNTIME_S]...
 #
 #   FILM=HASH  a title for the table and the 40-hex-digit info hash. Hashes are
 #              only ever read from the command line; they are never printed,
@@ -26,6 +26,12 @@
 #              then at playback speed (default 0: read at exactly the bitrate).
 #              A runtime shorter than the film's real one plays it faster,
 #              which stands in for a higher bitrate.
+#   -f SECONDS start playback this many seconds into the film (default 0).
+#   -c WANT    give every run a folder cache of its own, deleted afterwards,
+#              that asks for `nothing` beyond what is played (hand-off only),
+#              for the rest of the playing `file`, or for `everything`. The
+#              table then says how much was handed to it, how much of that
+#              was fetched for it alone, and how many pieces it missed.
 #   -a         run on an Android device over adb instead of on this computer.
 #              The device is the one named by $ANDROID_SERIAL, which must be set;
 #              every adb call passes it with -s. Before each run the device must
@@ -43,7 +49,9 @@ use_adb=0
 pool=""
 play_s=0
 player_buffer=0
-while getopts "n:t:b:l:p:w:B:ah" opt; do
+play_from=0
+cache_want=""
+while getopts "n:t:b:l:p:w:B:f:c:ah" opt; do
     case $opt in
         n) runs=$OPTARG ;;
         t) timeout_s=$OPTARG ;;
@@ -52,8 +60,10 @@ while getopts "n:t:b:l:p:w:B:ah" opt; do
         p) pool=$OPTARG ;;
         w) play_s=$OPTARG ;;
         B) player_buffer=$OPTARG ;;
+        f) play_from=$OPTARG ;;
+        c) cache_want=$OPTARG ;;
         a) use_adb=1 ;;
-        *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+        *) sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -62,7 +72,10 @@ if [[ -n $pool ]] && { [[ ! $pool =~ ^[0-9]+$ ]] || ((pool < 4 || pool > 2147483
     echo "-p needs a power of two at least 4" >&2; exit 1
 fi
 [[ $player_buffer =~ ^[0-9]+$ ]] || { echo "-B needs nonnegative whole seconds" >&2; exit 1; }
+[[ $play_from =~ ^[0-9]+$ ]] || { echo "-f needs nonnegative whole seconds" >&2; exit 1; }
+[[ -z $cache_want || $cache_want =~ ^(nothing|file|everything)$ ]] || { echo "-c needs nothing, file or everything" >&2; exit 1; }
 extra_args="--play-s $play_s"
+((play_from > 0)) && extra_args="$extra_args --play-from-s $play_from"
 [[ -n $pool ]] && extra_args="$extra_args --pool $pool"
 ((player_buffer > 0)) && extra_args="$extra_args --player-buffer-s $player_buffer"
 # Playback can include a startup period and a bounded stall allowance.
@@ -139,12 +152,16 @@ device_free() {
 
 # run_one STATE_NAME HASH RUNTIME_S -> the CLI's output on stdout
 run_one() {
-    local state=$1 hash=$2 runtime=$3 runtime_args=""
+    local state=$1 hash=$2 runtime=$3 runtime_args="" kept
     [[ -n $runtime ]] && runtime_args="--runtime-s $runtime"
+    # A fresh folder cache for every run, or the second would find the
+    # first one's pieces in it.
+    if ((use_adb)); then kept=$dev_dir/kept; else kept=$work/kept; fi
+    [[ -n $cache_want ]] && runtime_args="$runtime_args --cache-dir $kept --cache-want $cache_want"
     if ((use_adb)); then
-        adb_shell "umask 077; cd $dev_dir && rm -rf cache && timeout -s KILL $hard_timeout ./rvah-tor-cli start --state $dev_dir/$state --cache $dev_dir/cache --info-hash $hash --timeout-s $timeout_s $runtime_args $extra_args" | tr -d '\r'
+        adb_shell "umask 077; cd $dev_dir && rm -rf cache kept && timeout -s KILL $hard_timeout ./rvah-tor-cli start --state $dev_dir/$state --cache $dev_dir/cache --info-hash $hash --timeout-s $timeout_s $runtime_args $extra_args" | tr -d '\r'
     else
-        rm -rf "$work/cache"
+        rm -rf "$work/cache" "$work/kept"
         # shellcheck disable=SC2086
         timeout -s KILL $hard_timeout "$cli" start --state "$work/$state" --cache "$work/cache" --info-hash "$hash" --timeout-s "$timeout_s" $runtime_args $extra_args
     fi
@@ -190,9 +207,9 @@ jq -s -r '
   def f: if . == null then "-" else tostring end;
   def mb: if . == null then "-" else ((. / 1024 | floor) | tostring) end;
   def mib: if . == null then "-" else ((. / 104857.6 | round) / 10 | tostring) end;
-  "| film | runtime s | run | tor | result | t_tor_ready_s | t_first_peer_s | t_metadata_s | t_ready_s | swaps | peak RSS MB | read MiB | stalls | stall s | lost race MiB | cancelled MiB | repeated | timed out | cpu s |",
-  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
-  (.[] | "| \(.film) | \(.runtime_s | f) | \(.run) | \(.temp) | \(.result) | \(.t_tor_ready_s | f) | \(.t_first_peer_s | f) | \(.t_metadata_s | f) | \(.t_ready_s | f) | \(.swaps | f) | \(.peak_rss_kb | mb) | \(.playback.bytes | mib) | \(.playback.stalls | f) | \(.playback.stall_s | f) | \(.waste.lost_race | mib) | \(.waste.cancelled | mib) | \(.waste.repeated_blocks | f) | \(.waste.timed_out_blocks | f) | \(.cpu_s | f) |")
+  "| film | runtime s | run | tor | result | t_tor_ready_s | t_first_peer_s | t_metadata_s | t_ready_s | swaps | peak RSS MB | read MiB | stalls | stall s | lost race MiB | cancelled MiB | repeated | timed out | cpu s | to cache MiB | fetched for it MiB | missed |",
+  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+  (.[] | "| \(.film) | \(.runtime_s | f) | \(.run) | \(.temp) | \(.result) | \(.t_tor_ready_s | f) | \(.t_first_peer_s | f) | \(.t_metadata_s | f) | \(.t_ready_s | f) | \(.swaps | f) | \(.peak_rss_kb | mb) | \(.playback.bytes | mib) | \(.playback.stalls | f) | \(.playback.stall_s | f) | \(.waste.lost_race | mib) | \(.waste.cancelled | mib) | \(.waste.repeated_blocks | f) | \(.waste.timed_out_blocks | f) | \(.cpu_s | f) | \(.cache.handed_off_bytes | mib) | \(.cache.fill_bytes | mib) | \(.cache.missed_pieces | f) |")
 ' "$results"
 
 [[ -n $logdir ]] && cp "$results" "$logdir/results.jsonl"
