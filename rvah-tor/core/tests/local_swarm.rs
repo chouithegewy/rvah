@@ -738,6 +738,8 @@ async fn a_reader_that_fills_its_own_buffer_is_seen_as_calm() {
     let status = engine.status(&id).unwrap();
     assert!(status.player_lead_s > 20.0, "{}", status.player_lead_s);
     assert_eq!(status.urgency, "calm");
+    // Once ready it stays ready, however little is left behind the reader.
+    assert_eq!(status.state, State::Ready);
     assert!(status.read_ahead_s >= 30.0, "{}", status.read_ahead_s);
     assert_eq!(status.wasted_race_bytes, 0);
 }
@@ -783,4 +785,36 @@ async fn an_unknown_runtime_is_resized_from_what_the_player_reads() {
         (36_000_000..=44_000_000).contains(&rate),
         "the stream is still sized for {rate} bit/s"
     );
+}
+
+#[tokio::test]
+async fn a_stream_read_to_its_end_stays_ready_and_calm() {
+    let swarm = support::Swarm::new(8 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(8); // 8 Mbit/s: the whole file is 8 s
+    let id = engine.prepare(request).await.unwrap();
+    let ready = support::wait_for(
+        &engine,
+        &id,
+        |s| s.state != State::Starting,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(ready.state, State::Ready);
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut buffer = vec![0u8; 64 * 1024];
+    while reader.read(&mut buffer).await.unwrap() > 0 {}
+    // The player took eight seconds of video at once.
+    let lead = engine.status(&id).unwrap().player_lead_s;
+    assert!((6.0..=8.5).contains(&lead), "{lead}");
+    // Once that lead has run out nothing is ready behind the read position,
+    // but nothing is left to fetch either: not a stream about to run dry.
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    let status = engine.status(&id).unwrap();
+    assert_eq!(status.player_lead_s, 0.0);
+    assert_eq!(status.state, State::Ready);
+    assert_eq!(status.urgency, "calm");
 }

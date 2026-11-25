@@ -180,6 +180,9 @@ struct Stream {
     read_ahead_s: AtomicU32,
     /// How long a read-ahead this stream needs, learnt as it plays.
     read_ahead: Mutex<crate::adapt::ReadAhead>,
+    /// The stream has been ready once. It stays ready: what happens to the
+    /// buffer after playback starts is the player's business.
+    was_ready: std::sync::atomic::AtomicBool,
     /// The player's typical reading rate in bit/s, once one was measured.
     measured_bps: std::sync::atomic::AtomicU64,
 }
@@ -354,6 +357,7 @@ impl Engine {
             extra_peers: lock(&self.extra_peers).clone(),
             read_ahead_s: AtomicU32::new(0),
             read_ahead: Mutex::default(),
+            was_ready: std::sync::atomic::AtomicBool::new(false),
             measured_bps: std::sync::atomic::AtomicU64::new(0),
         });
         streams.insert(id.clone(), stream.clone());
@@ -456,20 +460,30 @@ impl Engine {
                 status.timed_out_blocks = waste.timed_out_blocks;
                 status.read_ahead_s = f32::from_bits(stream.read_ahead_s.load(Ordering::Relaxed));
                 status.player_lead_s = lock(&stream.playback.lead).seconds(Instant::now());
-                status.urgency =
-                    match window::urgency_for(status.buffered_s + status.player_lead_s) {
-                        librqbit::Urgency::Calm => "calm",
-                        librqbit::Urgency::Short => "short",
-                        librqbit::Urgency::Starving => "starving",
-                    }
-                    .into();
-                // A file shorter than the target is ready once it is all held.
+                // Everything from the read position to the end is held:
+                // nothing is left to run dry of.
+                let held_to_the_end = held
+                    >= chosen
+                        .file_bytes
+                        .saturating_sub(stream.playback.position.load(Ordering::SeqCst));
+                let urgency = if held_to_the_end {
+                    librqbit::Urgency::Calm
+                } else {
+                    window::urgency_for(status.buffered_s + status.player_lead_s)
+                };
+                status.urgency = match urgency {
+                    librqbit::Urgency::Calm => "calm",
+                    librqbit::Urgency::Short => "short",
+                    librqbit::Urgency::Starving => "starving",
+                }
+                .into();
+                // A file shorter than the target is ready once it is all
+                // held, and a stream that was ready stays ready.
                 if status.buffered_s >= NEEDED_S
-                    || held
-                        >= chosen
-                            .file_bytes
-                            .saturating_sub(stream.playback.position.load(Ordering::SeqCst))
+                    || held_to_the_end
+                    || stream.was_ready.load(Ordering::Relaxed)
                 {
+                    stream.was_ready.store(true, Ordering::Relaxed);
                     status.state = State::Ready;
                 } else {
                     status.stage = Some(if transport_ready {
@@ -544,6 +558,8 @@ impl Engine {
         inner.seek(std::io::SeekFrom::Start(offset)).await?;
         stream.playback.position.store(offset, Ordering::SeqCst);
         *lock(&stream.playback.last_read) = Instant::now();
+        // Whoever reads has been told the stream is ready.
+        stream.was_ready.store(true, Ordering::Relaxed);
         // A new reader, or a seek: nothing is known of the player's buffer.
         lock(&stream.playback.lead).reset();
         // The read-ahead starts again from empty, which is no dip.
@@ -901,6 +917,12 @@ impl StreamTask {
             bitrate_bps: bitrate_bps(file_bytes, self.stream.runtime_s),
             layout,
         };
+        // Known from here on, so that the first reads are counted in seconds
+        // of this film and not of a film of unknown bitrate.
+        self.stream
+            .playback
+            .rate_bps
+            .store(chosen.bitrate_bps, Ordering::Relaxed);
         if refresh_window(&self.stream, &chosen).await.is_err() {
             self.die(DeadReason::Stalled).await;
             return None;

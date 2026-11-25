@@ -96,7 +96,12 @@ reading the code and the measurements:
   block by block (16 KiB), earliest first. The pinned head and tail of the
   file stay with the engine's whole-piece picker.
 - The pieces covering the next 10 s are the **near zone**; the rest of the
-  read-ahead is the **far zone**. They differ only in the rules below.
+  read-ahead is the **far zone**.
+- **Focus** (owner, 2026-11-23). A stream that is short or starving works on
+  the near zone alone: nothing of the far zone is asked for until the stream
+  is calm again. A first trial without this spread a 37 Mbit/s start over
+  the whole read-ahead: 50 Mbit/s arrived, a third of it at the front, and
+  the stream took 54 s to be ready instead of about 30.
 - Nothing "becomes urgent" any more, so nothing is discarded on the way.
 
 ### Each peer gets what it can deliver soon
@@ -131,12 +136,14 @@ reading the code and the measurements:
 - A late near-zone block is asked for again on a different tunnel. At most
   2 copies of a block, 3 when starving. The first copy to arrive wins and
   the others are cancelled, as today.
-- **The piece the player is waiting for.** While the stream is short or
-  starving, once every block of the first missing piece has been asked for,
-  its remaining blocks are asked again as soon as their request is 500 ms
-  old (300 ms when starving), whether or not their peer is still
-  delivering. This is the owner's racing rule, applied to the one piece
-  that holds playback up.
+- **Racing, when nothing is left to ask for.** A stream that is short has
+  the near zone to itself. Once every block of it has been asked for, a
+  peer with room races requests that are merely old, whether or not their
+  peer is still delivering: while starving every near-zone request older
+  than 300 ms, in playback order; while short only those of the piece the
+  player is waiting for, once they are 500 ms old. A block nobody has been
+  asked for always comes before a race. This is the owner's racing rule,
+  held to the moments when the alternative is an idle tunnel.
 - A far-zone block is asked again only when its request is 5 s old.
 - **A budget bounds it.** Repeats may be at most a share of what is being
   requested: 10 % when calm, 25 % when short, 50 % when starving, and at
@@ -149,7 +156,16 @@ reading the code and the measurements:
   the same missing block is asked for on several tunnels and each piece is
   built from blocks that arrived on different circuits.
 
-### How short the stream is, seen from the player
+#### Waking peers
+
+- A peer with nothing to ask for used to be woken by every block any peer
+  received. With a peer held to what it can deliver soon, most peers are in
+  that state most of the time, and at 37 Mbit/s that was over a hundred
+  thousand wake-ups a second. A peer now wakes when one of its own requests
+  is answered, when a piece completes, when the schedule changes, and ten
+  times a second to notice a request turning late.
+
+## How short the stream is, seen from the player
 
 - **Buffer** = seconds ready ahead of the read position **plus the player's
   lead**: how much more video it has taken since it opened than real time
