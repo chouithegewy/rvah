@@ -1063,3 +1063,43 @@ async fn a_look_at_the_end_of_the_file_does_not_cost_the_read_ahead() {
     );
     assert_eq!(status.urgency, "calm");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_fills_fast_is_ready_with_five_seconds() {
+    // 64 MiB said to last 64 s plays 1 MiB a second, and the connection
+    // carries three times that. Ten seconds would be held after three and a
+    // half; it is ready once five are and two seconds have shown the pace.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::LoopbackTransport::throttled(swarm.seeder_addr(), 3 << 20);
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(64);
+    let id = engine.prepare(request).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    assert!((5.0..8.5).contains(&st.buffered_s), "{st:?}");
+    assert_eq!(st.needed_s, 5.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_barely_keeps_up_is_ready_with_ten_seconds() {
+    // The same film over a connection that carries a quarter more than it
+    // plays: nothing says it will stay ahead, and it waits for the ten.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::LoopbackTransport::throttled(swarm.seeder_addr(), 5 << 18);
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(64);
+    let id = engine.prepare(request).await.unwrap();
+    let half = support::wait_for(&engine, &id, |s| s.buffered_s >= 6.0, WAIT).await;
+    assert_eq!(
+        (half.state, half.needed_s),
+        (State::Starting, 10.0),
+        "{half:?}"
+    );
+    let st = support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    assert!(st.buffered_s >= 10.0, "{st:?}");
+}
