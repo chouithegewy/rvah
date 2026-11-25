@@ -218,6 +218,10 @@ pub struct TorrentStateLive {
 }
 
 impl TorrentStateLive {
+    /// Peers that had nothing to ask for look again.
+    pub(crate) fn wake_requesters(&self) {
+        self.new_pieces_notify.notify_waiters();
+    }
     pub(crate) fn set_urgent(&self, cfg: crate::UrgentConfig) -> anyhow::Result<()> {
         // A player's every read hands its schedule over again. With the same
         // pieces in the same order, only how short the stream is can have

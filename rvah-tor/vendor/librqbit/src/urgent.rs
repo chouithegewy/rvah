@@ -356,9 +356,6 @@ impl Urgent {
     pub fn urgency(&self) -> Urgency {
         self.cfg.urgency
     }
-    pub fn config(&self) -> UrgentConfig {
-        self.cfg.clone()
-    }
     /// Whether `cfg` asks for the same pieces, in the same order and zones:
     /// only how short the stream is may differ.
     pub fn same_plan(&self, cfg: &UrgentConfig) -> bool {

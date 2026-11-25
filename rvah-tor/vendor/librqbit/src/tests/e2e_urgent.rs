@@ -705,6 +705,34 @@ async fn the_same_schedule_again_is_not_rebuilt_and_only_the_urgency_is_taken() 
     })?;
     assert_eq!(handle.urgent_stats().rebuilt, built + 1);
     assert_eq!(handle.urgency(), Urgency::Calm);
+
+    // The urgency is said from one thread (a timer) while another hands
+    // over new schedules (the reader). Saying it must never put back a
+    // schedule that has just been replaced.
+    let built = handle.urgent_stats().rebuilt;
+    let said = {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            for round in 0..200_000u32 {
+                handle.set_urgency(if round % 2 == 0 {
+                    Urgency::Short
+                } else {
+                    Urgency::Starving
+                });
+            }
+        })
+    };
+    let rounds = 2_000u64;
+    for round in 0..rounds {
+        let first = if round % 2 == 0 { 0 } else { 1 };
+        handle.set_urgent(UrgentConfig {
+            pieces: (first..4).collect(),
+            near: 2,
+            ..schedule(Urgency::Calm)
+        })?;
+    }
+    said.join().unwrap();
+    assert_eq!(handle.urgent_stats().rebuilt, built + rounds);
     client.stop().await;
     Ok(())
 }

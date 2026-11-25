@@ -254,11 +254,14 @@ impl ManagedTorrent {
     pub fn urgency(&self) -> crate::Urgency {
         self.shared.urgent.lock().urgency()
     }
-    /// Tells the scheduler how short the stream is, and nothing else.
+    /// Tells the scheduler how short the stream is, and nothing else: the
+    /// schedule itself is not read or handed back, so one that another
+    /// thread has just replaced cannot be put back by this.
     pub fn set_urgency(&self, urgency: crate::Urgency) {
-        let mut cfg = self.shared.urgent.lock().config();
-        cfg.urgency = urgency;
-        let _ = self.set_urgent(cfg);
+        let changed = self.shared.urgent.lock().set_urgency(urgency);
+        if changed && let Some(live) = self.live() {
+            live.wake_requesters();
+        }
     }
 
     pub fn add_tunnel(
