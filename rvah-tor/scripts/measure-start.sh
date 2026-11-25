@@ -2,7 +2,7 @@
 # Measures how long rvah-tor-cli takes to go from a bare info hash to a stream
 # that is ready (10 s of video buffered), and prints a table.
 #
-# Usage: scripts/measure-start.sh [-n RUNS] [-t TIMEOUT_S] [-b CLI] [-l LOGDIR] [-p POOL] [-w PLAY_S] [-a] FILM=HASH[:RUNTIME_S]...
+# Usage: scripts/measure-start.sh [-n RUNS] [-t TIMEOUT_S] [-b CLI] [-l LOGDIR] [-p POOL] [-w PLAY_S] [-B BUFFER_S] [-a] FILM=HASH[:RUNTIME_S]...
 #
 #   FILM=HASH  a title for the table and the 40-hex-digit info hash. Hashes are
 #              only ever read from the command line; they are never printed,
@@ -21,6 +21,11 @@
 #              and the result rows (results.jsonl).
 #   -p POOL    set the tunnel pool (4, 8, 16, ...); default follows the device.
 #   -w PLAY_S  after ready, pace a real reader for this many seconds (default 0).
+#   -B SECONDS read like a player that keeps this many seconds of video in a
+#              buffer of its own: as fast as it can until the buffer is full,
+#              then at playback speed (default 0: read at exactly the bitrate).
+#              A runtime shorter than the film's real one plays it faster,
+#              which stands in for a higher bitrate.
 #   -a         run on an Android device over adb instead of on this computer.
 #              The device is the one named by $ANDROID_SERIAL, which must be set;
 #              every adb call passes it with -s. Before each run the device must
@@ -37,7 +42,8 @@ logdir=""
 use_adb=0
 pool=""
 play_s=0
-while getopts "n:t:b:l:p:w:ah" opt; do
+player_buffer=0
+while getopts "n:t:b:l:p:w:B:ah" opt; do
     case $opt in
         n) runs=$OPTARG ;;
         t) timeout_s=$OPTARG ;;
@@ -45,8 +51,9 @@ while getopts "n:t:b:l:p:w:ah" opt; do
         l) logdir=$OPTARG ;;
         p) pool=$OPTARG ;;
         w) play_s=$OPTARG ;;
+        B) player_buffer=$OPTARG ;;
         a) use_adb=1 ;;
-        *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+        *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -54,8 +61,10 @@ shift $((OPTIND - 1))
 if [[ -n $pool ]] && { [[ ! $pool =~ ^[0-9]+$ ]] || ((pool < 4 || pool > 2147483648 || (pool & (pool - 1)) != 0)); }; then
     echo "-p needs a power of two at least 4" >&2; exit 1
 fi
+[[ $player_buffer =~ ^[0-9]+$ ]] || { echo "-B needs nonnegative whole seconds" >&2; exit 1; }
 extra_args="--play-s $play_s"
 [[ -n $pool ]] && extra_args="$extra_args --pool $pool"
+((player_buffer > 0)) && extra_args="$extra_args --player-buffer-s $player_buffer"
 # Playback can include a startup period and a bounded stall allowance.
 [[ $runs =~ ^[1-9][0-9]*$ && $timeout_s =~ ^[1-9][0-9]*$ ]] || { echo "-n and -t need positive numbers" >&2; exit 1; }
 hard_timeout=$((timeout_s + play_s + 90))
@@ -180,9 +189,10 @@ done
 jq -s -r '
   def f: if . == null then "-" else tostring end;
   def mb: if . == null then "-" else ((. / 1024 | floor) | tostring) end;
-  "| film | runtime s | run | tor | result | t_tor_ready_s | t_first_peer_s | t_metadata_s | t_ready_s | swaps | peak RSS MB |",
-  "|---|---|---|---|---|---|---|---|---|---|---|",
-  (.[] | "| \(.film) | \(.runtime_s | f) | \(.run) | \(.temp) | \(.result) | \(.t_tor_ready_s | f) | \(.t_first_peer_s | f) | \(.t_metadata_s | f) | \(.t_ready_s | f) | \(.swaps | f) | \(.peak_rss_kb | mb) |")
+  def mib: if . == null then "-" else ((. / 104857.6 | round) / 10 | tostring) end;
+  "| film | runtime s | run | tor | result | t_tor_ready_s | t_first_peer_s | t_metadata_s | t_ready_s | swaps | peak RSS MB | read MiB | stalls | stall s | lost race MiB | cancelled MiB | repeated | timed out | cpu s |",
+  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+  (.[] | "| \(.film) | \(.runtime_s | f) | \(.run) | \(.temp) | \(.result) | \(.t_tor_ready_s | f) | \(.t_first_peer_s | f) | \(.t_metadata_s | f) | \(.t_ready_s | f) | \(.swaps | f) | \(.peak_rss_kb | mb) | \(.playback.bytes | mib) | \(.playback.stalls | f) | \(.playback.stall_s | f) | \(.waste.lost_race | mib) | \(.waste.cancelled | mib) | \(.waste.repeated_blocks | f) | \(.waste.timed_out_blocks | f) | \(.cpu_s | f) |")
 ' "$results"
 
 [[ -n $logdir ]] && cp "$results" "$logdir/results.jsonl"

@@ -169,7 +169,20 @@ pub struct StreamStatus {
     pub tunnels: u32,
     pub swaps: u32,
     pub tunnels_ejected: u32,
+    /// Everything received and thrown away: the two causes below together.
     pub wasted_bytes: u64,
+    /// Copies of a block that arrived after another copy had won.
+    #[serde(default)]
+    pub wasted_race_bytes: u64,
+    /// Blocks that arrived for a request cancelled when the window moved.
+    #[serde(default)]
+    pub wasted_cancelled_bytes: u64,
+    /// Blocks asked for a second time while the first request was outstanding.
+    #[serde(default)]
+    pub repeated_blocks: u64,
+    /// Blocks asked for again because nothing came for the whole timeout.
+    #[serde(default)]
+    pub timed_out_blocks: u64,
     pub dead_reason: Option<DeadReason>,
 }
 
@@ -203,6 +216,10 @@ mod tests {
             swaps: 0,
             tunnels_ejected: 0,
             wasted_bytes: 0,
+            wasted_race_bytes: 0,
+            wasted_cancelled_bytes: 0,
+            repeated_blocks: 0,
+            timed_out_blocks: 0,
             dead_reason: None,
         }
     }
@@ -229,6 +246,10 @@ mod tests {
             "swaps": 0,
             "tunnels_ejected":0,
             "wasted_bytes": 0,
+            "wasted_race_bytes": 0,
+            "wasted_cancelled_bytes": 0,
+            "repeated_blocks": 0,
+            "timed_out_blocks": 0,
             "dead_reason": null
         });
         let st = status();

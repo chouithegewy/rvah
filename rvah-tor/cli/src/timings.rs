@@ -90,6 +90,10 @@ mod tests {
             tunnels_ejected: 0,
             swaps: 0,
             wasted_bytes: 0,
+            wasted_race_bytes: 0,
+            wasted_cancelled_bytes: 0,
+            repeated_blocks: 0,
+            timed_out_blocks: 0,
             dead_reason: None,
         }
     }

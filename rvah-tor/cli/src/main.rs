@@ -11,6 +11,7 @@
 
 mod args;
 mod playback;
+mod player;
 mod timings;
 
 use std::path::Path;
@@ -92,6 +93,8 @@ async fn run(args: StartArgs) -> i32 {
     let mut max_ahead_bytes = 0u64;
     let mut tunnels_ejected = 0u32;
     let mut wasted_bytes = 0u64;
+    // Lost races, cancelled requests, repeated blocks, timed-out blocks.
+    let mut waste = (0u64, 0u64, 0u64, 0u64);
     let mut last_tunnels = 0u32;
 
     let (result, code) = loop {
@@ -119,6 +122,12 @@ async fn run(args: StartArgs) -> i32 {
             );
             tunnels_ejected = status.tunnels_ejected;
             wasted_bytes = status.wasted_bytes;
+            waste = (
+                status.wasted_race_bytes,
+                status.wasted_cancelled_bytes,
+                status.repeated_blocks,
+                status.timed_out_blocks,
+            );
             last_tunnels = status.tunnels;
         }
 
@@ -131,13 +140,24 @@ async fn run(args: StartArgs) -> i32 {
                 .as_ref()
                 .and_then(|s| s.bitrate_bps)
                 .unwrap_or(8_000_000);
-            player = Some(tokio::spawn(playback::play(
-                engine.clone(),
-                id,
-                args.play_s,
-                rate,
-                play_stats.clone(),
-            )));
+            player = Some(if args.player_buffer_s > 0 {
+                tokio::spawn(player::play(
+                    engine.clone(),
+                    id,
+                    args.play_s,
+                    args.player_buffer_s as f64,
+                    rate,
+                    play_stats.clone(),
+                ))
+            } else {
+                tokio::spawn(playback::play(
+                    engine.clone(),
+                    id,
+                    args.play_s,
+                    rate,
+                    play_stats.clone(),
+                ))
+            });
         }
         let playback_done = if player.as_ref().is_some_and(|p| p.is_finished()) {
             Some(player.take().unwrap().await.is_ok_and(|r| r.is_ok()))
@@ -202,6 +222,10 @@ async fn run(args: StartArgs) -> i32 {
     final_line["tunnels_ejected"] = json!(tunnels_ejected);
     final_line["tunnels"] = json!(last_tunnels);
     final_line["wasted_bytes"] = json!(wasted_bytes);
+    final_line["waste"] = json!({"lost_race": waste.0, "cancelled": waste.1,
+        "repeated_blocks": waste.2, "timed_out_blocks": waste.3});
+    final_line["player"] = json!({"buffer_s": stats.buffer_s, "played_s": tenths(stats.played_s)});
+    final_line["cpu_s"] = json!(cpu_seconds().map(tenths));
     println!("{final_line}");
     code
 }
@@ -233,6 +257,18 @@ async fn clean_up(engine: std::sync::Arc<Engine>, id: Option<StreamId>, cache: &
     if !emptied && cache.exists() {
         eprintln!("rvah-tor-cli: could not delete everything in the cache directory");
     }
+}
+
+/// User plus system CPU seconds of this process, where the system reports
+/// them. The clock ticks 100 times a second on Linux and on Android.
+fn cpu_seconds() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The command name may hold spaces; the fields after it do not. The first
+    // of them is field 3, and the user and system ticks are fields 14 and 15.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let user: u64 = fields.nth(11)?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    Some((user + system) as f64 / 100.0)
 }
 
 /// The peak resident memory of this process in kB (`VmHWM`), where the

@@ -384,6 +384,10 @@ impl Engine {
             swaps: stream.swaps.load(Ordering::Relaxed),
             tunnels_ejected: stream.ejected.load(Ordering::Relaxed),
             wasted_bytes: 0,
+            wasted_race_bytes: 0,
+            wasted_cancelled_bytes: 0,
+            repeated_blocks: 0,
+            timed_out_blocks: 0,
             dead_reason: None,
         };
 
@@ -420,7 +424,12 @@ impl Engine {
                     .unwrap_or(0);
                 status.cache_bytes = self.cache.bytes();
                 status.tunnels = chosen.handle.tunnel_stats().len() as u32;
-                status.wasted_bytes = chosen.handle.urgent_stats().duplicate_bytes;
+                let waste = chosen.handle.urgent_stats();
+                status.wasted_bytes = waste.duplicate_bytes;
+                status.wasted_race_bytes = waste.lost_race_bytes;
+                status.wasted_cancelled_bytes = waste.cancelled_bytes;
+                status.repeated_blocks = waste.raced_blocks;
+                status.timed_out_blocks = waste.timed_out_blocks;
                 // A file shorter than the target is ready once it is all held.
                 if status.buffered_s >= NEEDED_S
                     || held

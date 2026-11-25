@@ -14,6 +14,10 @@ pub struct PlaybackStats {
     pub elapsed_s: f64,
     pub first_read_s: Option<f64>,
     pub eof: bool,
+    /// Seconds of video played by the player model (0 for the paced reader).
+    pub played_s: f64,
+    /// The player model's own buffer in seconds (0 for the paced reader).
+    pub buffer_s: f64,
 }
 impl PlaybackStats {
     pub fn record_wait(&mut self, wait: Duration) {

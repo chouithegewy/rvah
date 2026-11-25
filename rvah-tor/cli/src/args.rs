@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: rvah-tor-cli start --state DIR --cache DIR --info-hash HEX \
-[--tracker URL]... [--runtime-s N] [--timeout-s N] [--pool N] [--play-s N]";
+[--tracker URL]... [--runtime-s N] [--timeout-s N] [--pool N] [--play-s N] [--player-buffer-s N]";
 
 /// The default for `--timeout-s`.
 const DEFAULT_TIMEOUT_S: u64 = 180;
@@ -24,6 +24,9 @@ pub struct StartArgs {
     pub timeout_s: u64,
     pub pool: Option<u32>,
     pub play_s: u64,
+    /// Seconds of video the reader holds for itself, like a real player; 0
+    /// reads at exactly the video's bitrate with no buffer of its own.
+    pub player_buffer_s: u64,
 }
 
 /// Parses the arguments after the program name.
@@ -43,6 +46,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
     let mut timeout_s = DEFAULT_TIMEOUT_S;
     let mut pool = None;
     let mut play_s = 0;
+    let mut player_buffer_s = 0;
     while let Some(flag) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match flag.as_str() {
@@ -77,6 +81,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
                     .parse()
                     .map_err(|_| "--play-s must be a nonnegative whole number of seconds")?;
             }
+            "--player-buffer-s" => {
+                player_buffer_s = value("--player-buffer-s")?.parse().map_err(
+                    |_| "--player-buffer-s must be a nonnegative whole number of seconds",
+                )?;
+            }
             "--timeout-s" => {
                 timeout_s = value("--timeout-s")?
                     .parse()
@@ -97,6 +106,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
         timeout_s,
         pool,
         play_s,
+        player_buffer_s,
     })
 }
 
@@ -207,5 +217,14 @@ mod tests {
         assert!(parse(full(&["--play-s", "-1"])).is_err());
         assert_eq!(parse(full(&[])).unwrap().play_s, 0);
         assert_eq!(parse(full(&[])).unwrap().pool, None);
+    }
+    #[test]
+    fn the_player_buffer_is_whole_seconds_and_off_by_default() {
+        assert_eq!(parse(full(&[])).unwrap().player_buffer_s, 0);
+        let parsed = parse(full(&["--player-buffer-s", "50"])).unwrap();
+        assert_eq!(parsed.player_buffer_s, 50);
+        assert!(parse(full(&["--player-buffer-s", "-1"])).is_err());
+        assert!(parse(full(&["--player-buffer-s", "long"])).is_err());
+        assert!(parse(full(&["--player-buffer-s"])).is_err());
     }
 }
