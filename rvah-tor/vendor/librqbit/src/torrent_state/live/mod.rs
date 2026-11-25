@@ -381,6 +381,14 @@ impl TorrentStateLive {
     }
 
     #[track_caller]
+    /// The notification a peer's requester waits on for its own freed
+    /// request slots, for tests that fire it from outside.
+    #[cfg(test)]
+    pub(crate) fn peer_request_slots(&self, addr: SocketAddr) -> Option<Arc<Notify>> {
+        self.peers
+            .with_live(addr, |live| live.request_slots_changed())
+    }
+
     pub(crate) fn spawn(
         &self,
         span: tracing::Span,
@@ -1892,16 +1900,12 @@ impl PeerHandler {
             // requests is answered and it has room again: not on every block
             // every other peer receives.
             let new_piece_notify = self.state.new_pieces_notify.notified();
+            // The notification itself is held, not a future around it: it
+            // sees every `notify_waiters` from the moment it is created, and
+            // it is polled in one place only, so it can never be polled
+            // again after it has completed.
             let own_slots = self.request_slots_changed();
-            let own_slot_freed = async {
-                match own_slots.as_ref() {
-                    Some(slots) => slots.notified().await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::pin!(own_slot_freed);
-            // Polled once so that it is registered before the request below.
-            let _ = futures::poll!(own_slot_freed.as_mut());
+            let own_slot_freed = own_slots.as_ref().map(|slots| slots.notified());
 
             if self.request_urgent_block().await? { continue; }
 
@@ -1916,9 +1920,15 @@ impl PeerHandler {
                         let urgent = self.state.shared.urgent.lock();
                         if urgent.is_empty() {Duration::from_secs(5)} else {urgent.timeout().min(Duration::from_millis(100))}
                     };
+                    let own_slot_freed = async {
+                        match own_slot_freed {
+                            Some(freed) => freed.await,
+                            None => std::future::pending().await,
+                        }
+                    };
                     tokio::select! {
                         _ = new_piece_notify => debug!("woken up, new pieces might be available"),
-                        _ = &mut own_slot_freed => debug!("woken up, one of our requests was answered"),
+                        _ = own_slot_freed => debug!("woken up, one of our requests was answered"),
                         _ = tokio::time::sleep(wait) => debug!("woken up by sleep timer"),
                     }
                     continue;

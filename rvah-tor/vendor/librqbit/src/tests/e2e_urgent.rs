@@ -23,6 +23,9 @@ enum Alter {
     CorruptFirst,
     /// The first tunnel delivers this many blocks, then nothing more.
     StopFirstAfter(usize),
+    /// Every peer's own wake-up is fired from another thread, in bursts, for
+    /// as long as the download runs.
+    WakeStorm,
 }
 struct Outcome {
     stats: UrgentStats,
@@ -237,11 +240,35 @@ async fn download(
     }
     let start = Instant::now();
     client.unpause(&handle).await?;
-    let limit = if matches!(alter, Alter::StallFirst) {
-        Duration::from_secs(3)
-    } else {
-        Duration::from_secs(20)
+    let limit = match alter {
+        Alter::StallFirst => Duration::from_secs(3),
+        Alter::WakeStorm => Duration::from_secs(10),
+        _ => Duration::from_secs(20),
     };
+    let storm_over = Arc::new(AtomicBool::new(false));
+    let storm = matches!(alter, Alter::WakeStorm).then(|| {
+        let (live, over) = (handle.live().unwrap(), storm_over.clone());
+        std::thread::spawn(move || {
+            let mut slots: Vec<Option<Arc<tokio::sync::Notify>>> = vec![None; 4];
+            while !over.load(Ordering::Relaxed) {
+                for (index, slot) in slots.iter_mut().enumerate() {
+                    if slot.is_none() {
+                        let addr = (Ipv4Addr::LOCALHOST, index as u16 + 1).into();
+                        *slot = live.peer_request_slots(addr);
+                    }
+                }
+                // A burst long enough for a woken peer to be back at the
+                // top of its loop while it lasts, then a pause in which the
+                // peer's own traffic is served.
+                for _ in 0..20_000 {
+                    for slot in slots.iter().flatten() {
+                        slot.notify_waiters();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+    });
     let watched = handle.clone();
     let gaps = tokio::spawn(async move {
         let (mut longest, mut last, mut seen) = (Duration::ZERO, Instant::now(), 0);
@@ -257,7 +284,12 @@ async fn download(
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
-    tokio::time::timeout(limit, handle.wait_until_completed()).await??;
+    let completed = tokio::time::timeout(limit, handle.wait_until_completed()).await;
+    storm_over.store(true, Ordering::Relaxed);
+    if let Some(storm) = storm {
+        storm.join().unwrap();
+    }
+    completed??;
     let elapsed = start.elapsed();
     let longest_gap = gaps.await?;
     let tunnel_bytes = handle
@@ -534,5 +566,23 @@ async fn a_block_counted_as_arrived_is_a_block_that_gets_written() -> anyhow::Re
         tunnel_removed_mid_write(true).await?,
         "a block was counted as arrived, never written, and never asked for again"
     );
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_can_be_woken_at_any_moment() -> anyhow::Result<()> {
+    // Another peer winning a race cancels this one's request and wakes it,
+    // from another thread and at any point of its loop: also between the
+    // moment it registers for that wake-up and the moment it starts to wait.
+    // A peer whose task died there stayed counted as connected, and what it
+    // had been asked for stayed asked of it.
+    let out = download(
+        Alter::WakeStorm,
+        Urgency::Calm,
+        true,
+        4,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(out.tunnel_bytes.iter().all(|bytes| *bytes > 0), "{:?}", out.tunnel_bytes);
     Ok(())
 }
