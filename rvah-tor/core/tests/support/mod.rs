@@ -269,6 +269,8 @@ pub struct LoopbackTransport {
     read_bytes: Arc<AtomicU64>,
     /// Each connection reads at most this many bytes a second.
     throttle_bps: Option<u64>,
+    /// Every byte read arrives this much later.
+    delay: Option<Duration>,
 }
 
 impl LoopbackTransport {
@@ -282,6 +284,18 @@ impl LoopbackTransport {
     pub fn throttled(seeder: SocketAddr, bytes_per_s: u64) -> Arc<LoopbackTransport> {
         let mut transport = LoopbackTransport::build(vec![seeder], 0, None);
         Arc::get_mut(&mut transport).unwrap().throttle_bps = Some(bytes_per_s);
+        transport
+    }
+
+    /// A ready transport to `seeder` whose connections carry `bytes_per_s`
+    /// and deliver every byte `delay` late: a circuit with a long way round.
+    pub fn slow_and_far(
+        seeder: SocketAddr,
+        bytes_per_s: u64,
+        delay: Duration,
+    ) -> Arc<LoopbackTransport> {
+        let mut transport = LoopbackTransport::throttled(seeder, bytes_per_s);
+        Arc::get_mut(&mut transport).unwrap().delay = Some(delay);
         transport
     }
 
@@ -320,6 +334,7 @@ impl LoopbackTransport {
             cut_after_bytes,
             read_bytes: Arc::default(),
             throttle_bps: None,
+            delay: None,
         })
     }
 
@@ -353,6 +368,7 @@ struct LoopbackConnector {
     cut_after_bytes: Option<u64>,
     read_bytes: Arc<AtomicU64>,
     throttle_bps: Option<u64>,
+    delay: Option<Duration>,
 }
 
 impl PeerConnector for LoopbackConnector {
@@ -366,6 +382,7 @@ impl PeerConnector for LoopbackConnector {
             .cut_after_bytes
             .map(|limit| (limit, self.read_bytes.clone()));
         let throttle = self.throttle_bps;
+        let delay = self.delay;
         async move {
             if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
                 return Err(io::Error::new(
@@ -380,6 +397,9 @@ impl PeerConnector for LoopbackConnector {
                 ));
             }
             let stream = tokio::net::TcpStream::connect(addr).await?;
+            if let (Some(bytes_per_s), Some(delay)) = (throttle, delay) {
+                return Ok(Box::new(far_away(stream, bytes_per_s, delay)) as BoxPeerStream);
+            }
             if let Some(bytes_per_s) = throttle {
                 return Ok(Box::new(Throttled {
                     inner: stream,
@@ -400,6 +420,53 @@ impl PeerConnector for LoopbackConnector {
         }
         .boxed()
     }
+}
+
+/// A connection on which what the far end sends arrives `delay` later, at
+/// `bytes_per_s` at most; what is sent to it goes out at once.
+fn far_away(
+    stream: tokio::net::TcpStream,
+    bytes_per_s: u64,
+    delay: Duration,
+) -> tokio::io::DuplexStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (near, far) = tokio::io::duplex(1 << 20);
+    let (mut far_read, mut far_write) = tokio::io::split(far);
+    let (mut tcp_read, mut tcp_write) = stream.into_split();
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut far_read, &mut tcp_write).await;
+    });
+    let (late, mut due) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        let began = Instant::now();
+        let mut read = 0u64;
+        let mut chunk = vec![0u8; 16 << 10];
+        while let Ok(n) = tcp_read.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            read += n as u64;
+            let earned = Duration::from_secs_f64(read as f64 / bytes_per_s as f64);
+            if let Some(wait) = earned.checked_sub(began.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+            if late
+                .send((Instant::now() + delay, chunk[..n].to_vec()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((at, bytes)) = due.recv().await {
+            tokio::time::sleep_until(at.into()).await;
+            if far_write.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+    });
+    near
 }
 
 /// A connection that goes silent, both ways, once all connections together
@@ -534,6 +601,7 @@ impl Transport for LoopbackTransport {
             cut_after_bytes: self.cut_after_bytes,
             read_bytes: self.read_bytes.clone(),
             throttle_bps: self.throttle_bps,
+            delay: self.delay,
         })
     }
 

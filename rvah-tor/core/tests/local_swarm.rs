@@ -883,3 +883,55 @@ async fn with_no_runtime_and_no_measurement_the_player_is_credited_with_no_lead(
     }
     assert_eq!(engine.status(&id).unwrap().player_lead_s, 0.0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_is_short_builds_its_read_ahead_when_it_has_capacity_to_spare() {
+    // 64 MiB said to last 64 s: a megabyte of video a second, over a
+    // connection that carries twice that, a second and a half away. The
+    // reader holds no buffer of its own and reads at the bitrate from the
+    // moment six seconds are ready: the stream is short. Each piece that
+    // comes into the next ten seconds takes longer to arrive than it takes
+    // to play.
+    //
+    // A short stream works on the next ten seconds first. If it worked on
+    // nothing else, it could never hold more than those ten seconds, would
+    // stay short for the whole film, and would go on racing blocks it does
+    // not need to race.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::LoopbackTransport::slow_and_far(
+        swarm.seeder_addr(),
+        2 << 20,
+        Duration::from_millis(1500),
+    );
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(64);
+    let id = engine.prepare(request).await.unwrap();
+    // The player starts as soon as six seconds are there.
+    support::wait_for(&engine, &id, |s| s.buffered_s >= 6.0, WAIT).await;
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let began = Instant::now();
+    let mut taken = 0u64;
+    while began.elapsed() < Duration::from_secs(20) {
+        let due = (began.elapsed().as_secs_f64() * f64::from(1 << 20)) as u64;
+        if taken >= due {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
+        taken += reader.read(&mut buffer).await.unwrap() as u64;
+    }
+    // (The connection's round trip and the engine's request window let a
+    // third of a megabyte a second through beyond what is played: twenty
+    // seconds on, the stream is calm and a few seconds further ahead. Stuck,
+    // it held nine seconds and was short.)
+    let status = engine.status(&id).unwrap();
+    assert!(
+        status.buffered_s >= 11.0 && status.urgency == "calm",
+        "{} s ready behind the reader, {}",
+        status.buffered_s,
+        status.urgency
+    );
+}
