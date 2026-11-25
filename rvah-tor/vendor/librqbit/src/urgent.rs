@@ -53,6 +53,10 @@ const REMEMBER_LOSERS: Duration = Duration::from_secs(30);
 /// After a peer chokes us, what it had already sent may still arrive for
 /// this long; then the rest of what it was asked for counts as dropped.
 const CHOKE_GRACE: Duration = Duration::from_secs(1);
+/// After a peer that choked us serves us again, what it was asked before the
+/// choke stays asked of it for this long. It should have dropped it, and
+/// many peers do not: they go on answering.
+const REPLAY_GRACE: Duration = Duration::from_secs(2);
 /// The most requests a second that are given up as lost and asked again for
 /// nothing. All of a device's circuits go through the same few guards and
 /// can stall together; then everything outstanding looks lost at once.
@@ -239,6 +243,9 @@ struct Speed {
     last_arrival: Option<Instant>,
     /// When the peer choked us, while it does.
     choked_at: Option<Instant>,
+    /// When it served us again after a choke, until what it was asked
+    /// before that has been given up.
+    unchoked_at: Option<Instant>,
     /// When this peer may look again for a block to ask again, and for one
     /// to race, after a look that found some but none it could take.
     next_scan: Option<Instant>,
@@ -588,6 +595,13 @@ impl Urgent {
     ) -> Option<BlockKey> {
         if self.cfg.pieces.is_empty() {
             return None;
+        }
+        if let Some(speed) = self.speeds.get_mut(&peer)
+            && let Some(at) = speed.unchoked_at
+            && now.saturating_duration_since(at) >= REPLAY_GRACE
+        {
+            speed.unchoked_at = None;
+            self.give_up_what_was_asked_before(peer, at, now);
         }
         let room = self.admit(peer, inflight, now)?;
         if let Some(since) = self.lost_topped_up.replace(now) {
@@ -1094,14 +1108,26 @@ impl Urgent {
         self.speeds.entry(peer).or_default().choked_at = Some(now);
         self.next_scan = None;
     }
-    /// The peer serves us again. Nothing it was asked before is still
-    /// expected of it, and all of it is free to be asked for again; but a
-    /// peer that did not drop it and answers after all is still listened to.
-    pub fn unchoked(&mut self, peer: PeerHandle) {
-        let now = Instant::now();
+    /// The peer serves us again. What it was asked before the choke stays
+    /// asked of it for a moment: it should have dropped it, and many peers
+    /// go on answering instead. Asked again at once for the same blocks (the
+    /// first free ones), such a peer sent each of them twice.
+    pub fn unchoked(&mut self, peer: PeerHandle, now: Instant) {
+        if let Some(speed) = self.speeds.get_mut(&peer) {
+            speed.choked_at = None;
+            speed.busy_since = None;
+            speed.unchoked_at = Some(now);
+        }
+    }
+    /// Two seconds after it served us again: what the peer was asked before
+    /// that and has not answered is free to be asked for again, of it or of
+    /// anyone. An answer that comes after all is still kept if its block is
+    /// missing.
+    fn give_up_what_was_asked_before(&mut self, peer: PeerHandle, unchoked_at: Instant, now: Instant) {
         for (&id, p) in &mut self.pieces {
             for (block, b) in p.blocks.iter_mut().enumerate() {
-                if b.attempts.remove(&peer).is_some() {
+                if b.attempts.get(&peer).is_some_and(|a| a.since <= unchoked_at) {
+                    b.attempts.remove(&peer);
                     p.first_free = 0;
                     let key = BlockKey {
                         piece: id,
@@ -1118,10 +1144,6 @@ impl Urgent {
             }
         }
         self.first_open = 0;
-        if let Some(speed) = self.speeds.get_mut(&peer) {
-            speed.choked_at = None;
-            speed.busy_since = None;
-        }
     }
     pub fn hash_failed(&mut self, id: u32) {
         if let Some(p) = self.pieces.get_mut(&id) {
@@ -1546,19 +1568,27 @@ mod tests {
         assert!(u.peer_speed(peer(1)).is_some());
     }
     #[test]
-    fn a_peer_that_unchokes_starts_clean() {
-        let mut u = book(&[7], 1, Calm, 1, 10);
+    fn a_peer_that_unchokes_is_given_two_seconds_to_answer_what_it_was_asked_before() {
+        let mut u = book(&[7, 8], 2, Calm, 1, 4);
         let t = Instant::now();
-        fast_peer_takes_all(&mut u, 10, t);
-        u.choked(peer(1), t);
-        u.unchoked(peer(1));
-        // What it was asked before should be gone on its side: none of it
-        // counts as work it owes, and every block is free to be asked for
-        // again.
-        for inflight in 0..10 {
-            assert!(ask(&mut u, 1, 0, inflight, t).is_some());
+        teach(&mut u, 1, 64 * MIB, t);
+        for inflight in 0..4 {
+            assert_eq!(ask(&mut u, 1, 0, inflight, t).unwrap().piece, 7);
         }
-        assert_eq!(u.stats().timed_out_blocks, 0);
+        u.choked(peer(1), t);
+        u.unchoked(peer(1), t + ms(100));
+        // It should have dropped what it was asked, and many peers do not:
+        // they go on answering. Asked again at once for the same blocks (the
+        // first free ones), such a peer sent each of them twice. For two
+        // seconds they stay asked of it, and it is given what comes next.
+        assert_eq!(ask(&mut u, 1, 0, 0, t + ms(150)).unwrap().piece, 8);
+        // What it has not answered by then is free to be asked for again,
+        // of it or of anyone, and costs nothing.
+        assert_eq!(
+            ask(&mut u, 1, 0, 1, t + ms(2200)),
+            Some(BlockKey { piece: 7, block: 0 })
+        );
+        assert_eq!((u.stats().timed_out_blocks, u.stats().raced_blocks), (0, 0));
     }
     #[test]
     fn an_answer_that_comes_after_the_unchoke_is_kept_if_the_block_is_still_missing() {
@@ -1569,17 +1599,21 @@ mod tests {
         let t = Instant::now();
         fast_peer_takes_all(&mut u, 4, t);
         u.choked(peer(1), t);
-        u.unchoked(peer(1));
+        u.unchoked(peer(1), t + ms(100));
         let (first, second) = (BlockKey { piece: 7, block: 0 }, BlockKey { piece: 7, block: 1 });
         assert!(u.knows(peer(1), first));
-        assert!(matches!(u.arrive(peer(1), first, 16384, t + ms(50)), Arrival::Keep(_)));
-        // The block is held now: nobody is asked for it.
+        assert!(matches!(u.arrive(peer(1), first, 16384, t + ms(150)), Arrival::Keep(_)));
+        // Two seconds on the rest is given up and peer 2 is asked for it.
         teach(&mut u, 2, 64 * MIB, t);
-        assert_eq!(ask(&mut u, 2, 1, 0, t + ms(60)), Some(second));
-        // Peer 2 delivers the second block first; peer 1's late copy of it
-        // lost the race, and is counted as that.
-        assert!(matches!(u.arrive(peer(2), second, 16384, t + ms(70)), Arrival::Keep(_)));
-        assert_eq!(u.arrive(peer(1), second, 16384, t + ms(80)), Arrival::Duplicate);
+        assert_eq!(ask(&mut u, 1, 0, 0, t + ms(2200)), Some(second));
+        let third = BlockKey { piece: 7, block: 2 };
+        assert_eq!(ask(&mut u, 2, 1, 0, t + ms(2200)), Some(third));
+        // Peer 1 sends its old answer for that block after all, before peer
+        // 2 does: it is still listened to, and kept.
+        assert!(u.knows(peer(1), third));
+        assert!(matches!(u.arrive(peer(1), third, 16384, t + ms(2300)), Arrival::Keep(_)));
+        // Peer 2's copy then lost the race, and is counted as that.
+        assert_eq!(u.arrive(peer(2), third, 16384, t + ms(2400)), Arrival::Duplicate);
         let s = u.stats();
         assert_eq!((s.lost_race_bytes, s.cancelled_bytes), (16384, 0));
     }

@@ -35,6 +35,9 @@ enum Alter {
     /// the first half of the pieces is scheduled; the rest is fetched whole,
     /// as the pinned head and tail of a film are.
     ChokeFlapFirstAfter(usize),
+    /// The same flap, with every piece scheduled: all the peer was asked
+    /// for are blocks of the schedule.
+    ChokeFlapScheduledAfter(usize),
 }
 struct Outcome {
     stats: UrgentStats,
@@ -48,6 +51,9 @@ struct Outcome {
     /// The longest time in which nothing more could have been played: no
     /// growth in what is held without a gap from the start.
     longest_wait_in_order: Duration,
+    /// How often one peer took a piece that was being fetched whole from
+    /// another (the engine's own stealing, outside the schedule).
+    steals: u32,
 }
 struct Proxy {
     seed: SocketAddr,
@@ -131,7 +137,8 @@ impl PeerConnector for Proxy {
                                     }
                                     delivered += 1;
                                 }
-                                Alter::ChokeFlapFirstAfter(blocks) => {
+                                Alter::ChokeFlapFirstAfter(blocks)
+                                | Alter::ChokeFlapScheduledAfter(blocks) => {
                                     if delivered == blocks {
                                         // choke, then unchoke
                                         pw.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 1, 1]).await?;
@@ -357,6 +364,10 @@ async fn download(
         .await?;
     }
     let stats = handle.urgent_stats();
+    let steals = handle
+        .stats()
+        .live
+        .map_or(0, |live| live.snapshot.peer_stats.steals);
     let requests = requests.iter().map(|r| r.load(Ordering::SeqCst)).collect();
     let cancels = cancels.load(Ordering::SeqCst);
     if matches!(alter, Alter::CorruptFirst) {
@@ -372,6 +383,7 @@ async fn download(
         tunnel_bytes,
         longest_gap,
         longest_wait_in_order,
+        steals,
     })
 }
 const HALF_SECOND: Duration = Duration::from_millis(500);
@@ -904,14 +916,40 @@ async fn a_peer_that_chokes_and_serves_again_has_its_answers_kept() -> anyhow::R
     // fetched whole (as the pinned tail of a film is). Both are still
     // wanted. Thrown away, the tail of a film was fetched twice at the
     // start of one stream in three.
+    //
+    // Pieces fetched whole can also be taken from one peer by another (the
+    // engine's own stealing), which cancels requests and is not what this
+    // is about: a run in which that happened says nothing either way.
+    for _ in 0..5 {
+        let out = download(
+            Alter::ChokeFlapFirstAfter(8),
+            Urgency::Calm,
+            true,
+            16,
+            Duration::from_secs(5),
+        )
+        .await?;
+        if out.steals == 0 {
+            assert_eq!(out.stats.cancelled_bytes, 0, "{:?}", out.stats);
+            return Ok(());
+        }
+    }
+    anyhow::bail!("every run had pieces stolen between peers")
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_choke_and_unchoke_a_peer_is_not_asked_twice_for_the_same_blocks() -> anyhow::Result<()> {
+    // The peer chokes us, serves us again at once, and goes on answering
+    // what it had been asked. Handed the same blocks again the moment it
+    // unchoked (they were the first free ones), it sent each of them twice:
+    // through Tor a trickle of blocks thrown away whenever a peer did this.
     let out = download(
-        Alter::ChokeFlapFirstAfter(8),
+        Alter::ChokeFlapScheduledAfter(40),
         Urgency::Calm,
         true,
         16,
         Duration::from_secs(5),
     )
     .await?;
-    assert_eq!(out.stats.cancelled_bytes, 0, "{:?}", out.stats);
+    assert_eq!(out.stats.duplicate_bytes, 0, "{:?}", out.stats);
     Ok(())
 }

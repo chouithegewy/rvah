@@ -2140,7 +2140,7 @@ impl PeerHandler {
                 let urgent = self.state.shared.urgent.lock();
                 live.void_inflight_requests(|piece| urgent.contains(piece.get()))
             });
-            self.state.shared.urgent.lock().unchoked(self.addr);
+            self.state.shared.urgent.lock().unchoked(self.addr, std::time::Instant::now());
         }
         self.state.new_pieces_notify.notify_waiters();
         self.notify_request_slots_changed();
