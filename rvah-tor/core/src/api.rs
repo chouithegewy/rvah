@@ -183,6 +183,11 @@ pub struct StreamStatus {
     /// Blocks asked for again because nothing came for the whole timeout.
     #[serde(default)]
     pub timed_out_blocks: u64,
+    /// Requests the engine sent for pieces that are not in the schedule: it
+    /// fetches those whole, and one peer may take such a piece over from
+    /// another. Nothing in a stream's window should be left to that.
+    #[serde(default)]
+    pub unscheduled_requests: u64,
     /// The read-ahead the engine keeps, in seconds of playback.
     #[serde(default)]
     pub read_ahead_s: f32,
@@ -241,6 +246,7 @@ mod tests {
             wasted_cancelled_bytes: 0,
             repeated_blocks: 0,
             timed_out_blocks: 0,
+            unscheduled_requests: 0,
             read_ahead_s: 0.0,
             player_lead_s: 0.0,
             urgency: "calm".into(),
@@ -278,6 +284,7 @@ mod tests {
             "wasted_cancelled_bytes": 0,
             "repeated_blocks": 0,
             "timed_out_blocks": 0,
+            "unscheduled_requests": 0,
             "read_ahead_s": 0.0,
             "player_lead_s": 0.0,
             "urgency": "calm",

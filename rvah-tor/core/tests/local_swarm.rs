@@ -935,3 +935,23 @@ async fn a_stream_that_is_short_builds_its_read_ahead_when_it_has_capacity_to_sp
         status.urgency
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_in_the_window_is_fetched_whole() {
+    // 64 MiB said to last 64 s. The read-ahead is the first thirty seconds;
+    // the pinned tail, the last 4 MiB, lies far outside it. Left to the
+    // engine's own logic, the tail was fetched a whole piece at a time,
+    // where one peer takes a piece over from another and the answers to
+    // the cancelled requests are thrown away.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(64);
+    let id = engine.prepare(request).await.unwrap();
+    // Thirty seconds of read-ahead and the tail: 34 MiB.
+    let status = support::wait_for(&engine, &id, |s| s.cache_bytes >= 34 << 20, WAIT).await;
+    assert!(status.buffered_s >= 29.0, "{} s", status.buffered_s);
+    assert_eq!(status.unscheduled_requests, 0);
+}

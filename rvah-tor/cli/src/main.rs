@@ -107,7 +107,7 @@ async fn run(args: StartArgs) -> i32 {
     let mut tunnels_ejected = 0u32;
     let mut wasted_bytes = 0u64;
     // Lost races, cancelled requests, repeated blocks, timed-out blocks.
-    let mut waste = (0u64, 0u64, 0u64, 0u64);
+    let mut waste = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut last_tunnels = 0u32;
     // Handed to the cache, fetched for it alone, and pieces it missed.
     let mut cache = (0u64, 0u64, 0u64);
@@ -142,6 +142,7 @@ async fn run(args: StartArgs) -> i32 {
                 status.wasted_cancelled_bytes,
                 status.repeated_blocks,
                 status.timed_out_blocks,
+                status.unscheduled_requests,
             );
             last_tunnels = status.tunnels;
             cache = (
@@ -254,7 +255,7 @@ async fn run(args: StartArgs) -> i32 {
     final_line["tunnels"] = json!(last_tunnels);
     final_line["wasted_bytes"] = json!(wasted_bytes);
     final_line["waste"] = json!({"lost_race": waste.0, "cancelled": waste.1,
-        "repeated_blocks": waste.2, "timed_out_blocks": waste.3});
+        "repeated_blocks": waste.2, "timed_out_blocks": waste.3, "unscheduled_requests": waste.4});
     final_line["player"] = json!({"buffer_s": stats.buffer_s, "played_s": tenths(stats.played_s)});
     final_line["cpu_s"] = json!(cpu_seconds().map(tenths));
     final_line["dialled_peers"] = json!(dialled.len());

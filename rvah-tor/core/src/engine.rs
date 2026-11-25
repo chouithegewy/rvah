@@ -464,6 +464,7 @@ impl Engine {
             wasted_cancelled_bytes: 0,
             repeated_blocks: 0,
             timed_out_blocks: 0,
+            unscheduled_requests: 0,
             read_ahead_s: 0.0,
             player_lead_s: 0.0,
             urgency: "calm".into(),
@@ -514,6 +515,7 @@ impl Engine {
                 status.wasted_cancelled_bytes = waste.cancelled_bytes;
                 status.repeated_blocks = waste.raced_blocks;
                 status.timed_out_blocks = waste.timed_out_blocks;
+                status.unscheduled_requests = waste.unscheduled_requests;
                 status.read_ahead_s = f32::from_bits(stream.read_ahead_s.load(Ordering::Relaxed));
                 if let Some(duty) = &stream.duty {
                     let duty = lock(&duty.state);
@@ -1591,10 +1593,11 @@ fn player_buffer_s(stream: &Stream, chosen: &Chosen, pos: u64) -> f32 {
         + lock(&stream.playback.lead).seconds(Instant::now())
 }
 
-/// What the engine's block scheduler is asked to fetch for this plan: the
-/// whole read-ahead in playback order, its first ten seconds as the near
-/// zone, how short the player is, and after it the pieces staged for the
-/// cache as spare work.
+/// What the engine's block scheduler is asked to fetch for this plan:
+/// everything in the window. The read-ahead in playback order, its first
+/// ten seconds as the near zone; then the pinned head and tail of the file;
+/// how short the player is; and last the pieces staged for the cache, as
+/// spare work.
 fn schedule(
     stream: &Stream,
     chosen: &Chosen,
@@ -1602,12 +1605,11 @@ fn schedule(
     staged: &[u32],
     pos: u64,
 ) -> librqbit::UrgentConfig {
-    let mut pieces = plan.urgent.clone();
-    pieces.extend_from_slice(staged);
+    let (pieces, near, spare) = window::scheduled(plan, &chosen.layout.pins(), staged);
     librqbit::UrgentConfig {
         pieces,
-        near: plan.near,
-        spare: staged.len(),
+        near,
+        spare,
         urgency: window::urgency_for(player_buffer_s(stream, chosen, pos)),
         min_tunnels: 4,
         block_timeout: Duration::from_secs(5),
