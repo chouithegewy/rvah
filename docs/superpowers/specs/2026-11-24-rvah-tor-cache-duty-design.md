@@ -1,0 +1,156 @@
+# rvah-tor: cache duty for tunnels playback does not need
+
+Status: design with three decisions open for the owner (2026-11-24).
+Nothing here is built. It covers the companion's side of roadmap items 2
+and 3 of `2026-11-23-companion-tor-streaming-design.md`; the cache server
+(rvah-debrid) and the Veilid transfer get their own designs.
+
+## Why
+
+The owner's words: tunnels that playback is not using should take on the
+duty of writing to the local Veilid node and sending to the external one,
+for the rvah-debrid cache that is still to be built.
+
+After the high-bitrate work a stream that is keeping up leaves most of its
+pool idle. The scheduler asks slow peers for little, a full read-ahead asks
+for nothing, and after a minute the pool shrinks toward four. That idle
+capacity could fill the person's own cache, so that a later play starts at
+once from the cache instead of from the swarm.
+
+## Two things that can be called cache duty
+
+| | What it does | What it costs |
+|---|---|---|
+| **Hand-off** | Each verified piece playback fetched is passed to the cache before the TV deletes it. | No download. An upload at the film's bitrate. The cache ends up with what was watched. |
+| **Fill** | Spare tunnels fetch pieces playback does not need now, and those go to the cache. | Download through Tor beyond what is watched, and about one Shield core per 10 Mbit/s of it. |
+
+Hand-off is roadmap item 3. Fill is what "unused circuits take on a duty"
+describes: only fill gives a tunnel anything to do.
+
+## What stands in the way
+
+1. **"Download only what continuous playback needs"** (owner, 2026-11-24).
+   Fill reverses it. The rule is what keeps both the Shield's CPU and the
+   load on Tor's volunteer relays down to what is watched.
+2. **"Nothing leaves the companion except through Tor."** A Veilid node
+   sends its own packets, most of them UDP. Inside the companion's process
+   it would make the leak audit unable to tell Veilid from a leak: the audit
+   now fails on any UDP socket and on any packet that is not a relay's.
+3. **A piece fetched ahead and handed off is fetched twice.** The TV cannot
+   keep it (the cache is 256 MiB), so when playback reaches it, it comes
+   through Tor again, unless the cache can serve it back. Serving back is
+   the cache server's job and does not exist.
+4. **The Shield's CPU.** Playback at 20 Mbit/s already takes about two of
+   its four cores. Veilid's cost there is not known: it has only run on a
+   desktop and in a browser.
+5. **Storage.** Pieces waiting to be sent sit in the same 256 MiB.
+
+## Approaches
+
+Where the transfer to the cache travels:
+
+- **A Veilid node inside the companion.** The owner's words, read
+  literally, and the least to build. It ends the "only Tor" guarantee as
+  something a test can check.
+- **A Veilid node beside the companion** *(recommended)*: in the RVAH app,
+  which the Veilid design already gives a native Veilid adapter, or in an
+  app of its own. The companion hands pieces across a local channel behind
+  the same signature permission as the stream. The companion stays
+  Tor-only and its audit stays meaningful; Veilid's traffic belongs to
+  another process and is audited as Veilid's.
+- **Through Tor**, to an onion service on the cache server. Nothing but Tor
+  on the TV and no Veilid there at all, at the price of every cached byte
+  crossing Tor twice.
+
+What fill fetches:
+
+- **Nothing: hand-off only.** No extra load on Tor. The cache holds what
+  was watched; a film stopped halfway is half cached.
+- **What this session will not play** *(recommended to start)*: the part
+  before the place playback started from, and whatever else the cache asks
+  for from the same torrent, such as the next episode of a season pack. No
+  piece is fetched twice.
+- **Everything ahead.** The whole film reaches the cache in a fraction of
+  its running time. Until the cache can serve pieces back, everything ahead
+  is downloaded twice.
+
+## Design (as recommended; the decisions below can change it)
+
+### One list, playback first
+
+- The scheduler already works through one list in playback order and asks
+  each peer only for what it can deliver soon. Cache pieces are appended
+  after the read-ahead. A peer reaches them only when nothing of the
+  read-ahead is left to ask for, so cache duty uses exactly the capacity
+  playback leaves over, and no tunnel is assigned to one duty or the other.
+- Cache pieces are never raced and never hedged; a request is repeated only
+  when its peer has been silent for the timeout.
+- **Cache duty runs only while the stream is calm and its read-ahead is
+  full.** When the stream turns short, or the reader seeks, the cache pieces
+  leave the list and their requests are cancelled. Focus already keeps a
+  short stream on the near zone alone.
+- **The pool** does not shrink toward four while cache work is waiting.
+  Rating, ejecting and rotating apply to it as they do when playback wants
+  more than it gets.
+
+### Hand-off
+
+- Every verified piece of the playing file is offered to the cache once,
+  oldest first, before it is deleted. What is kept behind the read position
+  (about 30 s) is the time the cache has to take it.
+- Hand-off never holds playback back. If the cache is slower than the film,
+  pieces are deleted when their room is needed, and counted as missed.
+- The cache says what it already holds; that is not sent.
+
+### Limits
+
+- **Room:** pieces fetched for the cache and not yet handed off take at most
+  32 MiB of the cache budget, and the hard cap inside the engine counts
+  them like any other piece.
+- **Rate:** a setting. Off until a cache is paired. Default on devices with
+  four cores or fewer: fill may use what leaves the device one idle core,
+  measured on the device, not assumed.
+- **Never without a cache attached:** with no cache, nothing in the
+  companion changes.
+
+### The interface the companion offers
+
+```rust
+pub trait CacheSink: Send + Sync + 'static {
+    /// Pieces of this torrent the cache wants beyond what is being played.
+    fn wanted(&self, info_hash: [u8; 20]) -> Vec<Range<u32>>;
+    /// Whether the cache already holds this piece.
+    fn has(&self, info_hash: [u8; 20], piece: u32) -> bool;
+    /// Takes one verified piece; done when the cache has stored it.
+    fn put(&self, info_hash: [u8; 20], piece: u32, data: Bytes) -> BoxFuture<'static, anyhow::Result<()>>;
+}
+```
+
+A sink that writes to a folder comes first, for tests and for measuring what
+fill costs through Tor. The Veilid sender implements the same trait later.
+
+### What it would touch
+
+- Engine: read a verified piece back from storage; cache pieces in the
+  scheduler (lowest priority, no racing).
+- Core: the sink, the hand-off queue, the fill plan, the room accounting.
+- Pool: no shrinking while cache work waits.
+- The audit: unchanged for the companion. A Veilid component gets its own.
+
+## Open: for the owner
+
+1. **Fill at all?** It reverses "download only what continuous playback
+   needs". If yes: with which cap, and may it run when nothing is playing?
+2. **Where the Veilid node lives:** inside the companion, beside it
+   (recommended), or no Veilid on the TV and the hand-off through Tor.
+3. **What fill fetches before the cache can serve pieces back:** nothing,
+   only what this session will not play (recommended), or everything ahead
+   at the price of fetching it twice.
+
+## Not in this design
+
+- The cache server, its storage budget and index, pairing, and playing from
+  the cache.
+- The Veilid transfer itself. The Veilid design's striped transfer over
+  private routes carried 55 Mbit/s between two desktops; nothing is known
+  about it on the Shield.
