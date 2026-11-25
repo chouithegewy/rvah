@@ -106,12 +106,22 @@ reading the code and the measurements:
 
 ### Each peer gets what it can deliver soon
 
-- The scheduler measures each peer's speed (bytes per second while it has
-  requests outstanding, smoothed).
+- The scheduler measures each peer's speed: bytes per second while it has
+  requests outstanding, every byte counting for less the longer ago it
+  arrived (about two seconds of memory). Blocks that arrive in a burst,
+  after a circuit stalled or this device was busy, are spread over the wait
+  before them. Averaging short samples read such a burst as a moment of
+  great speed: a peer of 256 KiB/s measured at 24 MiB/s, and was then given
+  eight seconds of its real speed to hold.
 - A peer may hold outstanding requests worth at most **3 s** of its own
   speed, counting everything it has been asked for. Near-zone blocks need
-  **1.5 s** when the stream is starving. A peer whose speed is not known yet
-  gets 2 blocks to show it.
+  **1.5 s** when the stream is starving.
+- **On trial.** A peer whose speed is not known yet gets 2 blocks to show
+  it. Once other peers have shown theirs and are delivering, those 2 are
+  the blocks the player needs last of what is being worked on, so a peer
+  that never delivers holds up nothing. A peer that went silent and had
+  everything taken away from it is on trial again; its old speed says
+  nothing about it now.
 - So fast tunnels carry the load in proportion to their speed, they are the
   ones that get the earliest blocks, and a slow or dead peer never holds more
   than a few blocks.
@@ -133,9 +143,22 @@ reading the code and the measurements:
   calm, 3× when short, 2× when starving; never less than 1 s, 500 ms and
   300 ms; for a peer of unknown speed 2 s, 1.5 s and 1 s), or 5 s in any
   case.
-- A late near-zone block is asked for again on a different tunnel. At most
-  2 copies of a block, 3 when starving. The first copy to arrive wins and
-  the others are cancelled, as today.
+- It is also late when it has taken that many times as long as its place
+  in the peer's queue said it would, although the peer still delivers: a
+  circuit that has collapsed without dying.
+- A late near-zone block is asked for again on a different tunnel, **before
+  any first request**, by any peer of known speed that has room for a
+  near-zone block. At most 2 copies of a block, 3 when starving. The first
+  copy to arrive wins and the others are cancelled, as today.
+- The first version asked only a peer with a short queue (1.5 s), and a
+  peer that is being fed never has one: with every peer busy, a dead
+  tunnel's blocks waited for the 5 s rule. In a test with four tunnels at
+  1 MiB/s, one of which dies, nothing could be played for 6.9 s; it is now
+  3.0 s when calm and 2.8 s when short (a second to notice, and the queue
+  of whoever takes the block).
+- A block whose requests are lost is asked again on another tunnel at
+  once, and on the tunnel it was lost on when the others have left it lying
+  for a second (their peers may not have the piece).
 - **Racing, when nothing is left to ask for.** A stream that is short has
   the near zone to itself. Once every block of it has been asked for, a
   peer with room races requests that are merely old, whether or not their
@@ -164,15 +187,29 @@ reading the code and the measurements:
   thousand wake-ups a second. A peer now wakes when one of its own requests
   is answered, when a piece completes, when the schedule changes, and ten
   times a second to notice a request turning late.
+- A player's every read hands the engine its schedule again. While the
+  read position stays inside one piece nothing in it has changed: it is not
+  rebuilt and nobody is woken, unless how short the stream is has changed.
+- Late blocks are looked for at most every 50 ms when the last look found
+  none for anyone. A look that found some, but none the peer that asked
+  could take, holds back only that peer.
 
 ### How short the stream is, seen from the player
 
 - **Buffer** = seconds ready ahead of the read position **plus the player's
   lead**: how much more video it has taken since it opened than real time
   has passed (capped at 30 s, reset at each open or seek).
+- No lead is counted until the film's bitrate is known from its runtime or
+  measured from the player's reading. Counted at the 8 Mbit/s assumed for a
+  film of unknown runtime, a film at five times that looked half a minute
+  ahead while its player held nothing.
 - **Starving** under 4 s, **short** under 10 s, **calm** otherwise.
 - The level sets the lateness rule, the budget, and whether the pool counts
   as behind.
+- The scheduler is told the level on every tick, not only when the window
+  is refreshed: a read that waits for a piece shuts the refresh out, and
+  that is when the level matters most. The status reports the level the
+  scheduler works by.
 - Known limit: a player running faster than normal speed has less buffer
   than the lead says. The lateness rule still applies at every level, so
   this costs reaction time, not correctness.
@@ -184,12 +221,15 @@ reading the code and the measurements:
   **120 s** or what the cache budget holds. After 3 minutes without such a
   dip it shrinks by 15 %, back toward 30 s.
 - It is sized in bytes from the larger of the average bitrate and what the
-  player really reads (the fastest 10 s of reading in the last minute,
-  measured while the reader was not waiting on the engine). A film with no
-  known runtime no longer gets a window for 8 Mbit/s once it is playing.
+  player really reads: the typical (median) ten seconds of the last minute,
+  counting spans in which the player read in every second and had to wait
+  for the engine in at most two of them. A film with no known runtime no
+  longer gets a window for 8 Mbit/s once it is playing: it is sized by what
+  the player reads.
 - What is kept behind the player shrinks smoothly to fit the budget instead
-  of all at once. "Low storage" is shown only when the budget cuts the
-  read-ahead itself short, or is under 256 MiB.
+  of all at once. "Low storage" is shown only when the budget cuts into the
+  thirty seconds every stream starts with, or is under 256 MiB; a budget
+  that only stops the read-ahead from growing is not low storage.
 - The cache budget rule does not change.
 
 ### The pool
@@ -253,7 +293,15 @@ all run over real playback with the pool rotating:
    its resolver service: a tracker's name is looked up by a Tor exit or not
    at all.
 4. **Playback, not just start-up.** The audited run plays through the
-   player model for long enough that tunnels are ejected and replaced.
+   player model for long enough that tunnels are ejected and replaced. A
+   run that died, timed out or was stopped before it had played what was
+   asked fails the audit; how many tunnels were ejected is reported.
+
+The traps are set only on addresses a Tor exit cannot reach (loopback, and
+the capture interface's private IPv4 and unique-local IPv6 addresses): a
+listener on a public address would see Tor's own traffic, and would name
+this machine to an exit. Not being able to list the interface's addresses
+is a failure, and so is a capture that dropped packets.
 
 Offline, a test gives the engine a trap peer beside a real local seeder and
 a transport that refuses the trap: the stream must play, the transport must
@@ -274,9 +322,23 @@ so it is offered, not done.
 - The numbers: 3 s and 1.5 s of queue, 2 blocks for an unknown peer, the
   lateness multiples and floors, 2 and 3 copies, the 10/25/50 % budget, the
   30 s lead cap, 4 s and 10 s levels, 30 to 120 s read-ahead, the dip and
-  calm rules.
+  calm rules, two seconds of memory for a peer's speed, one second before a
+  lost block goes back to its own tunnel.
+- The budget is not lifted for a dead tunnel: what it held beyond 64, 128
+  or 256 blocks waits for budget or for the 5 s rule. It is what bounds the
+  waste when a stalled circuit comes back.
 - Rating tunnels only while the stream wants more.
 - Scaled playback as the stand-in for a high-bitrate fixture.
+
+## Changed after review (2026-11-25)
+
+A review of the first build found that copies were not made while every peer
+was being fed, that the scheduler was not told how short the player was
+while a read waited, that the lead was counted at an assumed bitrate, that a
+burst inflated a peer's speed, that a peer that never delivers was handed
+the first blocks again, and that the audit could pass a run that never
+played. The rules above are the corrected ones; each correction has a test
+that failed before it.
 
 ## Open
 
