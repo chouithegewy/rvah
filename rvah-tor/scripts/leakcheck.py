@@ -6,6 +6,8 @@ Host: leakcheck.py IFACE HASH [--binary PATH] [--runtime-s N] [--play-s 90]
                               [--player-buffer-s 50] [--duration 150]
 Use --running-relays-only to reproduce the original stricter catalog check.
 Device: leakcheck.py --device [--pid N | --package com.rvah.tor]
+Device trap: leakcheck.py --device-trap IFACE HASH --binary DEVICE_CLI
+                              [--runtime-s N] [--play-s 90] [--duration 300]
 
 On the host the companion plays the film through its tunnel pool while four
 things are checked beside the relay catalog:
@@ -22,6 +24,14 @@ The run is evidence only if the companion played the film for the time
 asked: one that died, timed out or was stopped before that fails the audit.
 The packet check covers the capture interface, and fails if the capture
 dropped packets; the connect calls are traced on every interface.
+
+On a device there is no packet capture without root. The device trap is
+what sees every packet there: the companion CLI plays the film on the device
+($ANDROID_SERIAL) with trap peers that are this machine's addresses on the
+network both share (IFACE). The device first connects to each trap directly,
+to show that it could; after that nothing may arrive. The CLI's sockets are
+sampled meanwhile as in --device. The CLI and its files are removed from the
+device afterwards.
 
 The auditor (not the companion) fetches Onionoo over HTTPS. Temporary traces
 and packet captures can contain addresses, are private, and are deleted on
@@ -261,6 +271,20 @@ def played_check(code,last_result):
         raise RuntimeError('the companion did not play the film for the time asked (it ended as %s): nothing is shown about playback; a longer --duration may be needed'%(last_result or 'nothing'))
 
 
+def run_outcome(text):
+    """From the companion's status lines: whether it was ever ready, the
+    result it ended with, and how many tunnels it ejected."""
+    ready=False;last_result=None;ejected=0
+    for line in text.splitlines():
+        try:
+            row=json.loads(line)
+            ready |= row.get('state')=='ready' or row.get('result')=='ready'
+            last_result=row.get('result',last_result)
+            ejected=row.get('tunnels_ejected',ejected)
+        except (json.JSONDecodeError,AttributeError): continue
+    return ready,last_result,ejected
+
+
 def read_peers(path):
     """The addresses the companion's transport was asked to dial, one a line."""
     try: text=Path(path).read_text()
@@ -435,14 +459,7 @@ def host(args,allowed):
             if trace_targets-allowed: raise RuntimeError('syscall attempted a non-relay TCP connection (address masked)')
             if not seen or not samples: raise RuntimeError('no live companion sockets were observed')
             packets=packet_check(capture,ports,allowed)
-            lines=(tmp/'cli.log').read_text().splitlines()
-            for line in lines:
-                try:
-                    row=json.loads(line)
-                    ready |= row.get('state')=='ready' or row.get('result')=='ready'
-                    last_result=row.get('result',last_result)
-                    ejected=row.get('tunnels_ejected',ejected)
-                except (json.JSONDecodeError,AttributeError): continue
+            ready,last_result,ejected=run_outcome((tmp/'cli.log').read_text())
             played_check(process.returncode,last_result)
             print(json.dumps({'result':'PASS','scope':'host CLI','socket_samples':samples,
                 'relay_endpoints':len(seen),'bootstrap_fallback_endpoints':len(seen & getattr(args,'fallbacks',set())), 'audited_connect_endpoints':len(trace_targets),
@@ -510,12 +527,98 @@ def device(args,allowed):
         'limitation':'device snapshots cannot exclude sockets shorter than the sampling interval'}))
 
 
+def device_trap_hosts(listing):
+    """From `ip -j addr` of the interface this machine shares with the
+    device: the addresses a trap can be set on."""
+    hosts=own_addresses(listing)
+    if not hosts: raise RuntimeError('this machine has no address on that interface that Tor cannot reach: no trap can be set for the device')
+    return hosts
+
+
+def device_trap_verdict(control_hits,trap_addresses,dialled,hits):
+    """A trap on the network this machine shares with a device shows
+    something only if the device could reach it directly (the control), the
+    companion was given it as a peer and tried it, and nothing arrived."""
+    if not control_hits: raise RuntimeError('the device cannot reach the trap directly: it would stay empty whatever the companion did')
+    trap_check(trap_addresses,dialled,hits)
+
+
+DEVICE_DIR='/data/local/tmp/rvah-tor-audit'
+def device_trap(args,allowed):
+    serial=os.environ.get('ANDROID_SERIAL')
+    if not serial: raise RuntimeError('ANDROID_SERIAL must name the intended device')
+    for program in ('adb','ip'):
+        if not shutil.which(program): raise RuntimeError(f'missing prerequisite: {program}')
+    binary=Path(args.binary).resolve()
+    if not binary.is_file(): raise RuntimeError('the companion CLI built for the device is missing (--binary)')
+    if not args.interface: raise RuntimeError('the interface this machine shares with the device is required')
+    if not re.fullmatch(r'[0-9a-fA-F]{40}',args.info_hash or ''): raise RuntimeError('a 40-digit info hash is required')
+    listing=subprocess.run(['ip','-j','addr','show','dev',args.interface],capture_output=True,text=True)
+    if listing.returncode: raise RuntimeError("cannot list this machine's addresses on that interface: the traps could not be set")
+    trap=Trap(device_trap_hosts(listing.stdout));process=None;seen=set();samples=0;scope=None
+    quiet=dict(stdin=subprocess.DEVNULL,capture_output=True,text=True)
+    with tempfile.TemporaryDirectory(prefix='rvah-leakcheck-') as tmp:
+        tmp=Path(tmp); os.chmod(tmp,0o700)
+        try:
+            trap.self_test()
+            # The control: the device itself connects straight to each trap.
+            for host_,port_ in trap.addresses():
+                subprocess.run(['adb','-s',serial,'shell',f'toybox nc -w 3 {host_} {port_} </dev/null'],timeout=30,**quiet)
+            time.sleep(.5);control=trap.hits()
+            adb_shell(serial,f'umask 077; rm -rf {DEVICE_DIR}; mkdir -p {DEVICE_DIR}')
+            if subprocess.run(['adb','-s',serial,'push',str(binary),f'{DEVICE_DIR}/rvah-tor-cli'],timeout=600,**quiet).returncode:
+                raise RuntimeError('the companion CLI could not be put on the device')
+            adb_shell(serial,f'chmod 700 {DEVICE_DIR}/rvah-tor-cli')
+            playing=f'--play-s {args.play_s} --player-buffer-s {args.player_buffer_s} --audit-peers {DEVICE_DIR}/peers'
+            if args.runtime_s: playing+=f' --runtime-s {args.runtime_s}'
+            for host_,port_ in trap.addresses(): playing+=' --peer '+(f'[{host_}]:{port_}' if ':' in host_ else f'{host_}:{port_}')
+            before=udp_count(serial)
+            with (tmp/'cli.log').open('w+') as log:
+                process=subprocess.Popen(['adb','-s',serial,'shell',f'cd {DEVICE_DIR} && ./rvah-tor-cli start --state {DEVICE_DIR}/state --cache {DEVICE_DIR}/cache '
+                    f'--info-hash {args.info_hash} --timeout-s {args.duration+10} {playing}'],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.DEVNULL)
+                until=time.monotonic()+args.duration+args.play_s+60;pid=None
+                while process.poll() is None and time.monotonic()<until:
+                    if pid is None:
+                        found=subprocess.run(['adb','-s',serial,'shell','pidof rvah-tor-cli'],timeout=15,**quiet).stdout.split()
+                        if len(found)==1 and found[0].isdigit(): pid=int(found[0])
+                    else:
+                        try: rows,scope=device_snapshot(serial,pid,None)
+                        except RuntimeError:
+                            # It may have just finished: adb reports that a moment later.
+                            try: process.wait(timeout=5)
+                            except subprocess.TimeoutExpired: raise RuntimeError('the companion process on the device could not be read')
+                            break
+                        check_rows(rows,allowed);samples+=1
+                        seen.update(tuple(row['remote']) for row in rows if row['remote'][1])
+                    time.sleep(.5)
+                if process.poll() is None: raise RuntimeError('the companion did not finish on the device in the time given; a longer --duration may be needed')
+                log.seek(0);ready,last_result,ejected=run_outcome(log.read())
+            played_check(process.returncode,last_result)
+            delta=udp_count(serial)-before
+            (tmp/'peers').write_text(adb_shell(serial,f'cat {DEVICE_DIR}/peers'))
+            peers=read_peers(tmp/'peers')
+            device_trap_verdict(control,trap.addresses(),peers,trap.hits()-control)
+            swarm=peers-set(trap.addresses())
+            if len(swarm)<5: raise RuntimeError('too few swarm peers were dialled for the audit to mean anything')
+            if not seen or not samples: raise RuntimeError('no companion relay connection observed')
+            print(json.dumps({'result':'PASS','scope':'device trap, sockets by '+scope,'trap_peers':len(trap.addresses()),'trap_hits':0,
+                'device_reached_the_trap_directly':True,'peers_dialled':len(swarm),'socket_samples':samples,
+                'relay_endpoints':len(seen),'bootstrap_fallback_endpoints':len(seen & getattr(args,'fallbacks',set())),'udp_sockets':0,
+                'device_udp_out_delta':delta,'ready_observed':ready,'last_result':last_result,'tunnels_ejected':ejected,'addresses':'masked',
+                'limitation':'no packet capture on the device: its sockets are sampled twice a second, and only the trap sees every packet sent to it'}))
+        finally:
+            if process is not None and process.poll() is None: process.kill()
+            subprocess.run(['adb','-s',serial,'shell',f'pkill rvah-tor-cli; rm -rf {DEVICE_DIR}'],timeout=60,**quiet)
+            trap.close()
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('interface',nargs='?');parser.add_argument('info_hash',nargs='?')
     parser.add_argument('--binary',default=os.environ.get('RVAH_TOR_CLI',str(Path(os.environ.get('CARGO_TARGET_DIR','target'))/'release/rvah-tor-cli')))
-    parser.add_argument('--duration',type=int,default=None,help='seconds to watch (host default 150, device default 40)')
+    parser.add_argument('--duration',type=int,default=None,help='seconds to watch (host default 150, device default 40, device trap default 300)')
     parser.add_argument('--device',action='store_true')
+    parser.add_argument('--device-trap',action='store_true',help='play on the device with trap peers on this machine (IFACE is the network both share; --binary is the CLI built for the device)')
     parser.add_argument('--play-s',type=int,default=90,help='seconds of film the companion plays under audit (host)')
     parser.add_argument('--player-buffer-s',type=int,default=50,help="the player model's own buffer (host)")
     parser.add_argument('--runtime-s',type=int,help="the film's running time, which sets its bitrate (host)")
@@ -523,13 +626,14 @@ def main():
     parser.add_argument('--running-relays-only',action='store_true',help='exclude bundled Tor bootstrap fallbacks (stricter than Arti bootstrap behavior)')
     parser.add_argument('--pid',type=int);parser.add_argument('--package',default='com.rvah.tor')
     args=parser.parse_args()
-    if args.duration is None: args.duration=40 if args.device else 150
+    if args.duration is None: args.duration=300 if args.device_trap else 40 if args.device else 150
     if not 1<=args.duration<=3600: parser.error('duration must be between 1 and 3600 seconds')
     try:
         allowed=catalog()
         args.fallbacks=set() if args.running_relays_only else bootstrap_endpoints()
         allowed |= args.fallbacks
-        if args.device: device(args,allowed)
+        if args.device_trap: device_trap(args,allowed)
+        elif args.device: device(args,allowed)
         else:
             if not args.interface: raise RuntimeError('capture interface is required')
             if args.plant_leak:

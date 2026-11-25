@@ -133,6 +133,7 @@ process sockets and attributable captured packet headers. Python 3.11+, `ss`,
 python3 scripts/leakcheck.py "$IFACE" "$HASH" --runtime-s "$RUNTIME_S" --binary target/release/rvah-tor-cli
 python3 scripts/leakcheck.py "$IFACE" "$HASH" --runtime-s "$RUNTIME_S" --plant-leak   # must also print PASS
 ANDROID_SERIAL="$ANDROID_SERIAL" scripts/leakcheck-device.sh
+ANDROID_SERIAL="$ANDROID_SERIAL" python3 scripts/leakcheck.py --device-trap "$IFACE" "$HASH" --runtime-s "$RUNTIME_S" --binary "$DEVICE_CLI"
 ```
 
 **Peers are reached only through Tor.** A relay catalogue says where the
@@ -177,6 +178,15 @@ The snapshot digest and Cargo.lock dependency pin must match. Use
 `--running-relays-only` to reproduce the original stricter check; legitimate
 bootstrap fallbacks can fail that check when absent from the current catalogue.
 Unknown endpoints, UDP sockets and listening sockets still fail.
+
+**On a device** there is no packet capture without root, so the trap is the
+one check there that sees every packet. `--device-trap` puts the CLI built
+for the device on it, plays the film there, and names this machine's own
+addresses on the network both share (`$IFACE`) as peers. Before the run the
+device connects to each trap directly, to show that it could; after that
+nothing may arrive, and the companion must have tried the traps through its
+transport. The CLI's sockets are sampled as in the other device audit, and
+the CLI and its files are removed from the device afterwards.
 
 Device audits use process file descriptors when permitted, otherwise the app's
 unique UID. Sampled device sockets cannot rule out sockets shorter than the

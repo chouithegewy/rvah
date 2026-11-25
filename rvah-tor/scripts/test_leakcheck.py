@@ -182,6 +182,24 @@ class AuditTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'never tried'):check.trap_check(trap,{self.PEER},0)
         with self.assertRaisesRegex(RuntimeError,'outside Tor'):check.trap_check(trap,{('127.0.0.1',5000)},1)
         check.trap_check(trap,{('127.0.0.1',5000),self.PEER},0)
+    def test_a_device_trap_shows_something_only_if_the_device_could_reach_it(self):
+        trap=[('192.168.7.2',5000)]
+        tried={('192.168.7.2',5000),self.PEER}
+        # The device's own direct connection did not arrive: a firewall, or
+        # another network. The trap would stay empty whatever the companion did.
+        with self.assertRaisesRegex(RuntimeError,'cannot reach the trap'):check.device_trap_verdict(0,trap,tried,0)
+        with self.assertRaisesRegex(RuntimeError,'outside Tor'):check.device_trap_verdict(1,trap,tried,1)
+        with self.assertRaisesRegex(RuntimeError,'never tried'):check.device_trap_verdict(1,trap,{self.PEER},0)
+        check.device_trap_verdict(1,trap,tried,0)
+    def test_a_device_trap_needs_an_address_tor_cannot_reach(self):
+        public=json.dumps([{'addr_info':[{'local':'203.0.113.9'},{'local':'2001:db8::9'}]}])
+        with self.assertRaisesRegex(RuntimeError,'no trap can be set'):check.device_trap_hosts(public)
+        private=json.dumps([{'addr_info':[{'local':'192.168.7.2'},{'local':'203.0.113.9'}]}])
+        self.assertEqual(check.device_trap_hosts(private),['192.168.7.2'])
+    def test_the_last_status_line_says_how_the_run_ended(self):
+        log='not json\n{"state":"ready","tunnels_ejected":2}\n{"result":"played","tunnels_ejected":3}\n'
+        self.assertEqual(check.run_outcome(log),(True,'played',3))
+        self.assertEqual(check.run_outcome('{"state":"starting"}\n'),(False,None,0))
     def test_the_peers_file_reads_ipv4_and_bracketed_ipv6(self):
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
