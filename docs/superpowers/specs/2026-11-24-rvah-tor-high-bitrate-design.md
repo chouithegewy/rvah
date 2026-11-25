@@ -113,7 +113,13 @@ reading the code and the measurements:
 - The rule that the next pieces are shared across at least four tunnels
   (owner, 2026-11-24) stays: until four tunnels have taken part in a
   near-zone piece, no tunnel may take more than a quarter of it. A tunnel
-  at its quarter moves on to the following piece instead of idling.
+  at its quarter moves on to the following piece instead of idling. The
+  others get a quarter of a second to join in; after that the fastest take
+  what is left. (Waiting the full 5 s, as before, forced a slow tunnel into
+  every piece: a test with one tunnel at 64 KiB/s took 6.6 s for 16 MiB.)
+- A peer that chokes us drops what it was asked for. Its blocks go back to
+  the others at once and stop counting as work it owes. The engine used to
+  leave them to time out.
 
 ### Late blocks are asked again; nothing is duplicated up front
 
@@ -125,10 +131,19 @@ reading the code and the measurements:
 - A late near-zone block is asked for again on a different tunnel. At most
   2 copies of a block, 3 when starving. The first copy to arrive wins and
   the others are cancelled, as today.
-- A far-zone block is asked again only at the 5 s timeout.
+- **The piece the player is waiting for.** While the stream is short or
+  starving, once every block of the first missing piece has been asked for,
+  its remaining blocks are asked again as soon as their request is 500 ms
+  old (300 ms when starving), whether or not their peer is still
+  delivering. This is the owner's racing rule, applied to the one piece
+  that holds playback up.
+- A far-zone block is asked again only when its request is 5 s old.
 - **A budget bounds it.** Repeats may be at most a share of what is being
-  requested: 10 % when calm, 25 % when short, 50 % when starving. Timeouts
-  do not count against it, since their first request is lost.
+  requested: 10 % when calm, 25 % when short, 50 % when starving, and at
+  most 64, 128 and 256 blocks can be saved up, so that the blocks of a fast
+  peer that dies can be asked again at once when it matters. A request
+  whose peer has sent nothing at all for 5 s is lost and costs nothing; a
+  request that is 5 s old on a peer that still delivers costs budget.
 - This replaces "2 copies under 10 s, 3 under 4 s", a call in the first
   design. The owner's rule (2026-11-23) is kept: when the stream is behind,
   the same missing block is asked for on several tunnels and each piece is

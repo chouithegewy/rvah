@@ -23,7 +23,7 @@
 ## Review Focus
 
 1. A fast peer stops mid-queue while holding near-zone blocks (its circuit died): the blocks are asked again on another tunnel within the late limit, and playback goes on. (Task 3)
-2. Only one or two tunnels have peers that hold the next piece: the quarter rule must not idle them; a tunnel at its quarter works on the following piece, and takes the rest after 5 s. (Task 3)
+2. Only one or two tunnels have peers that hold the next piece: the quarter rule must not idle them; a tunnel at its quarter works on the following piece, and takes the rest after a quarter of a second. (Task 3)
 3. No runtime is known and the film is far above 8 Mbit/s: once the player reads steadily the window is sized from its reads, not from 8 Mbit/s. (Task 5)
 4. The player pauses for minutes and resumes, or seeks: the lead never goes negative, never exceeds 30 s, restarts at a seek, and a full read-ahead still reads as calm. (Task 4)
 5. The read-ahead is full and the stream is calm: tunnels that are given nothing are not ejected as weak. (Task 4)
