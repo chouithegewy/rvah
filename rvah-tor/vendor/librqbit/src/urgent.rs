@@ -900,7 +900,13 @@ impl Urgent {
         Judged {
             old: age >= floor,
             left: attempt.wait.map(|wait| wait.saturating_sub(age)),
-            late: age >= timeout || silent >= quiet_limit || behind,
+            // As old as the timeout is late in itself only for a stream that
+            // is behind. A calm one waits until the request is far behind
+            // its turn: a peer may hold three seconds of work, and the last
+            // of it is five seconds old whenever the peer slows a little.
+            late: silent >= quiet_limit
+                || behind
+                || (age >= timeout && (urgency != Urgency::Calm || attempt.wait.is_none())),
             overdue: age >= timeout && (behind || attempt.wait.is_none()),
             lost_at: (now >= lost_at).then_some(lost_at),
         }
@@ -2797,5 +2803,36 @@ mod tests {
         assert_eq!((u.near(), u.pinned()), (0, 1));
         u.retain(|p| p != 90, Instant::now());
         assert_eq!((u.ids(), u.near(), u.pinned()), (vec![8], 0, 0));
+    }
+
+    #[test]
+    fn while_calm_a_near_request_in_a_long_queue_is_not_late_at_the_timeout() {
+        // A player that fills its own buffer reads at the far end of what is
+        // held: everything it waits for is "near", and the stream is calm
+        // because of what the player already has. Peer 1 delivers four
+        // blocks a second and holds three seconds of work, then slows to a
+        // crawl without going silent.
+        let slowed = |urgency| {
+            let mut u = book(&[7], 1, urgency, 1, 64);
+            let t = Instant::now();
+            teach(&mut u, 1, 64 * 1024, t);
+            for inflight in 0..12 {
+                assert!(ask(&mut u, 1, 0, inflight, t).is_some(), "block {inflight}");
+            }
+            teach(&mut u, 2, 64 * MIB, t);
+            for i in 1..=10 {
+                u.note_arrival(peer(1), 1024, 12, t + ms(500 * i));
+            }
+            let at = t + ms(5100);
+            (0..8).map(|n| ask(&mut u, 2, 1, n, at).unwrap().block).collect::<Vec<_>>()
+        };
+        // 5.1 s on, calm: the first five blocks, expected within 1.25 s,
+        // have taken four times as long as they should and are asked again.
+        // The others are five seconds old and no more behind than a slow
+        // queue makes them: seven in ten such copies lost to the first
+        // request. Peer 2 goes on with first requests.
+        assert_eq!(slowed(Calm), [0, 1, 2, 3, 4, 12, 13, 14]);
+        // A stream that is short has no such patience: five seconds is late.
+        assert_eq!(slowed(Short), [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }
