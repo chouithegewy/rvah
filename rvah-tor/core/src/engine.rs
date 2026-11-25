@@ -1470,10 +1470,13 @@ fn apply_window(
     if bytes.saturating_add(16 * MIB) > cap {
         return Ok(false);
     }
-    chosen.handle.set_piece_window(&window)?;
+    // The window and the schedule in one step: a piece that comes into the
+    // window is in the schedule at once. Set one after the other, it was in
+    // the window alone for a moment, a peer with nothing to do took it
+    // whole, and those requests were cancelled when the schedule caught up.
     chosen
         .handle
-        .set_urgent(schedule(stream, chosen, plan, staged, pos))?;
+        .set_piece_window_and_urgent(&window, schedule(stream, chosen, plan, staged, pos))?;
     *lock(&stream.applied) = Some((window, plan.keep_from_piece, cap));
     Ok(true)
 }
