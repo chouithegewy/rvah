@@ -67,7 +67,8 @@ pub trait Transport: Send + Sync + 'static {
 /// stream is ready.
 const NEEDED_S: f32 = 10.0;
 
-/// The read-ahead the engine keeps, in seconds of playback.
+/// The read-ahead every stream starts with, in seconds of playback; it
+/// grows when delivery proves bursty (see `adapt::ReadAhead`).
 const READ_AHEAD_S: f32 = 30.0;
 
 /// The bitrate assumed when the runtime is not known: 8 Mbit/s.
@@ -177,6 +178,10 @@ struct Stream {
     extra_peers: Vec<std::net::SocketAddr>,
     /// The read-ahead of the plan last applied, in seconds (an `f32`'s bits).
     read_ahead_s: AtomicU32,
+    /// How long a read-ahead this stream needs, learnt as it plays.
+    read_ahead: Mutex<crate::adapt::ReadAhead>,
+    /// The player's typical reading rate in bit/s, once one was measured.
+    measured_bps: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -348,6 +353,8 @@ impl Engine {
             },
             extra_peers: lock(&self.extra_peers).clone(),
             read_ahead_s: AtomicU32::new(0),
+            read_ahead: Mutex::default(),
+            measured_bps: std::sync::atomic::AtomicU64::new(0),
         });
         streams.insert(id.clone(), stream.clone());
         self.peers.watch(info_hash);
@@ -428,11 +435,12 @@ impl Engine {
                         contiguous(&chosen, stream.playback.position.load(Ordering::SeqCst))
                     })
                     .unwrap_or(0);
-                let bytes_per_s = chosen.bitrate_bps as f64 / 8.0;
+                let rate = rate_bps(&stream, &chosen);
+                let bytes_per_s = rate as f64 / 8.0;
                 status.buffered_s = (held as f64 / bytes_per_s) as f32;
                 status.file_name = Some(chosen.file_name);
                 status.file_bytes = Some(chosen.file_bytes);
-                status.bitrate_bps = Some(chosen.bitrate_bps);
+                status.bitrate_bps = Some(rate);
                 status.peers_live = chosen
                     .handle
                     .live()
@@ -538,10 +546,8 @@ impl Engine {
         *lock(&stream.playback.last_read) = Instant::now();
         // A new reader, or a seek: nothing is known of the player's buffer.
         lock(&stream.playback.lead).reset();
-        stream
-            .playback
-            .rate_bps
-            .store(chosen.bitrate_bps, Ordering::Relaxed);
+        // The read-ahead starts again from empty, which is no dip.
+        lock(&stream.read_ahead).reset();
         *guard = Some(inner);
         stream.playback.active.store(true, Ordering::SeqCst);
         drop(guard);
@@ -979,27 +985,33 @@ impl StreamTask {
                     .map(|t| (t.id.0, t.fetched_bytes))
                     .collect::<Vec<_>>(),
             );
+            // What the player really reads resizes the stream, when it is
+            // known; the last measurement stands while there is none.
+            if let Some(measured) =
+                lock(&self.stream.playback.consumption).typical_bps(Instant::now())
+            {
+                self.stream.measured_bps.store(measured, Ordering::Relaxed);
+            }
+            let rate = sizing_rate(&self.stream, &chosen);
+            self.stream.playback.rate_bps.store(rate, Ordering::Relaxed);
             let position = self.stream.playback.position.load(Ordering::SeqCst);
-            let buffered =
-                window::buffered_seconds(contiguous(&chosen, position), chosen.bitrate_bps);
-            let remaining = window::buffered_seconds(
-                chosen.file_bytes.saturating_sub(position),
-                chosen.bitrate_bps,
-            );
+            let buffered = window::buffered_seconds(contiguous(&chosen, position), rate);
+            let remaining =
+                window::buffered_seconds(chosen.file_bytes.saturating_sub(position), rate);
+            // A dip after a full read-ahead asks for a longer one.
+            let wanted = {
+                let mut read_ahead = lock(&self.stream.read_ahead);
+                read_ahead.observe(now, buffered);
+                read_ahead.target_s()
+            };
             let cap = self
                 .stream
                 .cache
                 .cap()
                 .saturating_sub(self.stream.cache.outside(&self.stream.folder));
-            let target = window::plan(
-                &chosen.layout,
-                position,
-                chosen.bitrate_bps,
-                READ_AHEAD_S,
-                cap,
-            )
-            .map(|p| p.read_ahead_s.min(remaining))
-            .unwrap_or(READ_AHEAD_S);
+            let target = window::plan(&chosen.layout, position, rate, wanted, cap)
+                .map(|p| p.read_ahead_s.min(remaining))
+                .unwrap_or(wanted);
             // What the player has in hand: what is ready behind its read
             // position, and what it already took beyond real time.
             let player = buffered + lock(&self.stream.playback.lead).seconds(Instant::now());
@@ -1011,7 +1023,7 @@ impl StreamTask {
                 player,
                 target,
                 arrival_bps,
-                chosen.bitrate_bps,
+                rate,
                 ready,
             );
             for action in actions {
@@ -1071,6 +1083,30 @@ fn bitrate_bps(file_bytes: u64, runtime_s: Option<u32>) -> u64 {
     }
 }
 
+/// The bitrate the stream is sized for, in bit/s. With a known runtime it
+/// is the file's average, or what the player really reads when that is
+/// more; without one it is what the player reads once that is known, and
+/// 8 Mbit/s until then.
+fn sizing_rate(stream: &Stream, chosen: &Chosen) -> u64 {
+    let measured = stream.measured_bps.load(Ordering::Relaxed);
+    if stream.runtime_s.is_some_and(|runtime| runtime > 0) {
+        chosen.bitrate_bps.max(measured)
+    } else if measured > 0 {
+        measured
+    } else {
+        chosen.bitrate_bps
+    }
+}
+
+/// The rate last set by the stream's watch task, or the file's own before
+/// it has run.
+fn rate_bps(stream: &Stream, chosen: &Chosen) -> u64 {
+    match stream.playback.rate_bps.load(Ordering::Relaxed) {
+        0 => chosen.bitrate_bps,
+        rate => rate,
+    }
+}
+
 /// Contiguous verified bytes from a file-relative playback position.
 fn contiguous(chosen: &Chosen, pos: u64) -> u64 {
     let pos = pos.min(chosen.file_bytes);
@@ -1105,7 +1141,8 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .saturating_sub(stream.cache.outside(&stream.folder));
     let pos = stream.playback.position.load(Ordering::SeqCst);
     stream.low_storage.store(cap < 256 * MIB, Ordering::Relaxed);
-    let plan = window::plan(&chosen.layout, pos, chosen.bitrate_bps, READ_AHEAD_S, cap)
+    let wanted = lock(&stream.read_ahead).target_s();
+    let plan = window::plan(&chosen.layout, pos, rate_bps(stream, chosen), wanted, cap)
         .ok_or_else(|| anyhow::anyhow!("not enough free storage"))?;
     stream
         .read_ahead_s
@@ -1180,7 +1217,7 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
 /// What the player has in hand, in seconds: what is ready behind its read
 /// position, and what it already took beyond real time.
 fn player_buffer_s(stream: &Stream, chosen: &Chosen, pos: u64) -> f32 {
-    window::buffered_seconds(contiguous(chosen, pos), chosen.bitrate_bps)
+    window::buffered_seconds(contiguous(chosen, pos), rate_bps(stream, chosen))
         + lock(&stream.playback.lead).seconds(Instant::now())
 }
 

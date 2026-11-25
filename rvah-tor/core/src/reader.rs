@@ -7,6 +7,9 @@ use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, Notify};
 
+/// A read that takes at least this long had to wait for a piece.
+const WAITED: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub(crate) struct Playback {
     pub io: Mutex<Option<FileStream>>,
     pub generation: AtomicU64,
@@ -19,6 +22,8 @@ pub(crate) struct Playback {
     pub lead: std::sync::Mutex<crate::adapt::Lead>,
     /// The stream's bitrate, for turning delivered bytes into seconds.
     pub rate_bps: AtomicU64,
+    /// How fast the player really reads.
+    pub consumption: std::sync::Mutex<crate::adapt::Consumption>,
 }
 impl Default for Playback {
     fn default() -> Self {
@@ -32,6 +37,7 @@ impl Default for Playback {
             changed: Notify::new(),
             lead: Default::default(),
             rate_bps: AtomicU64::new(0),
+            consumption: Default::default(),
         }
     }
 }
@@ -80,6 +86,7 @@ impl Reader {
             }
         }
         let reading = Reading(&self.playback.reading);
+        let began = Instant::now();
         let result = tokio::select! {biased; _=&mut notified=>Err(cancelled()), result=inner.read(buf)=>result};
         self.playback
             .position
@@ -94,6 +101,9 @@ impl Reader {
                 *delivered as u64,
                 self.playback.rate_bps.load(Ordering::Relaxed),
             );
+            // A read that took this long waited for the engine to fetch.
+            let waited = now.duration_since(began) >= WAITED;
+            crate::engine::lock(&self.playback.consumption).record(now, *delivered as u64, waited);
         }
         drop(reading);
         drop(guard);

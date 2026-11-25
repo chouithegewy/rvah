@@ -741,3 +741,46 @@ async fn a_reader_that_fills_its_own_buffer_is_seen_as_calm() {
     assert!(status.read_ahead_s >= 30.0, "{}", status.read_ahead_s);
     assert_eq!(status.wasted_race_bytes, 0);
 }
+
+#[tokio::test]
+async fn an_unknown_runtime_is_resized_from_what_the_player_reads() {
+    // No runtime is given, so the engine starts by assuming 8 Mbit/s. The
+    // player then reads steadily at 40 Mbit/s: the stream is resized to that.
+    let swarm = support::Swarm::new(512 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let ready = support::wait_for(
+        &engine,
+        &id,
+        |s| s.state != State::Starting,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(ready.state, State::Ready);
+    assert_eq!(ready.bitrate_bps, Some(8_000_000));
+
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut buffer = vec![0u8; 250_000];
+    let began = Instant::now();
+    let mut taken = 0u64;
+    // 5 MB a second for 16 seconds, never ahead of the clock.
+    while began.elapsed() < Duration::from_secs(16) {
+        let due = (began.elapsed().as_secs_f64() * 5_000_000.0) as u64;
+        if taken >= due {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
+        let mut filled = 0;
+        while filled < buffer.len() {
+            filled += reader.read(&mut buffer[filled..]).await.unwrap();
+        }
+        taken += filled as u64;
+    }
+    let rate = engine.status(&id).unwrap().bitrate_bps.unwrap();
+    assert!(
+        (36_000_000..=44_000_000).contains(&rate),
+        "the stream is still sized for {rate} bit/s"
+    );
+}
