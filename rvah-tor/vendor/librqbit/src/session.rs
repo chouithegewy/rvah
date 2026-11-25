@@ -976,7 +976,13 @@ impl Session {
                         }
                     }
                 },
-                Some(Ok((live, checked))) = futs.next(), if !futs.is_empty() => {
+                // The result is matched inside, not in the pattern: with
+                // `Some(Ok(..))` here, one refused connection switched this
+                // branch off until the next connection arrived, and the
+                // checks still pending, each holding the session, were not
+                // polled again.
+                Some(checked) = futs.next(), if !futs.is_empty() => {
+                    let Ok((live, checked)) = checked else { continue };
                     let (addr, kind) = (checked.addr, checked.kind);
                     if let Err(e) = live.add_incoming_peer(checked) {
                         warn!(?addr, ?kind, "error handing over incoming connection: {e:#}");
