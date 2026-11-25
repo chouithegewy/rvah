@@ -1,0 +1,221 @@
+# rvah-tor: high-bitrate streaming on the tunnel pool
+
+Status: design, being built (2026-11-24). Second step for the companion
+described in `2026-11-23-companion-tor-streaming-design.md`, which stays the
+reference for everything not changed here. The owner asked for this work in
+one line and then said to go ahead without a design conversation, so **every
+choice below is a call made by the builder, open to change**, except where
+it says "owner".
+
+Cache duty (spare tunnels feeding the person's own cache over Veilid) is a
+separate design: `2026-11-24-rvah-tor-cache-duty-design.md`.
+
+## Why
+
+The owner's list: a pool of Tor circuits that keeps the fastest and rotates
+out the weak, a buffer window that adapts, high-bitrate video, and several
+circuits fetching the same window with their results put together into
+playable video.
+
+The pool, the window and the racing exist and pass their gates at 1.2 and
+6.2 Mbit/s. They do not yet carry high bitrates, for reasons found by
+reading the code and the measurements:
+
+1. **The Shield is limited by its CPU, not by circuits.** It spends about one
+   core for every 10 Mbit/s that crosses Tor (2026-11-22 and 2026-11-23
+   measurements agree), duplicates included. Four cores are the ceiling.
+2. **Duplicates are large.** At 6.2 Mbit/s on the Shield, duplicate and
+   cancelled downloads were 0.4 to 1.6 times the video itself. In the long
+   playback test they were 2.6 times the whole film (337 MiB for a 129 MB
+   film). Every wasted byte costs the same CPU as a useful one.
+3. **Why duplicates are large.** Three causes, all in the scheduler:
+   - *Copies up front.* When fewer than 10 s are buffered, every block of
+     the next pieces is asked for twice at once (three times under 4 s),
+     whether or not the first request is going well.
+   - *"Buffered" is counted from the read position.* A real player reads far
+     ahead into its own buffer. While it does, nothing is "buffered" behind
+     the read position, so the scheduler believes the stream is about to run
+     dry and keeps the copies on for as long as the player is filling up.
+   - *Work thrown away.* Pieces further ahead are fetched whole, one peer
+     per piece. When such a piece comes within 10 s of the read position it
+     switches to block-by-block fetching, and what had arrived of it is
+     discarded and fetched again.
+4. **Blocks are dealt without regard to speed.** Any peer that asks is given
+   work, up to 128 blocks (2 MiB) at a time. A slow peer holds its share of
+   the next piece until a copy elsewhere or the 5 s timeout rescues it. The
+   copies exist to repair this.
+5. **The window is fixed.** 30 s of the *average* bitrate. With no runtime
+   known it assumes 8 Mbit/s, so a 40 Mbit/s film gets 6 s. Above about
+   32 Mbit/s the default 256 MiB cache cannot hold 30 s ahead and 30 s
+   behind, so rewind is dropped entirely and "low storage" is shown although
+   storage is fine.
+
+## Goals
+
+- Play bitrates well above 8 Mbit/s through the pool, as far as the device's
+  CPU and the swarm allow, without more stalls than today.
+- Cut duplicate downloads to a small, bounded share of the video.
+- The fastest tunnels do the work that is needed soonest.
+- A read-ahead that grows when delivery proves bursty and that is sized from
+  what the player really reads.
+- Start-up no worse than the gates already passed (ready within 60 s in at
+  least 80 % of runs on healthy swarms).
+
+## Non-goals
+
+- Making Tor cheaper per megabit on the Shield (where its CPU goes has not
+  been profiled; noted under Open).
+- Changing the pool's rules the owner set on 2026-11-24 (size, at least four
+  tunnels on the next pieces, eject and rotate, shrink toward four).
+- Cache duty, Veilid, the cache server.
+
+## Anti-goals
+
+- Buying speed with more duplicate traffic through Tor's volunteer relays.
+- Anything leaving the device outside Tor (unchanged).
+
+## Approaches considered
+
+1. **Tune the numbers** (fewer copies, later thresholds). Small change, but
+   the copies are a repair for rate-blind dealing; with fewer copies the
+   slow peers stall the next piece again. Rejected.
+2. **Keep two ways of fetching (whole pieces far ahead, blocks near the
+   player) and carry partial pieces across the switch.** Removes the
+   thrown-away work, keeps two mechanisms and the switch between them.
+3. **One block scheduler for the whole read-ahead, in playback order, that
+   gives each peer what it can deliver soon and repeats only blocks that are
+   late** *(chosen)*. One mechanism, no switch, and the method established
+   torrent clients use for time-critical pieces. More change to the engine
+   fork than 2.
+
+## Design
+
+### One scheduler, in playback order
+
+- Every piece from the read position to the end of the read-ahead is fetched
+  block by block (16 KiB), earliest first. The pinned head and tail of the
+  file stay with the engine's whole-piece picker.
+- The pieces covering the next 10 s are the **near zone**; the rest of the
+  read-ahead is the **far zone**. They differ only in the rules below.
+- Nothing "becomes urgent" any more, so nothing is discarded on the way.
+
+### Each peer gets what it can deliver soon
+
+- The scheduler measures each peer's speed (bytes per second while it has
+  requests outstanding, smoothed).
+- A peer may hold outstanding requests worth at most **3 s** of its own
+  speed, counting everything it has been asked for. Near-zone blocks need
+  **1.5 s** when the stream is starving. A peer whose speed is not known yet
+  gets 2 blocks to show it.
+- So fast tunnels carry the load in proportion to their speed, they are the
+  ones that get the earliest blocks, and a slow or dead peer never holds more
+  than a few blocks.
+- The rule that the next pieces are shared across at least four tunnels
+  (owner, 2026-11-24) stays: until four tunnels have taken part in a
+  near-zone piece, no tunnel may take more than a quarter of it. A tunnel
+  at its quarter moves on to the following piece instead of idling.
+
+### Late blocks are asked again; nothing is duplicated up front
+
+- A request is **late** when its peer has gone quiet: nothing has arrived
+  from that peer for several times its usual gap between blocks (4× when
+  calm, 3× when short, 2× when starving; never less than 1 s, 500 ms and
+  300 ms; for a peer of unknown speed 2 s, 1.5 s and 1 s), or 5 s in any
+  case.
+- A late near-zone block is asked for again on a different tunnel. At most
+  2 copies of a block, 3 when starving. The first copy to arrive wins and
+  the others are cancelled, as today.
+- A far-zone block is asked again only at the 5 s timeout.
+- **A budget bounds it.** Repeats may be at most a share of what is being
+  requested: 10 % when calm, 25 % when short, 50 % when starving. Timeouts
+  do not count against it, since their first request is lost.
+- This replaces "2 copies under 10 s, 3 under 4 s", a call in the first
+  design. The owner's rule (2026-11-23) is kept: when the stream is behind,
+  the same missing block is asked for on several tunnels and each piece is
+  built from blocks that arrived on different circuits.
+
+### How short the stream is, seen from the player
+
+- **Buffer** = seconds ready ahead of the read position **plus the player's
+  lead**: how much more video it has taken since it opened than real time
+  has passed (capped at 30 s, reset at each open or seek).
+- **Starving** under 4 s, **short** under 10 s, **calm** otherwise.
+- The level sets the lateness rule, the budget, and whether the pool counts
+  as behind.
+- Known limit: a player running faster than normal speed has less buffer
+  than the lead says. The lateness rule still applies at every level, so
+  this costs reaction time, not correctness.
+
+### An adaptive read-ahead
+
+- The read-ahead target starts at **30 s**. When it was full and then falls
+  under a third, delivery has proved bursty: the target grows by half, up to
+  **120 s** or what the cache budget holds. After 3 minutes without such a
+  dip it shrinks by 15 %, back toward 30 s.
+- It is sized in bytes from the larger of the average bitrate and what the
+  player really reads (the fastest 10 s of reading in the last minute,
+  measured while the reader was not waiting on the engine). A film with no
+  known runtime no longer gets a window for 8 Mbit/s once it is playing.
+- What is kept behind the player shrinks smoothly to fit the budget instead
+  of all at once. "Low storage" is shown only when the budget cuts the
+  read-ahead itself short, or is under 256 MiB.
+- The cache budget rule does not change.
+
+### The pool
+
+- Its rules stand. One input changes: a tunnel is rated against the others
+  only while the stream wants more than it gets (the read-ahead is not
+  full). When the read-ahead is full, the scheduler hands the little there
+  is to the fastest peers, so a tunnel that received nothing was not asked,
+  not weak.
+- "Behind" uses the buffer as seen from the player.
+
+### What is counted
+
+- Duplicates are reported by cause: repeats that lost the race, requests
+  cancelled because the window moved, and timeouts. The total keeps its
+  place in the status.
+
+## Measuring
+
+- The CLI gets a **player model**: a reader with its own buffer that reads
+  as fast as it can until the buffer is full, then at playback speed, and
+  counts a stall when its playback clock catches up with what it has
+  received. The paced reader stays for comparison with earlier numbers.
+- **High bitrate without a new fixture.** No freely licensed film with a
+  healthy swarm above 8 Mbit/s was found. The transport does not care what
+  is inside the file, so a film is played at a multiple of its speed: the
+  CLI is told a third or a sixth of the real runtime, and the engine sizes
+  everything for three or six times the bitrate (about 19 and 37 Mbit/s for
+  the larger test film). This tests the transport, not decoding.
+- Before and after, on the desktop: both test films at their own bitrate
+  with both readers, and the larger one at 3× and 6×. On the Shield only
+  when it is awake and idle; it is never woken or sent input.
+- **Gates.** Start-up: no worse than before (at least 80 % ready within
+  60 s). At the films' own bitrate: no stall over 1 s on the desktop, and
+  duplicates under 15 % of the video with either reader. At 3×: plays on
+  the desktop without a stall over 1 s.
+
+## Calls made here (open to change)
+
+- One block scheduler for the whole read-ahead.
+- The numbers: 3 s and 1.5 s of queue, 2 blocks for an unknown peer, the
+  lateness multiples and floors, 2 and 3 copies, the 10/25/50 % budget, the
+  30 s lead cap, 4 s and 10 s levels, 30 to 120 s read-ahead, the dip and
+  calm rules.
+- Rating tunnels only while the stream wants more.
+- Scaled playback as the stand-in for a high-bitrate fixture.
+
+## Open
+
+- **Where the Shield's CPU goes.** About one core per 10 Mbit/s is the
+  ceiling on what it can play through Tor. A profile on the device would say
+  whether that is Tor's cell encryption, TLS, hashing or copying, and
+  whether a 64-bit build or hardware AES would move it. Not done here.
+- **Start-up ejection.** On small films 5 to 7 of 8 tunnels are replaced at
+  start because the first buffer was ready before they had been asked for
+  anything. The rule is the owner's and is unchanged; it costs circuits and
+  tracker requests, not playback.
+- **The automatic cache budget** could grow with the bitrate where storage
+  allows. On the Shield (1.5 GiB free) the 20 % rule caps it near 300 MiB
+  either way.
