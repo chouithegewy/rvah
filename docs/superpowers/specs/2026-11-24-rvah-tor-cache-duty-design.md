@@ -1,9 +1,11 @@
 # rvah-tor: cache duty for tunnels playback does not need
 
-Status: design with three decisions open for the owner (2026-11-24).
-Nothing here is built. It covers the companion's side of roadmap items 2
-and 3 of `2026-11-23-companion-tor-streaming-design.md`; the cache server
-(rvah-debrid) and the Veilid transfer get their own designs.
+Status: decided and being built (2026-11-24). The owner took the three
+recommendations below ("go with your recommendations for cache duty, build
+it"). It covers the companion's side of roadmap items 2 and 3 of
+`2026-11-23-companion-tor-streaming-design.md`: the hand-off, the fill, and
+the interface a cache plugs into, with a cache that is a folder. The cache
+server (rvah-debrid) and the Veilid transfer get their own designs.
 
 ## Why
 
@@ -74,7 +76,7 @@ What fill fetches:
   its running time. Until the cache can serve pieces back, everything ahead
   is downloaded twice.
 
-## Design (as recommended; the decisions below can change it)
+## Design
 
 ### One list, playback first
 
@@ -107,9 +109,12 @@ What fill fetches:
 - **Room:** pieces fetched for the cache and not yet handed off take at most
   32 MiB of the cache budget, and the hard cap inside the engine counts
   them like any other piece.
-- **Rate:** a setting. Off until a cache is paired. Default on devices with
-  four cores or fewer: fill may use what leaves the device one idle core,
-  measured on the device, not assumed.
+- **Rate:** a setting, for fill only. Default 4 Mbit/s on devices with four
+  cores or fewer (under half a Shield core), no cap elsewhere. *(Call: a
+  plain rate, not "what leaves one core idle": an Android app cannot read
+  how busy the device is, only how busy it is itself.)*
+- **Started by playback:** fill begins once a reader has opened and the
+  stream has been calm with a full read-ahead for five seconds.
 - **Never without a cache attached:** with no cache, nothing in the
   companion changes.
 
@@ -137,15 +142,26 @@ fill costs through Tor. The Veilid sender implements the same trait later.
 - Pool: no shrinking while cache work waits.
 - The audit: unchanged for the companion. A Veilid component gets its own.
 
-## Open: for the owner
+## Decided by the owner (2026-11-24)
 
-1. **Fill at all?** It reverses "download only what continuous playback
-   needs". If yes: with which cap, and may it run when nothing is playing?
-2. **Where the Veilid node lives:** inside the companion, beside it
-   (recommended), or no Veilid on the TV and the hand-off through Tor.
-3. **What fill fetches before the cache can serve pieces back:** nothing,
-   only what this session will not play (recommended), or everything ahead
-   at the price of fetching it twice.
+1. **Fill, within limits.** Spare tunnels may fetch for the cache. This
+   narrows "download only what continuous playback needs" (2026-11-24) to:
+   the TV *keeps* only what playback needs; with a cache attached, spare
+   capacity may fetch more for it. It runs only during a stream, never when
+   nothing is playing.
+2. **The Veilid node lives beside the companion**, not inside it. The
+   companion stays Tor-only and its audit stays meaningful.
+3. **Fill fetches only what this session will not play:** what lies before
+   the read position and is not held, and what the cache asks for from
+   other files of the same torrent. Nothing ahead of the player is fetched
+   for the cache, so nothing is fetched twice.
+
+## Still open
+
+- **The channel to the Veilid component on Android.** The trait below is
+  what it will implement; how pieces cross from the companion to another
+  app (a provider behind the signature permission, most likely) is decided
+  with that component.
 
 ## Not in this design
 
