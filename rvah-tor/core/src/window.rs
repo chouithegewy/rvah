@@ -25,7 +25,7 @@ pub struct Plan {
     /// read-ahead.
     pub window: Vec<Range<u32>>,
     /// The read-ahead from the read position, in playback order: what the
-    /// block scheduler fetches.
+    /// block scheduler fetches first (see [`scheduled`]).
     pub urgent: Vec<u32>,
     /// How many leading pieces of `urgent` cover the next ten seconds.
     pub near: usize,
@@ -99,31 +99,42 @@ fn merge(mut ranges: Vec<Range<u32>>) -> Vec<Range<u32>> {
     }
     result
 }
-/// What the block scheduler fetches for a plan, in the order it is fetched:
-/// the read-ahead, then the pinned pieces that are not part of it, then the
-/// pieces staged for a cache. Returns the pieces, how many of the first are
-/// the near zone, and how many of the last are spare work.
+/// What the block scheduler fetches for a plan, in the order it is fetched.
+pub struct Scheduled {
+    /// The next ten seconds; the pinned pieces that are not part of the
+    /// read-ahead; the rest of the read-ahead; the pieces staged for a cache.
+    pub pieces: Vec<u32>,
+    /// How many of the first are the near zone.
+    pub near: usize,
+    /// How many after those are pinned pieces.
+    pub pinned: usize,
+    /// How many of the last are spare work.
+    pub spare: usize,
+}
+/// The pinned head and tail hold what a player reads when it opens a file:
+/// the index of the container is at one end or the other. They come right
+/// after the next ten seconds, and the scheduler fetches them with what
+/// peers have to spare, also while the stream is still starting. Fetched
+/// last, a player's first read at the end of the file waited for it, and
+/// what was being fetched for the read-ahead was cancelled to make way.
 ///
-/// The pinned head and tail hold what a player asks for when it opens a file
-/// and when it seeks. They come after the read-ahead: a stream that has
-/// little to spare builds its read-ahead first, and a player that asks for
-/// the tail before it is there waits for it as for any seek. Left out of
-/// the schedule, they were fetched a whole piece at a time by the engine,
-/// where one peer takes a piece over from another: megabytes of answers to
-/// cancelled requests were thrown away at every other start.
-pub fn scheduled(plan: &Plan, pins: &[Range<u32>], staged: &[u32]) -> (Vec<u32>, usize, usize) {
-    let pinned = pins
+/// Left out of the schedule, they were fetched a whole piece at a time by
+/// the engine, where one peer takes a piece over from another: megabytes of
+/// answers to cancelled requests were thrown away at every other start.
+pub fn scheduled(plan: &Plan, pins: &[Range<u32>], staged: &[u32]) -> Scheduled {
+    let near = plan.near.min(plan.urgent.len());
+    let (first, rest) = plan.urgent.split_at(near);
+    let pinned: Vec<u32> = pins
         .iter()
         .flat_map(|range| range.clone())
-        .filter(|piece| !plan.urgent.contains(piece) && !staged.contains(piece));
-    let pieces = plan
-        .urgent
-        .iter()
-        .copied()
-        .chain(pinned)
-        .chain(staged.iter().copied())
+        .filter(|piece| !plan.urgent.contains(piece) && !staged.contains(piece))
         .collect();
-    (pieces, plan.near.min(plan.urgent.len()), staged.len())
+    Scheduled {
+        near,
+        pinned: pinned.len(),
+        spare: staged.len(),
+        pieces: [first, &pinned, rest, staged].concat(),
+    }
 }
 /// A window with single pieces added to it.
 pub(crate) fn with_pieces(window: &[Range<u32>], pieces: &[u32]) -> Vec<Range<u32>> {
@@ -438,26 +449,28 @@ mod tests {
         }
     }
     #[test]
-    fn the_pinned_pieces_are_scheduled_after_the_read_ahead() {
-        // Playing from the middle: the read-ahead, then the head and the
-        // tail of the file, and last what is fetched for a cache.
-        let (pieces, near, spare) = scheduled(&read_ahead(10..40, 5), &[0..8, 92..100], &[50, 51]);
-        let expected: Vec<u32> = (10..40)
+    fn the_pinned_pieces_are_scheduled_after_the_near_zone() {
+        // Playing from the middle: the next ten seconds, then the head and
+        // the tail of the file, then the rest of the read-ahead, and last
+        // what is fetched for a cache.
+        let s = scheduled(&read_ahead(10..40, 5), &[0..8, 92..100], &[50, 51]);
+        let expected: Vec<u32> = (10..15)
             .chain(0..8)
             .chain(92..100)
+            .chain(15..40)
             .chain([50, 51])
             .collect();
-        assert_eq!((pieces, near, spare), (expected, 5, 2));
+        assert_eq!((s.pieces, s.near, s.pinned, s.spare), (expected, 5, 16, 2));
     }
     #[test]
     fn a_pinned_piece_inside_the_read_ahead_is_scheduled_once() {
         // From the start, the head is the beginning of the read-ahead.
-        let (pieces, near, spare) = scheduled(&read_ahead(0..30, 5), &[0..8, 92..100], &[]);
-        let expected: Vec<u32> = (0..30).chain(92..100).collect();
-        assert_eq!((pieces, near, spare), (expected, 5, 0));
+        let s = scheduled(&read_ahead(0..30, 5), &[0..8, 92..100], &[]);
+        let expected: Vec<u32> = (0..5).chain(92..100).chain(5..30).collect();
+        assert_eq!((s.pieces, s.near, s.pinned, s.spare), (expected, 5, 8, 0));
         // And near the end, the tail is its end.
-        let (pieces, _, _) = scheduled(&read_ahead(90..100, 3), &[0..8, 92..100], &[]);
-        let expected: Vec<u32> = (90..100).chain(0..8).collect();
-        assert_eq!(pieces, expected);
+        let s = scheduled(&read_ahead(90..100, 3), &[0..8, 92..100], &[]);
+        let expected: Vec<u32> = (90..93).chain(0..8).chain(93..100).collect();
+        assert_eq!((s.pieces, s.pinned), (expected, 8));
     }
 }

@@ -1595,9 +1595,9 @@ fn player_buffer_s(stream: &Stream, chosen: &Chosen, pos: u64) -> f32 {
 
 /// What the engine's block scheduler is asked to fetch for this plan:
 /// everything in the window. The read-ahead in playback order, its first
-/// ten seconds as the near zone; then the pinned head and tail of the file;
-/// how short the player is; and last the pieces staged for the cache, as
-/// spare work.
+/// ten seconds as the near zone; right after those the pinned head and tail
+/// of the file; how short the player is; and last the pieces staged for the
+/// cache, as spare work.
 fn schedule(
     stream: &Stream,
     chosen: &Chosen,
@@ -1605,10 +1605,16 @@ fn schedule(
     staged: &[u32],
     pos: u64,
 ) -> librqbit::UrgentConfig {
-    let (pieces, near, spare) = window::scheduled(plan, &chosen.layout.pins(), staged);
+    let window::Scheduled {
+        pieces,
+        near,
+        pinned,
+        spare,
+    } = window::scheduled(plan, &chosen.layout.pins(), staged);
     librqbit::UrgentConfig {
         pieces,
         near,
+        pinned,
         spare,
         urgency: window::urgency_for(player_buffer_s(stream, chosen, pos)),
         min_tunnels: 4,

@@ -915,7 +915,7 @@ async fn a_stream_that_is_short_builds_its_read_ahead_when_it_has_capacity_to_sp
     let mut buffer = vec![0u8; 64 * 1024];
     let began = Instant::now();
     let mut taken = 0u64;
-    while began.elapsed() < Duration::from_secs(20) {
+    while began.elapsed() < Duration::from_secs(34) {
         let due = (began.elapsed().as_secs_f64() * f64::from(1 << 20)) as u64;
         if taken >= due {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -924,9 +924,11 @@ async fn a_stream_that_is_short_builds_its_read_ahead_when_it_has_capacity_to_sp
         taken += reader.read(&mut buffer).await.unwrap() as u64;
     }
     // (The connection's round trip and the engine's request window let a
-    // third of a megabyte a second through beyond what is played: twenty
-    // seconds on, the stream is calm and a few seconds further ahead. Stuck,
-    // it held nine seconds and was short.)
+    // third of a megabyte a second through beyond what is played. The first
+    // twelve seconds of that go to the tail of the file, 4 MiB, which a
+    // player reads when it opens it. Thirty-four seconds on, the stream is
+    // calm and a few seconds further ahead. Stuck, it held nine seconds and
+    // was short.)
     let status = engine.status(&id).unwrap();
     assert!(
         status.buffered_s >= 11.0 && status.urgency == "calm",
@@ -954,4 +956,40 @@ async fn nothing_in_the_window_is_fetched_whole() {
     let status = support::wait_for(&engine, &id, |s| s.cache_bytes >= 34 << 20, WAIT).await;
     assert!(status.buffered_s >= 29.0, "{} s", status.buffered_s);
     assert_eq!(status.unscheduled_requests, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_the_file_is_there_when_a_player_opens_it() {
+    // A player reads the end of a file when it opens it: the index of the
+    // container is there. 64 MiB said to last 256 s, over a connection
+    // that carries 2 MiB a second: the next ten seconds are 3 MiB, the tail
+    // is 4 MiB, and the rest of the read-ahead 5 MiB more. If the tail waited for the read-ahead to
+    // be full, the player's first read would wait for it, and what was
+    // being fetched for the read-ahead would be cancelled to make way.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::LoopbackTransport::throttled(swarm.seeder_addr(), 2 << 20);
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(256 << 20))
+        .await
+        .unwrap();
+    let mut request = swarm.request();
+    request.runtime_s = Some(256);
+    let id = engine.prepare(request).await.unwrap();
+    // 10 MiB held: the next ten seconds, the tail, and three megabytes to
+    // spare for what was still on its way.
+    support::wait_for(
+        &engine,
+        &id,
+        |s| s.state == State::Ready && s.cache_bytes >= 10 << 20,
+        WAIT,
+    )
+    .await;
+    let at = 63 << 20;
+    let mut reader = engine.open(&id, at).await.unwrap();
+    let mut data = vec![0; 64 << 10];
+    // (Fetching that megabyte now would take half a second.)
+    let read = tokio::time::timeout(Duration::from_millis(300), reader.read(&mut data)).await;
+    let n = read
+        .expect("the tail of the file was not held when the player asked for it")
+        .unwrap();
+    assert_eq!(&data[..n], swarm.bytes(0, at..at + n as u64));
 }
