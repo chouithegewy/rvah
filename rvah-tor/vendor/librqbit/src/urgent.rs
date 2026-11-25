@@ -242,6 +242,10 @@ struct Retired {
     size: u32,
     /// Another copy of the block won, as opposed to the window moving on.
     lost_race: bool,
+    /// The request was given up because its peer choked us and then served
+    /// us again: the peer should have dropped it. If the answer comes after
+    /// all and the block is still missing, it is kept.
+    dropped: bool,
     at: Instant,
 }
 struct Block {
@@ -542,6 +546,7 @@ impl Urgent {
                         let gone = Retired {
                             size: b.size,
                             lost_race: false,
+                            dropped: false,
                             at: now,
                         };
                         self.retired.insert((peer, key), gone);
@@ -1044,7 +1049,21 @@ impl Urgent {
     pub fn arrive(&mut self, peer: PeerHandle, key: BlockKey, size: u32, now: Instant) -> Arrival {
         if let Some(expected) = self.retired.remove(&(peer, key)) {
             if size == expected.size {
-                let cause = if expected.lost_race {
+                // A request given up at an unchoke, answered after all.
+                let block = self
+                    .pieces
+                    .get_mut(&key.piece)
+                    .and_then(|p| p.blocks.get_mut(key.block as usize));
+                let mut another_won = expected.lost_race;
+                if expected.dropped
+                    && let Some(b) = block
+                {
+                    if !b.have {
+                        return Arrival::Keep(self.won(peer, key, now));
+                    }
+                    another_won = true;
+                }
+                let cause = if another_won {
                     &mut self.stats.lost_race_bytes
                 } else {
                     &mut self.stats.cancelled_bytes
@@ -1064,19 +1083,34 @@ impl Urgent {
         if b.size != size || b.attempts.remove(&peer).is_none() {
             return Arrival::Unexpected;
         }
+        Arrival::Keep(self.won(peer, key, now))
+    }
+    /// `peer`'s copy of the block is the one that is kept. Returns the
+    /// peers whose requests for it are now to be cancelled.
+    fn won(&mut self, peer: PeerHandle, key: BlockKey, now: Instant) -> Vec<PeerHandle> {
+        let Some(b) = self
+            .pieces
+            .get_mut(&key.piece)
+            .and_then(|p| p.blocks.get_mut(key.block as usize))
+        else {
+            return Vec::new();
+        };
+        b.attempts.remove(&peer);
         b.have = true;
         b.winner = Some(peer);
+        let size = b.size;
         let mut cancel: Vec<_> = b.attempts.drain().map(|(peer, _)| peer).collect();
         cancel.sort();
         for &peer in &cancel {
             let loser = Retired {
                 size,
                 lost_race: true,
+                dropped: false,
                 at: now,
             };
             self.retired.insert((peer, key), loser);
         }
-        Arrival::Keep(cancel)
+        cancel
     }
     /// Takes back everything `peer` was asked for and has not delivered.
     fn give_back(&mut self, peer: PeerHandle) {
@@ -1103,9 +1137,29 @@ impl Urgent {
         self.next_scan = None;
     }
     /// The peer serves us again. Nothing it was asked before is still
-    /// expected of it.
+    /// expected of it, and all of it is free to be asked for again; but a
+    /// peer that did not drop it and answers after all is still listened to.
     pub fn unchoked(&mut self, peer: PeerHandle) {
-        self.give_back(peer);
+        let now = Instant::now();
+        for (&id, p) in &mut self.pieces {
+            for (block, b) in p.blocks.iter_mut().enumerate() {
+                if b.attempts.remove(&peer).is_some() {
+                    p.first_free = 0;
+                    let key = BlockKey {
+                        piece: id,
+                        block: u32::try_from(block).expect("piece block index fits the protocol"),
+                    };
+                    let given_up = Retired {
+                        size: b.size,
+                        lost_race: false,
+                        dropped: true,
+                        at: now,
+                    };
+                    self.retired.insert((peer, key), given_up);
+                }
+            }
+        }
+        self.first_open = 0;
         if let Some(speed) = self.speeds.get_mut(&peer) {
             speed.choked_at = None;
             speed.busy_since = None;
@@ -1136,6 +1190,7 @@ impl Urgent {
                         Retired {
                             size: b.size,
                             lost_race: false,
+                            dropped: false,
                             at: now,
                         },
                     );
@@ -1543,13 +1598,36 @@ mod tests {
         fast_peer_takes_all(&mut u, 10, t);
         u.choked(peer(1), t);
         u.unchoked(peer(1));
-        // What it was asked before is gone on its side: nothing of it is
-        // still expected, and every block is free to be asked for again.
-        assert!(!u.knows(peer(1), BlockKey { piece: 7, block: 0 }));
+        // What it was asked before should be gone on its side: none of it
+        // counts as work it owes, and every block is free to be asked for
+        // again.
         for inflight in 0..10 {
             assert!(ask(&mut u, 1, 0, inflight, t).is_some());
         }
         assert_eq!(u.stats().timed_out_blocks, 0);
+    }
+    #[test]
+    fn an_answer_that_comes_after_the_unchoke_is_kept_if_the_block_is_still_missing() {
+        // Not every peer drops what it was asked when it chokes. One that
+        // unchokes and then sends it after all is sending blocks that are
+        // still wanted: thrown away, each had to be fetched again.
+        let mut u = book(&[7], 1, Calm, 1, 4);
+        let t = Instant::now();
+        fast_peer_takes_all(&mut u, 4, t);
+        u.choked(peer(1), t);
+        u.unchoked(peer(1));
+        let (first, second) = (BlockKey { piece: 7, block: 0 }, BlockKey { piece: 7, block: 1 });
+        assert!(u.knows(peer(1), first));
+        assert!(matches!(u.arrive(peer(1), first, 16384, t + ms(50)), Arrival::Keep(_)));
+        // The block is held now: nobody is asked for it.
+        teach(&mut u, 2, 64 * MIB, t);
+        assert_eq!(ask(&mut u, 2, 1, 0, t + ms(60)), Some(second));
+        // Peer 2 delivers the second block first; peer 1's late copy of it
+        // lost the race, and is counted as that.
+        assert!(matches!(u.arrive(peer(2), second, 16384, t + ms(70)), Arrival::Keep(_)));
+        assert_eq!(u.arrive(peer(1), second, 16384, t + ms(80)), Arrival::Duplicate);
+        let s = u.stats();
+        assert_eq!((s.lost_race_bytes, s.cancelled_bytes), (16384, 0));
     }
     #[test]
     fn a_failed_hash_makes_every_block_available_again() {
