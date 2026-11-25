@@ -260,6 +260,26 @@ impl<'a> FileOps<'a> {
         }
     }
 
+    /// Reads a whole piece back from storage and checks it against the
+    /// torrent's hash. The caller makes sure the piece is held and stays so.
+    pub fn read_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<Vec<u8>> {
+        let lengths = self.torrent.lengths();
+        let mut piece = vec![0u8; lengths.piece_length(piece_index) as usize];
+        let nobody: PeerHandle = (std::net::Ipv4Addr::UNSPECIFIED, 0).into();
+        for chunk in lengths.iter_chunk_infos(piece_index) {
+            let start = chunk.offset as usize;
+            let end = start + chunk.size as usize;
+            self.read_chunk(nobody, &chunk, &mut piece[start..end])?;
+        }
+        let mut hash = Sha1::new();
+        hash.update(&piece);
+        match self.torrent.info().compare_hash(piece_index.get(), hash.finish()) {
+            Some(true) => Ok(piece),
+            Some(false) => anyhow::bail!("the piece in storage does not match its hash"),
+            None => anyhow::bail!("the piece index is not in the torrent"),
+        }
+    }
+
     pub fn read_chunk(
         &self,
         who_sent: PeerHandle,

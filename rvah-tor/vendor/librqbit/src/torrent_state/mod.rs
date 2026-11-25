@@ -818,6 +818,30 @@ impl ManagedTorrent {
         Ok(released)
     }
 
+    /// A held, verified piece, read back from storage and checked against its
+    /// hash once more. An error for a piece that is not held: the place of a
+    /// forgotten piece is a hole, and a hole reads as zeros. The read blocks;
+    /// call it from a blocking thread. Works live and paused.
+    pub fn read_piece(&self, index: u32) -> anyhow::Result<Vec<u8>> {
+        // `forget_pieces` takes this lock to write, so the piece cannot be
+        // forgotten while it is read.
+        let g = self.locked.read();
+        match &g.state {
+            ManagedTorrentState::Paused(p) => {
+                let piece = p
+                    .metadata
+                    .lengths()
+                    .validate_piece_index(index)
+                    .context("the piece index is not in the torrent")?;
+                anyhow::ensure!(p.chunk_tracker.is_piece_have(piece), "the piece is not held");
+                crate::file_ops::FileOps::new(&p.metadata.info, &*p.files, &p.metadata.file_infos)
+                    .read_piece(piece)
+            }
+            ManagedTorrentState::Live(l) => l.read_piece(index),
+            s => bail!("read_piece: torrent neither paused nor live ({})", s.name()),
+        }
+    }
+
     /// The pieces in `range` (torrent piece indices) that are held and verified.
     /// `None` while the torrent is neither paused nor live.
     pub fn have_pieces_in(&self, range: Range<u32>) -> Option<Vec<u32>> {

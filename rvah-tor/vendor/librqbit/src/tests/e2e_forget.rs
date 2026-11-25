@@ -166,6 +166,15 @@ async fn e2e_forget() -> anyhow::Result<()> {
     let path = find_file(client_dir.path(), "0.data");
     let len_before = std::fs::metadata(&path)?.len();
 
+    // A held piece can be read back whole, as it was verified.
+    let piece = PIECE_LEN as usize;
+    assert_eq!(handle.read_piece(2)?, &orig[2 * piece..3 * piece]);
+    assert_eq!(
+        handle.read_piece(PIECES - 1)?,
+        &orig[(PIECES as usize - 1) * piece..]
+    );
+    assert!(handle.read_piece(PIECES).is_err());
+
     // An index past the torrent: an error, and nothing forgotten.
     assert!(handle.forget_pieces(&[2, PIECES]).is_err());
     assert_eq!(held(&handle), all);
@@ -195,6 +204,9 @@ async fn e2e_forget() -> anyhow::Result<()> {
     // Outside the window it stays missing.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(held(&handle), without_2);
+    // What is not held is refused, never read back as a hole's zeros.
+    assert!(handle.read_piece(2).is_err());
+    assert_eq!(handle.read_piece(3)?, &orig[3 * piece..4 * piece]);
     // Forgetting it again forgets nothing.
     assert_eq!(handle.forget_pieces(&[2])?, 0);
 

@@ -739,6 +739,18 @@ impl TorrentStateLive {
     pub fn peer_id(&self) -> Id20 {
         self.shared.peer_id
     }
+    /// A held piece read back from storage and checked against its hash.
+    pub(crate) fn read_piece(&self, index: u32) -> anyhow::Result<Vec<u8>> {
+        let piece = self
+            .lengths
+            .validate_piece_index(index)
+            .context("the piece index is not in the torrent")?;
+        // Held for the read: forgetting a piece needs this lock to write.
+        let g = self.lock_read("read_piece");
+        anyhow::ensure!(g.get_chunks()?.is_piece_have(piece), "the piece is not held");
+        self.file_ops().read_piece(piece)
+    }
+
     pub(crate) fn file_ops(&self) -> FileOps<'_> {
         FileOps::new(&self.metadata.info, &*self.files, &self.metadata.file_infos)
     }
