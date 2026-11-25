@@ -1255,6 +1255,7 @@ fn schedule(
     librqbit::UrgentConfig {
         pieces: plan.urgent.clone(),
         near: plan.near,
+        spare: 0,
         urgency: window::urgency_for(player_buffer_s(stream, chosen, pos)),
         min_tunnels: 4,
         block_timeout: Duration::from_secs(5),
