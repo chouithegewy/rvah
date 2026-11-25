@@ -14,7 +14,12 @@ pub struct UrgentConfig {
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UrgentStats {
+    /// Everything received and thrown away: `lost_race_bytes + cancelled_bytes`.
     pub duplicate_bytes: u64,
+    /// Copies of a block that arrived after another copy had won.
+    pub lost_race_bytes: u64,
+    /// Blocks that arrived for a request cancelled when the window moved.
+    pub cancelled_bytes: u64,
     pub raced_blocks: u64,
     pub timed_out_blocks: u64,
 }
@@ -127,6 +132,7 @@ impl Urgent {
         self.cfg.pieces.clone()
     }
     pub(crate) fn record_cancelled_bytes(&mut self, bytes: u32) {
+        self.stats.cancelled_bytes = self.stats.cancelled_bytes.saturating_add(u64::from(bytes));
         self.stats.duplicate_bytes = self.stats.duplicate_bytes.saturating_add(u64::from(bytes));
     }
     pub fn stats(&self) -> UrgentStats {
@@ -276,6 +282,7 @@ impl Urgent {
     pub fn arrive(&mut self, peer: PeerHandle, key: BlockKey, size: u32) -> Arrival {
         if let Some(expected) = self.retired.remove(&(peer, key)) {
             if size == expected {
+                self.stats.lost_race_bytes = self.stats.lost_race_bytes.saturating_add(size as u64);
                 self.stats.duplicate_bytes = self.stats.duplicate_bytes.saturating_add(size as u64);
                 return Arrival::Duplicate;
             }
@@ -405,6 +412,25 @@ mod tests {
         assert_eq!(u.arrive(peer(2), b, 16384), Arrival::Keep(vec![peer(1)]));
         assert_eq!(u.arrive(peer(1), b, 16384), Arrival::Duplicate);
         assert_eq!(u.stats().duplicate_bytes, 16384);
+    }
+    #[test]
+    fn duplicates_are_counted_by_cause() {
+        let mut u = book(&[7], 2, 1, 1);
+        let b = next(&mut u, 1, 0).unwrap();
+        assert_eq!(next(&mut u, 2, 1), Some(b));
+        assert!(matches!(u.arrive(peer(2), b, 16384), Arrival::Keep(_)));
+        assert_eq!(u.arrive(peer(1), b, 16384), Arrival::Duplicate);
+        let s = u.stats();
+        assert_eq!(
+            (s.lost_race_bytes, s.cancelled_bytes, s.duplicate_bytes),
+            (16384, 0, 16384)
+        );
+        u.record_cancelled_bytes(100);
+        let s = u.stats();
+        assert_eq!(
+            (s.lost_race_bytes, s.cancelled_bytes, s.duplicate_bytes),
+            (16384, 100, 16484)
+        );
     }
     #[test]
     fn a_lost_peer_returns_its_blocks() {
