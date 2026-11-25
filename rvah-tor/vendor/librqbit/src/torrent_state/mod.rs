@@ -233,6 +233,10 @@ impl ManagedTorrent {
                 let _disk = self.shared.disk_writes.lock();
                 let (sizes, held) = validate_urgent(&cfg, &paused.chunk_tracker)?;
                 let mut urgent = self.shared.urgent.lock();
+                if urgent.same_plan(&cfg) {
+                    urgent.set_urgency(cfg.urgency);
+                    return Ok(());
+                }
                 for &piece in &cfg.pieces {
                     if !urgent.contains(piece) {
                         paused.chunk_tracker.mark_piece_broken_if_not_have(paused.metadata.lengths().validate_piece_index(piece).unwrap());
@@ -246,6 +250,16 @@ impl ManagedTorrent {
         }
     }
     pub fn urgent_stats(&self) -> crate::UrgentStats { self.shared.urgent.lock().stats() }
+    /// How short the scheduler was last told the stream is.
+    pub fn urgency(&self) -> crate::Urgency {
+        self.shared.urgent.lock().urgency()
+    }
+    /// Tells the scheduler how short the stream is, and nothing else.
+    pub fn set_urgency(&self, urgency: crate::Urgency) {
+        let mut cfg = self.shared.urgent.lock().config();
+        cfg.urgency = urgency;
+        let _ = self.set_urgent(cfg);
+    }
 
     pub fn add_tunnel(
         &self,

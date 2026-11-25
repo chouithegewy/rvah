@@ -637,3 +637,74 @@ async fn a_tunnel_that_dies_under_load_does_not_hold_up_what_plays_next() -> any
     }
     Ok(())
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_schedule_again_is_not_rebuilt_and_only_the_urgency_is_taken() -> anyhow::Result<()> {
+    // A player's every read hands the engine its schedule again. While the
+    // read position stays inside one piece nothing in it has changed.
+    let source = tempfile::tempdir()?;
+    std::fs::write(source.path().join("data"), vec![3u8; 4 * 1024 * 1024])?;
+    let torrent = create_torrent(
+        source.path(),
+        CreateTorrentOptions {
+            piece_length: Some(1024 * 1024),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let target = tempfile::tempdir()?;
+    let client = Session::new_with_opts(
+        target.path().into(),
+        SessionOptions {
+            dht: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            persistence: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = client
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.as_bytes()?),
+            Some(AddTorrentOptions {
+                paused: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    handle.wait_until_initialized().await?;
+    client.unpause(&handle).await?;
+    #[allow(clippy::single_range_in_vec_init)]
+    handle.set_piece_window(&[0..4])?;
+    let schedule = |urgency| UrgentConfig {
+        pieces: vec![0, 1, 2, 3],
+        near: 2,
+        spare: 0,
+        urgency,
+        min_tunnels: 4,
+        block_timeout: Duration::from_secs(5),
+    };
+    handle.set_urgent(schedule(Urgency::Calm))?;
+    let built = handle.urgent_stats().rebuilt;
+    handle.set_urgent(schedule(Urgency::Calm))?;
+    handle.set_urgent(schedule(Urgency::Short))?;
+    assert_eq!(handle.urgent_stats().rebuilt, built);
+    assert_eq!(handle.urgency(), Urgency::Short);
+    // The urgency alone can be handed over too.
+    handle.set_urgency(Urgency::Starving);
+    assert_eq!(handle.urgency(), Urgency::Starving);
+    assert_eq!(handle.urgent_stats().rebuilt, built);
+    // A different set of pieces is a new schedule.
+    handle.set_urgent(UrgentConfig {
+        pieces: vec![1, 2, 3],
+        near: 2,
+        ..schedule(Urgency::Calm)
+    })?;
+    assert_eq!(handle.urgent_stats().rebuilt, built + 1);
+    assert_eq!(handle.urgency(), Urgency::Calm);
+    client.stop().await;
+    Ok(())
+}

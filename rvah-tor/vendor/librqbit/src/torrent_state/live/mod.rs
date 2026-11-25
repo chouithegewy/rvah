@@ -219,6 +219,21 @@ pub struct TorrentStateLive {
 
 impl TorrentStateLive {
     pub(crate) fn set_urgent(&self, cfg: crate::UrgentConfig) -> anyhow::Result<()> {
+        // A player's every read hands its schedule over again. With the same
+        // pieces in the same order, only how short the stream is can have
+        // changed: nothing is rebuilt, no request is touched, and peers are
+        // woken only when that changed, since it decides what they may ask.
+        {
+            let mut urgent = self.shared.urgent.lock();
+            if urgent.same_plan(&cfg) {
+                let changed = urgent.set_urgency(cfg.urgency);
+                drop(urgent);
+                if changed {
+                    self.new_pieces_notify.notify_waiters();
+                }
+                return Ok(());
+            }
+        }
         let _requests = self.shared.requests.write();
         let disk = self.shared.disk_writes.lock();
         let (cancel, whole) = {

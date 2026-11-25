@@ -151,6 +151,8 @@ pub struct UrgentStats {
     pub raced_blocks: u64,
     /// Requests given up on because their peer had been silent for the timeout.
     pub timed_out_blocks: u64,
+    /// How many times the schedule was built anew.
+    pub rebuilt: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BlockKey {
@@ -351,6 +353,32 @@ impl Urgent {
     pub fn timeout(&self) -> Duration {
         self.cfg.block_timeout
     }
+    pub fn urgency(&self) -> Urgency {
+        self.cfg.urgency
+    }
+    pub fn config(&self) -> UrgentConfig {
+        self.cfg.clone()
+    }
+    /// Whether `cfg` asks for the same pieces, in the same order and zones:
+    /// only how short the stream is may differ.
+    pub fn same_plan(&self, cfg: &UrgentConfig) -> bool {
+        self.cfg.pieces == cfg.pieces
+            && self.cfg.near == cfg.near
+            && self.cfg.spare == cfg.spare
+            && self.cfg.min_tunnels == cfg.min_tunnels
+            && self.cfg.block_timeout == cfg.block_timeout
+    }
+    /// Takes how short the stream is, and says whether that changed.
+    pub fn set_urgency(&mut self, urgency: Urgency) -> bool {
+        if self.cfg.urgency == urgency {
+            return false;
+        }
+        self.cfg.urgency = urgency;
+        // What counts as late has changed with it.
+        self.next_scan = None;
+        self.next_race = None;
+        true
+    }
     pub fn outstanding(&self, peer: PeerHandle, key: BlockKey, generation: u64) -> bool {
         self.pieces.get(&key.piece).is_some_and(|p| {
             p.generation == generation
@@ -463,6 +491,7 @@ impl Urgent {
         }
         self.cfg = next.cfg;
         self.pieces = next.pieces;
+        self.stats.rebuilt = self.stats.rebuilt.saturating_add(1);
         self.first_open = 0;
         self.next_scan = None;
         self.next_race = None;
