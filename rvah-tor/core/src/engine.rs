@@ -1052,15 +1052,7 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .as_ref()
         .is_some_and(|(w, k, c)| *w == plan.window && *k == plan.keep_from_piece && *c == cap)
     {
-        chosen.handle.set_urgent(librqbit::UrgentConfig {
-            pieces: plan.urgent.clone(),
-            copies: window::copies_for(window::buffered_seconds(
-                contiguous(chosen, pos),
-                chosen.bitrate_bps,
-            )),
-            min_tunnels: 4,
-            block_timeout: Duration::from_secs(5),
-        })?;
+        chosen.handle.set_urgent(schedule(chosen, &plan, pos))?;
         return Ok(());
     }
     let mut narrowed = Vec::new();
@@ -1108,17 +1100,25 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         "cache reservation exceeds budget"
     );
     chosen.handle.set_piece_window(&plan.window)?;
-    chosen.handle.set_urgent(librqbit::UrgentConfig {
-        pieces: plan.urgent.clone(),
-        copies: window::copies_for(window::buffered_seconds(
-            contiguous(chosen, pos),
-            chosen.bitrate_bps,
-        )),
-        min_tunnels: 4,
-        block_timeout: Duration::from_secs(5),
-    })?;
+    chosen.handle.set_urgent(schedule(chosen, &plan, pos))?;
     *lock(&stream.applied) = Some((plan.window, plan.keep_from_piece, cap));
     Ok(())
+}
+
+/// What the engine's block scheduler is asked to fetch for this plan.
+fn schedule(chosen: &Chosen, plan: &window::Plan, pos: u64) -> librqbit::UrgentConfig {
+    let buffered = window::buffered_seconds(contiguous(chosen, pos), chosen.bitrate_bps);
+    librqbit::UrgentConfig {
+        pieces: plan.urgent.clone(),
+        near: plan.urgent.len(),
+        urgency: match window::copies_for(buffered) {
+            3 => librqbit::Urgency::Starving,
+            2 => librqbit::Urgency::Short,
+            _ => librqbit::Urgency::Calm,
+        },
+        min_tunnels: 4,
+        block_timeout: Duration::from_secs(5),
+    }
 }
 
 /// 40 hexadecimal characters (any case) as 20 bytes.
