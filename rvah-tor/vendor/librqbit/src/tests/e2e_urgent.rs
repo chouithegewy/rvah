@@ -38,6 +38,10 @@ enum Alter {
     /// The same flap, with every piece scheduled: all the peer was asked
     /// for are blocks of the schedule.
     ChokeFlapScheduledAfter(usize),
+    /// Only the first tunnel's peer delivers anything. After this many
+    /// blocks it chokes us, serves us again at once, and, as a peer should,
+    /// has dropped everything it had been asked until then.
+    OnlyFirstServesAndDropsAtChoke(usize),
 }
 struct Outcome {
     stats: UrgentStats,
@@ -76,6 +80,11 @@ impl PeerConnector for Proxy {
         let corrupted = self.corrupted.clone();
         let requests = self.requests.clone();
         let cancels = self.cancels.clone();
+        // What the peer has been asked for and has not sent yet, and what
+        // of that it dropped at its choke: (piece, offset).
+        let owed = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<(u32, u32)>::new()));
+        let dropped = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<(u32, u32)>::new()));
+        let (owed_out, owed_in) = (owed.clone(), owed);
         async move {
             gate.wait().await;
             let socket = tokio::net::TcpStream::connect(seed).await?;
@@ -93,6 +102,10 @@ impl PeerConnector for Proxy {
                         pr.read_exact(&mut msg).await?;
                         if msg.first() == Some(&6) {
                             requests[index].fetch_add(1, Ordering::SeqCst);
+                            if msg.len() >= 9 {
+                                let at = |i: usize| u32::from_be_bytes(msg[i..i + 4].try_into().unwrap());
+                                owed_out.lock().unwrap().insert((at(1), at(5)));
+                            }
                         }
                         if msg.first() == Some(&8) {
                             cancels.fetch_add(1, Ordering::SeqCst);
@@ -119,6 +132,30 @@ impl PeerConnector for Proxy {
                             && matches!(alter, Alter::SlowAndStopFirstAfter(_))
                         {
                             tokio::time::sleep(Duration::from_micros(15_000)).await;
+                        }
+                        if let Alter::OnlyFirstServesAndDropsAtChoke(blocks) = alter
+                            && msg.first() == Some(&7)
+                            && msg.len() >= 9
+                        {
+                            if index > 0 {
+                                continue;
+                            }
+                            let at = |i: usize| u32::from_be_bytes(msg[i..i + 4].try_into().unwrap());
+                            let block = (at(1), at(5));
+                            if dropped.lock().unwrap().remove(&block) {
+                                continue;
+                            }
+                            owed_in.lock().unwrap().remove(&block);
+                            if delivered == blocks {
+                                // Choke, then unchoke; all it still owes is dropped.
+                                *dropped.lock().unwrap() = std::mem::take(&mut *owed_in.lock().unwrap());
+                                pw.write_u32(len).await?;
+                                pw.write_all(&msg).await?;
+                                pw.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 1, 1]).await?;
+                                delivered += 1;
+                                continue;
+                            }
+                            delivered += 1;
                         }
                         if msg.first() == Some(&7) && index == 0 {
                             match alter {
@@ -951,5 +988,25 @@ async fn after_a_choke_and_unchoke_a_peer_is_not_asked_twice_for_the_same_blocks
     )
     .await?;
     assert_eq!(out.stats.duplicate_bytes, 0, "{:?}", out.stats);
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_did_drop_its_requests_at_a_choke_is_asked_for_them_again() -> anyhow::Result<()> {
+    // The other way round: this peer does what a choking peer should, and
+    // drops all it had been asked. It is the only one that delivers. What it
+    // dropped stays asked of it for two seconds and is then given up: it
+    // must be cancelled at the peer too, or a whole window of requests that
+    // will never be answered goes on counting as work it owes, and it is
+    // asked for nothing more.
+    let out = download(
+        Alter::OnlyFirstServesAndDropsAtChoke(60),
+        Urgency::Calm,
+        true,
+        8,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(out.elapsed < Duration::from_secs(16), "{:?}", out.elapsed);
+    assert_eq!(out.tunnel_bytes[1..].iter().sum::<u64>(), 0, "{:?}", out.tunnel_bytes);
     Ok(())
 }

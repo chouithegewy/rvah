@@ -2088,7 +2088,14 @@ impl PeerHandler {
             let mut urgent=self.state.shared.urgent.lock();
             let key=urgent.next_block(self.addr,tunnel,|id| {
                 self.state.lengths.validate_piece_index(id).is_some_and(|p| chunks.is_in_window(p) && !chunks.is_piece_have(p) && live.bitfield.get(id as usize).is_some_and(|b|*b))
-            },available,inflight,std::time::Instant::now())?;
+            },available,inflight,std::time::Instant::now());
+            // What this peer was asked before it choked us and has not
+            // answered two seconds after serving us again: cancelled here,
+            // so that it stops counting as work the peer owes.
+            for (peer,given_up) in urgent.take_given_up() {
+                if peer==self.addr && let Some(chunk)=self.state.urgent_chunk(given_up) {live.cancel_request(chunk);}
+            }
+            let key=key?;
             Some((key,urgent.generation(key.piece)?))
         }).flatten();
         let Some((key,generation))=candidate else {return Ok(false);};
@@ -2130,16 +2137,13 @@ impl PeerHandler {
             flow.i_am_choked = false;
             std::mem::take(&mut flow.peer_choked_us)
         };
-        // Whatever it was asked before it choked us is gone on its side:
-        // stop counting it as work the peer still owes, and start clean. An
-        // unchoke that follows no choke (the first one, or a repeated one)
-        // voids nothing: what is in flight then will be answered.
+        // What it was asked before it choked us should be gone on its side,
+        // and many peers answer it after all. Nothing is voided: for two
+        // seconds it all stays asked of the peer and counted as work it
+        // owes; what is unanswered then is given up and cancelled (see
+        // `request_urgent_block`). An unchoke that follows no choke (the
+        // first one, or a repeated one) changes nothing.
         if was_choked {
-            let _requests = self.state.shared.requests.read();
-            self.state.peers.with_live_mut(self.addr, "unchoked", |live| {
-                let urgent = self.state.shared.urgent.lock();
-                live.void_inflight_requests(|piece| urgent.contains(piece.get()))
-            });
             self.state.shared.urgent.lock().unchoked(self.addr, std::time::Instant::now());
         }
         self.state.new_pieces_notify.notify_waiters();

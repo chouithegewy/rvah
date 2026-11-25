@@ -318,6 +318,9 @@ pub(crate) struct Urgent {
     /// when that was last topped up.
     lost_allowed: f64,
     lost_topped_up: Option<Instant>,
+    /// Requests given up after an unchoke, for the engine to cancel at
+    /// their peer.
+    given_up: Vec<(PeerHandle, BlockKey)>,
 }
 impl Default for Urgent {
     fn default() -> Self {
@@ -376,7 +379,13 @@ impl Urgent {
             next_race: None,
             lost_allowed: LOST_PER_S,
             lost_topped_up: None,
+            given_up: Vec::new(),
         }
+    }
+    /// The requests given up since this was last asked: they are to be
+    /// cancelled at their peers, where they still count as work owed.
+    pub fn take_given_up(&mut self) -> Vec<(PeerHandle, BlockKey)> {
+        std::mem::take(&mut self.given_up)
     }
     pub fn timeout(&self) -> Duration {
         self.cfg.block_timeout
@@ -1109,9 +1118,10 @@ impl Urgent {
         self.next_scan = None;
     }
     /// The peer serves us again. What it was asked before the choke stays
-    /// asked of it for a moment: it should have dropped it, and many peers
-    /// go on answering instead. Asked again at once for the same blocks (the
-    /// first free ones), such a peer sent each of them twice.
+    /// asked of it for a moment, and goes on counting as work it owes: it
+    /// should have dropped it, and many peers go on answering instead.
+    /// Asked again at once for the same blocks (the first free ones), such a
+    /// peer sent each of them twice.
     pub fn unchoked(&mut self, peer: PeerHandle, now: Instant) {
         if let Some(speed) = self.speeds.get_mut(&peer) {
             speed.choked_at = None;
@@ -1140,6 +1150,7 @@ impl Urgent {
                         at: now,
                     };
                     self.retired.insert((peer, key), given_up);
+                    self.given_up.push((peer, key));
                 }
             }
         }
@@ -1582,12 +1593,19 @@ mod tests {
         // first free ones), such a peer sent each of them twice. For two
         // seconds they stay asked of it, and it is given what comes next.
         assert_eq!(ask(&mut u, 1, 0, 0, t + ms(150)).unwrap().piece, 8);
+        // Until then they also count as work it owes: nothing was given up.
+        assert!(u.take_given_up().is_empty());
         // What it has not answered by then is free to be asked for again,
-        // of it or of anyone, and costs nothing.
+        // of it or of anyone, and costs nothing. The engine is told which
+        // requests those were, to cancel them at the peer.
         assert_eq!(
             ask(&mut u, 1, 0, 1, t + ms(2200)),
             Some(BlockKey { piece: 7, block: 0 })
         );
+        let given_up = u.take_given_up();
+        assert_eq!(given_up.len(), 4);
+        assert!(given_up.iter().all(|(p, key)| *p == peer(1) && key.piece == 7));
+        assert!(u.take_given_up().is_empty());
         assert_eq!((u.stats().timed_out_blocks, u.stats().raced_blocks), (0, 0));
     }
     #[test]
