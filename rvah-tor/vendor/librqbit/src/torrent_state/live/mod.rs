@@ -2089,45 +2089,53 @@ impl PeerHandler {
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
         self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
 
-        let (expected, inflight_after) = self.state.peers.with_live_mut(self.addr,"inflight_requests.remove",|h|(h.remove_inflight_request(&chunk_info),h.requested_inflight_count())).context("peer not found")?;
-        let key=crate::urgent::BlockKey {piece:piece.index,block:chunk_info.chunk_index};
-        let (urgent_receipt,cancel,drop_block)={
-            let mut urgent=self.state.shared.urgent.lock();
-            urgent.note_arrival(self.addr,chunk_info.size,inflight_after,std::time::Instant::now());
-            if urgent.knows(self.addr,key) {
-                match urgent.arrive(self.addr,key,chunk_info.size,std::time::Instant::now()) {
-                    crate::urgent::Arrival::Keep(cancel)=>(Some((key,urgent.generation(key.piece).unwrap())),cancel,false),
-                    crate::urgent::Arrival::Duplicate=>(None,Vec::new(),true),
-                    crate::urgent::Arrival::Unexpected=>anyhow::bail!("unexpected urgent block"),
+        // From here the block is recorded and written in one section that
+        // cannot be cancelled. Recorded first and written after a wait, a
+        // peer cancelled in between (its tunnel removed) left a block that
+        // counted as arrived, was never written, and was never asked for
+        // again.
+        let record_and_write = || -> anyhow::Result<()> {
+            let (expected, inflight_after) = self.state.peers.with_live_mut(self.addr,"inflight_requests.remove",|h|(h.remove_inflight_request(&chunk_info),h.requested_inflight_count())).context("peer not found")?;
+            let key=crate::urgent::BlockKey {piece:piece.index,block:chunk_info.chunk_index};
+            let (urgent_receipt,cancel,drop_block)={
+                let mut urgent=self.state.shared.urgent.lock();
+                urgent.note_arrival(self.addr,chunk_info.size,inflight_after,std::time::Instant::now());
+                if urgent.knows(self.addr,key) {
+                    match urgent.arrive(self.addr,key,chunk_info.size,std::time::Instant::now()) {
+                        crate::urgent::Arrival::Keep(cancel)=>(Some((key,urgent.generation(key.piece).unwrap())),cancel,false),
+                        crate::urgent::Arrival::Duplicate=>(None,Vec::new(),true),
+                        crate::urgent::Arrival::Unexpected=>anyhow::bail!("unexpected urgent block"),
+                    }
+                } else {
+                    match expected {
+                        RemoveInflightRequestResult::LateCanceled=>{
+                            urgent.record_cancelled_bytes(chunk_info.size);
+                            (None,Vec::new(),true)
+                        },
+                        RemoveInflightRequestResult::Expected if urgent.contains(piece.index)=>(None,Vec::new(),true),
+                        RemoveInflightRequestResult::Expected=>(None,Vec::new(),false),
+                        RemoveInflightRequestResult::Unexpected=>anyhow::bail!("unexpected block"),
+                    }
                 }
-            } else {
-                match expected {
-                    RemoveInflightRequestResult::LateCanceled=>{
-                        urgent.record_cancelled_bytes(chunk_info.size);
-                        (None,Vec::new(),true)
-                    },
-                    RemoveInflightRequestResult::Expected if urgent.contains(piece.index)=>(None,Vec::new(),true),
-                    RemoveInflightRequestResult::Expected=>(None,Vec::new(),false),
-                    RemoveInflightRequestResult::Unexpected=>anyhow::bail!("unexpected block"),
-                }
-            }
-        };
-        for peer in cancel {self.state.cancel_urgent_request(peer,key);}
-        // No general wake-up here: a block arriving gives the other peers
-        // nothing new to ask for. This peer is woken by its own freed slot,
-        // and everyone when a piece completes.
-        if drop_block {return Ok(());}
+            };
+            for peer in cancel {self.state.cancel_urgent_request(peer,key);}
+            // No general wake-up here: a block arriving gives the other peers
+            // nothing new to ask for. This peer is woken by its own freed
+            // slot, and everyone when a piece completes.
+            if drop_block {return Ok(());}
 
-        // This one is used to calculate download speed.
-        self.state
-            .stats
-            .fetched_bytes
-            .fetch_add(piece.len() as u64, Ordering::Relaxed);
-        self.state
-            .session_stats
-            .counters
-            .fetched_bytes
-            .fetch_add(piece.len() as u64, Ordering::Relaxed);
+            // This one is used to calculate download speed.
+            self.state
+                .stats
+                .fetched_bytes
+                .fetch_add(piece.len() as u64, Ordering::Relaxed);
+            self.state
+                .session_stats
+                .counters
+                .fetched_bytes
+                .fetch_add(piece.len() as u64, Ordering::Relaxed);
+            write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info, urgent_receipt)
+        };
 
         fn write_to_disk(
             state: &TorrentStateLive,
@@ -2316,9 +2324,7 @@ impl PeerHandler {
         self.state
             .shared
             .spawner
-            .block_in_place_with_semaphore(|| {
-                write_to_disk(&self.state, self.addr, &self.counters, &piece, &chunk_info, urgent_receipt)
-            })
+            .block_in_place_with_semaphore(record_and_write)
             .await
             .with_context(|| format!("error processing received chunk {chunk_info:?}"))?;
 

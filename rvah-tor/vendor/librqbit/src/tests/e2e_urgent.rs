@@ -390,3 +390,149 @@ async fn a_tunnel_that_stops_mid_stream_does_not_stall_the_rest() -> anyhow::Res
     assert!(out.stats.raced_blocks > 0);
     Ok(())
 }
+
+/// Four healthy tunnels fetch four pieces. With `hold_the_writers`, every
+/// write waits behind the engine's limit on blocking sections (as on a slow
+/// device while a piece is being hashed) at the moment the first tunnel is
+/// removed, as the pool removes a weak one. Returns whether the download
+/// finished once the writers were let go.
+async fn tunnel_removed_mid_write(hold_the_writers: bool) -> anyhow::Result<bool> {
+    let pieces = 4u32;
+    let source = tempfile::tempdir()?;
+    let data: Vec<u8> = (0..pieces as usize * 1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    std::fs::write(source.path().join("data"), &data)?;
+    let torrent = create_torrent(
+        source.path(),
+        CreateTorrentOptions {
+            piece_length: Some(1024 * 1024),
+            ..Default::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await?;
+    let seed = Session::new_with_opts(
+        source.path().into(),
+        SessionOptions {
+            dht: None,
+            listen: Some(crate::listen::ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            disable_local_service_discovery: true,
+            persistence: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    seed.add_torrent(
+        AddTorrent::from_bytes(torrent.as_bytes()?),
+        Some(AddTorrentOptions {
+            overwrite: true,
+            ..Default::default()
+        }),
+    )
+    .await?
+    .into_handle()
+    .unwrap()
+    .wait_until_completed()
+    .await?;
+    let gate = Arc::new(tokio::sync::Barrier::new(4));
+    let corrupted = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let tunnels = (0..4)
+        .map(|index| TunnelSpec {
+            peer_id: librqbit_core::hash_id::Id20::new([b'A' + index as u8; 20]),
+            connector: Arc::new(Proxy {
+                seed: seed.listen_addr().unwrap(),
+                index,
+                alter: Alter::Healthy,
+                gate: gate.clone(),
+                corrupted: corrupted.clone(),
+                requests: requests.clone(),
+                cancels: cancels.clone(),
+            }),
+            tracker_fetch: None,
+        })
+        .collect();
+    let target = tempfile::tempdir()?;
+    let client = Session::new_with_opts(
+        target.path().into(),
+        SessionOptions {
+            dht: None,
+            listen: None,
+            disable_local_service_discovery: true,
+            persistence: None,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let handle = client
+        .add_torrent(
+            AddTorrent::from_bytes(torrent.as_bytes()?),
+            Some(AddTorrentOptions {
+                paused: true,
+                tunnels,
+                peers_per_tunnel: Some(1),
+                peer_limit: Some(4),
+                initial_peers: Some((1..=4).map(|p| (Ipv4Addr::LOCALHOST, p).into()).collect()),
+                keep_peers_when_window_complete: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .unwrap();
+    handle.wait_until_initialized().await?;
+    handle.set_piece_window(&[0..pieces])?;
+    handle.set_urgent(UrgentConfig {
+        pieces: (0..pieces).collect(),
+        near: pieces as usize,
+        spare: 0,
+        urgency: Urgency::Starving,
+        min_tunnels: 4,
+        block_timeout: Duration::from_secs(5),
+    })?;
+    let writers = handle.shared().spawner.semaphore();
+    let held = if hold_the_writers {
+        Some(writers.clone().acquire_many_owned(8).await?)
+    } else {
+        None
+    };
+    client.unpause(&handle).await?;
+    // Every tunnel has received a block; with the writers held, each of
+    // those blocks is waiting to be written.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let stats = handle.tunnel_stats();
+            if stats.len() == 4 && stats.iter().all(|t| t.fetched_bytes > 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let first = handle.tunnel_stats()[0].id;
+    handle.remove_tunnel(first)?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(held);
+    let finished = tokio::time::timeout(Duration::from_secs(20), handle.wait_until_completed())
+        .await
+        .is_ok();
+    client.stop().await;
+    seed.stop().await;
+    Ok(finished)
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_counted_as_arrived_is_a_block_that_gets_written() -> anyhow::Result<()> {
+    assert!(tunnel_removed_mid_write(false).await?, "the control run");
+    // A tunnel removed while its block waited to be written: the block must
+    // be asked for again, not counted as held and never written.
+    assert!(
+        tunnel_removed_mid_write(true).await?,
+        "a block was counted as arrived, never written, and never asked for again"
+    );
+    Ok(())
+}
