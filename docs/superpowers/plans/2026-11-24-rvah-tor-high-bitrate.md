@@ -279,3 +279,48 @@ impl Consumption { pub fn new() -> Self;
 - [ ] **Step 2:** If a gate fails, find the cause with the engine's debug log on one run, fix under a failing test, and re-measure. Do not tune a number without a measurement that asks for it.
 - [ ] **Step 3:** Shield: cross-compile the CLI (`cargo ndk -t armeabi-v7a --platform 30 build --release -p rvah-tor-cli`), and run `measure-start.sh -a` for the larger film at 1× and 3× with `-B 50` only if the device check passes. Record CPU per played megabyte before/after if a "before" binary can also be run; otherwise say it was not measured.
 - [ ] **Step 4:** Commit `rvah-tor: high-bitrate results`.
+
+### Task 7: Peers are reached only through Tor: trap peers, the real peers on the wire, names
+
+Added on 2026-11-24 at the owner's word (see the spec's "Fail closed" section). Done before Tasks 4 to 6.
+
+**Files:**
+- Modify: `rvah-tor/core/src/peer_book.rs`, `rvah-tor/core/src/engine.rs`
+- Create: `rvah-tor/core/tests/peer_trap.rs`
+- Modify: `rvah-tor/cli/src/args.rs`, `rvah-tor/cli/src/main.rs`
+- Modify: `rvah-tor/scripts/leakcheck.py`, `rvah-tor/scripts/test_leakcheck.py`, `rvah-tor/README.md`, `rvah-tor/docs/validation.md`
+
+**Interfaces:**
+- Produces (core):
+```rust
+impl Engine {
+    /// Extra peer addresses for streams prepared from now on, dialled like any a tracker names.
+    pub fn set_extra_peers(&self, peers: Vec<SocketAddr>);
+    /// Every peer address the transport has been asked to dial, for the audit.
+    pub fn dialled_peers(&self) -> Vec<SocketAddr>;
+}
+```
+  Neither is reachable from the app's JSON requests.
+- Produces (CLI): `--peer ADDR` (repeatable), `--audit-peers FILE` (written at exit, one address a line, mode 0600), and `"dialled_peers": N` in the final line.
+- Produces (auditor): `leakcheck.py IFACE HASH [--play-s 90] [--player-buffer-s 50] [--runtime-s N] [--duration 150]`; functions `Trap(hosts)` with `.addresses()`, `.hits()`, `.self_test()`, `.close()`; `read_peers(path) -> set[(ip, port)]`; `peer_packet_check(capture, peers, allowed) -> int`; `name_lookups(trace) -> int`; `connect` targets are checked against `peers` before the relay check. Output gains `peers_dialled`, `trap_peers`, `trap_hits`, `local_name_lookups`.
+
+- [ ] **Step 1: Failing test** (`core/tests/peer_trap.rs`)
+```rust
+#[tokio::test] async fn a_trap_peer_is_tried_through_the_transport_and_never_directly() {
+    // A local seeder, a trap (TCP listener and UDP socket on one loopback port), and a transport that
+    // passes everything to the seeder's loopback transport except the trap, which it records and refuses.
+    // engine.set_extra_peers(vec![trap]); prepare; wait Ready; read 4 MiB and compare with the source.
+    assert!(asked.contains(&trap));                      // the engine did dial it, through the transport
+    assert!(engine.dialled_peers().contains(&trap));
+    assert_eq!(trap_tcp.accepted(), 0);
+    assert!(trap_udp_received_nothing);
+    // The trap works: one direct connection is counted.
+}
+```
+- [ ] **Step 2:** Run `cargo test -p rvah-tor --test peer_trap`. Expected: compile failure.
+- [ ] **Step 3:** Implement the two engine methods (`initial_peers` on the torrent; the peer book records every address its connector is asked for).
+- [ ] **Step 4: Failing tests** (`cli/src/args.rs`): `--peer 127.0.0.1:5000 --peer [::1]:5001` gives two addresses; a bad address is an error that does not echo it; `--audit-peers f` is read. Then implement, with the file written before clean-up on every exit path.
+- [ ] **Step 5: Failing tests** (`scripts/test_leakcheck.py`): a packet to a peer endpoint fails, a packet from one fails, a packet to a peer's host on a relay endpoint passes, a packet to a peer's host on any other port fails; a connect call to a peer fails with a message that says peer; `openat` of `/etc/resolv.conf` or `/etc/hosts` and a connect to the resolver service's socket each count as a name lookup, other files do not; the trap counts one TCP connection and one datagram and its self-test leaves the count at zero; peers that were never dialled make the trap check fail; the peers file reads IPv4 and bracketed IPv6. Then implement.
+- [ ] **Step 6:** Run `cargo test`, `python3 scripts/test_leakcheck.py`, clippy, fmt. Expected: PASS.
+- [ ] **Step 7:** Run the audit on this machine with a freely licensed film's hash: `scripts/leakcheck.py IFACE HASH --runtime-s N`. Expected: `PASS` with `trap_hits: 0`, `peers_dialled` over 20, `local_name_lookups: 0`. Paste the line (it holds counts only) into `docs/validation.md`.
+- [ ] **Step 8:** Commit `rvah-tor: prove peers are reached only through Tor (trap peers, peers on the wire, names)`.

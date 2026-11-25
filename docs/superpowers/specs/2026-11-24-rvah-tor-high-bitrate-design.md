@@ -211,6 +211,47 @@ reading the code and the measurements:
   duplicates under 15 % of the video with either reader. At 3×: plays on
   the desktop without a stall over 1 s.
 
+## Fail closed: proving that peers are only reached through Tor
+
+*(Owner, 2026-11-24: the IP and UDP leak checks are not enough; they do not
+test that torrent traffic to peers stays inside the tunnel.)*
+
+The audit so far proves that the companion opens no UDP socket and that
+every TCP connection it makes goes to a Tor relay. It never looks at who the
+swarm's peers are, it watches 40 s of start-up and no playback, it attributes
+packets by sockets sampled twice a second, and a name looked up through the
+system's resolver service would not show in it at all. It gains four checks,
+all run over real playback with the pool rotating:
+
+1. **Trap peers.** The auditor listens, on TCP and UDP, on addresses that
+   Tor cannot reach: this machine's loopback and LAN addresses. It hands
+   them to the companion as peers, as a tracker would. The companion must
+   report that it tried them through its transport, and the trap must
+   receive nothing. Anything that arrives went around Tor.
+2. **The real peers, on the wire.** The companion writes every peer address
+   its transport was asked to dial to a private file. The auditor checks
+   the whole packet capture, not only packets from sampled sockets: no
+   packet in either direction between this machine and any of those
+   addresses, and no connect call to one.
+3. **Names.** No read of the system's resolver files and no connection to
+   its resolver service: a tracker's name is looked up by a Tor exit or not
+   at all.
+4. **Playback, not just start-up.** The audited run plays through the
+   player model for long enough that tunnels are ejected and replaced.
+
+Offline, a test gives the engine a trap peer beside a real local seeder and
+a transport that refuses the trap: the stream must play, the transport must
+have been asked for the trap, and the trap must see nothing.
+
+On the Shield there is no packet capture without root. The trap works there
+all the same (a listener on this computer's LAN address, given to the app's
+debug control): one connection from the Shield is a leak.
+
+What this does not show: what a peer on the internet sees. A listener on a
+public host that records where connections come from would show Tor exits
+and never the home address. It needs a port opened on the owner's server,
+so it is offered, not done.
+
 ## Calls made here (open to change)
 
 - One block scheduler for the whole read-ahead.
