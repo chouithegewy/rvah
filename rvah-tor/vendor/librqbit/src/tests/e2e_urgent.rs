@@ -26,6 +26,10 @@ enum Alter {
     /// Every peer's own wake-up is fired from another thread, in bursts, for
     /// as long as the download runs.
     WakeStorm,
+    /// Every tunnel delivers about 1 MiB/s, so that a peer that is being
+    /// fed holds a couple of seconds of requests; the first delivers this
+    /// many blocks and then nothing more.
+    SlowAndStopFirstAfter(usize),
 }
 struct Outcome {
     stats: UrgentStats,
@@ -36,6 +40,9 @@ struct Outcome {
     tunnel_bytes: Vec<u64>,
     /// The longest time in which nothing more was completed.
     longest_gap: Duration,
+    /// The longest time in which nothing more could have been played: no
+    /// growth in what is held without a gap from the start.
+    longest_wait_in_order: Duration,
 }
 struct Proxy {
     seed: SocketAddr,
@@ -97,6 +104,11 @@ impl PeerConnector for Proxy {
                         let len = sr.read_u32().await?;
                         let mut msg = vec![0; len as usize];
                         sr.read_exact(&mut msg).await?;
+                        if msg.first() == Some(&7)
+                            && matches!(alter, Alter::SlowAndStopFirstAfter(_))
+                        {
+                            tokio::time::sleep(Duration::from_micros(15_000)).await;
+                        }
                         if msg.first() == Some(&7) && index == 0 {
                             match alter {
                                 Alter::StallFirst => continue,
@@ -107,7 +119,8 @@ impl PeerConnector for Proxy {
                                     let last = msg.last_mut().unwrap();
                                     *last ^= 1;
                                 }
-                                Alter::StopFirstAfter(blocks) => {
+                                Alter::StopFirstAfter(blocks)
+                                | Alter::SlowAndStopFirstAfter(blocks) => {
                                     if delivered >= blocks {
                                         continue;
                                     }
@@ -243,6 +256,7 @@ async fn download(
     let limit = match alter {
         Alter::StallFirst => Duration::from_secs(3),
         Alter::WakeStorm => Duration::from_secs(10),
+        Alter::SlowAndStopFirstAfter(_) => Duration::from_secs(40),
         _ => Duration::from_secs(20),
     };
     let storm_over = Arc::new(AtomicBool::new(false));
@@ -272,14 +286,21 @@ async fn download(
     let watched = handle.clone();
     let gaps = tokio::spawn(async move {
         let (mut longest, mut last, mut seen) = (Duration::ZERO, Instant::now(), 0);
+        let (mut longest_in_order, mut last_in_order, mut seen_in_order) =
+            (Duration::ZERO, Instant::now(), 0);
         loop {
             let stats = watched.stats();
             if stats.progress_bytes != seen {
                 (seen, last) = (stats.progress_bytes, Instant::now());
             }
             longest = longest.max(last.elapsed());
+            let in_order = watched.file_contiguous_have_bytes(0).unwrap_or(0);
+            if in_order != seen_in_order {
+                (seen_in_order, last_in_order) = (in_order, Instant::now());
+            }
+            longest_in_order = longest_in_order.max(last_in_order.elapsed());
             if stats.finished {
-                return longest;
+                return (longest, longest_in_order);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -291,7 +312,7 @@ async fn download(
     }
     completed??;
     let elapsed = start.elapsed();
-    let longest_gap = gaps.await?;
+    let (longest_gap, longest_wait_in_order) = gaps.await?;
     let tunnel_bytes = handle
         .tunnel_stats()
         .iter()
@@ -334,6 +355,7 @@ async fn download(
         cancels,
         tunnel_bytes,
         longest_gap,
+        longest_wait_in_order,
     })
 }
 const HALF_SECOND: Duration = Duration::from_millis(500);
@@ -584,5 +606,34 @@ async fn a_peer_can_be_woken_at_any_moment() -> anyhow::Result<()> {
     )
     .await?;
     assert!(out.tunnel_bytes.iter().all(|bytes| *bytes > 0), "{:?}", out.tunnel_bytes);
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tunnel_that_dies_under_load_does_not_hold_up_what_plays_next() -> anyhow::Result<()> {
+    // Three tunnels at about 1 MiB/s are kept fed, each with a couple of
+    // seconds of requests. The fourth dies three quarters of a second in,
+    // holding blocks of every piece then being fetched. What it held must be
+    // asked again of the others long before the five seconds after which it
+    // would count as lost.
+    for urgency in [Urgency::Calm, Urgency::Short] {
+        let out = download(
+            Alter::SlowAndStopFirstAfter(48),
+            urgency,
+            true,
+            32,
+            Duration::from_secs(5),
+        )
+        .await?;
+        println!(
+            "{urgency:?}: longest wait in order {:?}, in all {:?}, {:?}",
+            out.longest_wait_in_order, out.elapsed, out.stats
+        );
+        assert!(
+            out.longest_wait_in_order < Duration::from_millis(4500),
+            "{urgency:?}: {:?}",
+            out.longest_wait_in_order
+        );
+        assert!(out.stats.raced_blocks > 0, "{urgency:?}");
+    }
     Ok(())
 }
