@@ -343,8 +343,9 @@ impl LivePeerState {
         }
     }
 
-    /// The peer choked us: it will not answer what it was asked. A block
-    /// already on its way is tolerated, like one that races a cancel.
+    /// The peer serves us again after choking: what it was asked before is
+    /// gone on its side. A block that still turns up is tolerated, like one
+    /// that races a cancel.
     pub fn void_inflight_requests(&mut self) -> usize {
         let voided = self.inflight_requests.len();
         if voided > 0 {

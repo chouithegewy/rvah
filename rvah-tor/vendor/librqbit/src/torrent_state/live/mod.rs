@@ -2021,13 +2021,10 @@ impl PeerHandler {
 
     fn on_i_am_choked(&self) {
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
-        // A choking peer drops the requests it has not answered. Give its
-        // blocks to others now instead of waiting for them to time out, and
-        // stop counting them as work it still owes.
-        let _requests = self.state.shared.requests.read();
-        self.state.peers.with_live_mut(self.addr, "choked", |live| live.void_inflight_requests());
-        self.state.shared.urgent.lock().release_peer(self.addr);
-        drop(_requests);
+        // A choking peer drops the requests it has not answered, but what it
+        // had already sent may still arrive. The scheduler keeps its requests
+        // open for a moment, then gives the blocks to others.
+        self.state.shared.urgent.lock().choked(self.addr, std::time::Instant::now());
         self.state.new_pieces_notify.notify_waiters();
         self.notify_request_slots_changed();
     }
@@ -2039,7 +2036,15 @@ impl PeerHandler {
 
     fn on_i_am_unchoked(&self) {
         trace!("we are unchoked");
+        // Whatever it was asked before it choked us is gone on its side:
+        // stop counting it as work the peer still owes, and start clean.
+        {
+            let _requests = self.state.shared.requests.read();
+            self.state.peers.with_live_mut(self.addr, "unchoked", |live| live.void_inflight_requests());
+            self.state.shared.urgent.lock().unchoked(self.addr);
+        }
         self.lock_flow_control("i_am_choked = false").i_am_choked = false;
+        self.state.new_pieces_notify.notify_waiters();
         self.notify_request_slots_changed();
     }
 

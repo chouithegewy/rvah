@@ -36,6 +36,9 @@ const SHARE_WAIT: Duration = Duration::from_millis(250);
 /// A copy that lost a race is still recognised for this long after it was
 /// cancelled, so that it is counted as such when it arrives.
 const REMEMBER_LOSERS: Duration = Duration::from_secs(30);
+/// After a peer chokes us, what it had already sent may still arrive for
+/// this long; then the rest of what it was asked for counts as dropped.
+const CHOKE_GRACE: Duration = Duration::from_secs(1);
 /// How often late blocks are looked for when the last look found none.
 const SCAN_EVERY: Duration = Duration::from_millis(50);
 
@@ -177,6 +180,8 @@ struct Speed {
     /// outstanding.
     busy_since: Option<Instant>,
     last_arrival: Option<Instant>,
+    /// When the peer choked us, while it does.
+    choked_at: Option<Instant>,
 }
 impl Speed {
     fn note(&mut self, bytes: u32, still_busy: bool, now: Instant) {
@@ -534,6 +539,15 @@ impl Urgent {
         now.saturating_duration_since(last.map_or(since, |last| last.max(since)))
     }
 
+    /// Whether `peer` choked us long enough ago that what it was asked for
+    /// and has not sent is gone: a choking peer drops its pending requests.
+    fn dropped(&self, peer: PeerHandle, now: Instant) -> bool {
+        self.speeds
+            .get(&peer)
+            .and_then(|s| s.choked_at)
+            .is_some_and(|at| now.saturating_duration_since(at) >= CHOKE_GRACE)
+    }
+
     /// The silence after which a request to `peer` counts as late.
     fn late_after(&self, peer: PeerHandle) -> Duration {
         let urgency = self.cfg.urgency;
@@ -600,7 +614,7 @@ impl Urgent {
                 for (other, attempt) in &b.attempts {
                     let age = now.saturating_duration_since(attempt.since);
                     let silent = self.silent(*other, attempt.since, now);
-                    lost &= silent >= timeout;
+                    lost &= silent >= timeout || self.dropped(*other, now);
                     overdue &= age >= timeout;
                     late &= age >= timeout || silent >= self.late_after(*other);
                     old &= age >= urgency.late_floor();
@@ -796,11 +810,19 @@ impl Urgent {
         self.retired.retain(|(p, _), _| *p != peer);
         self.speeds.remove(&peer);
     }
-    /// The peer choked us: what it was asked for will not come, but it is
-    /// still there and may serve again.
-    pub fn release_peer(&mut self, peer: PeerHandle) {
+    /// The peer choked us. It drops what it has not answered, but blocks it
+    /// had already sent may still be on their way: its requests stay open for
+    /// a moment, and then count as lost and go to others.
+    pub fn choked(&mut self, peer: PeerHandle, now: Instant) {
+        self.speeds.entry(peer).or_default().choked_at = Some(now);
+        self.next_scan = None;
+    }
+    /// The peer serves us again. Nothing it was asked before is still
+    /// expected of it.
+    pub fn unchoked(&mut self, peer: PeerHandle) {
         self.give_back(peer);
         if let Some(speed) = self.speeds.get_mut(&peer) {
+            speed.choked_at = None;
             speed.busy_since = None;
         }
     }
@@ -1176,18 +1198,42 @@ mod tests {
         assert_eq!(u.stats().raced_blocks, 0);
     }
     #[test]
-    fn a_choking_peer_returns_its_blocks_and_keeps_its_speed() {
+    fn a_choking_peers_blocks_go_to_others_after_a_second_and_a_late_answer_still_counts() {
+        let mut u = book(&[7], 1, Calm, 1, 4);
+        let t = Instant::now();
+        fast_peer_takes_all(&mut u, 4, t);
+        u.choked(peer(1), t);
+        // What it had already sent may still arrive, and is kept.
+        assert!(ask(&mut u, 2, 1, 0, t + ms(500)).is_none());
+        let first = BlockKey { piece: 7, block: 0 };
+        assert!(matches!(
+            u.arrive(peer(1), first, 16384, t + ms(600)),
+            Arrival::Keep(_)
+        ));
+        // A second on, the rest is known to be dropped: anyone on another
+        // tunnel may be asked, and it costs no budget.
+        assert_eq!(
+            ask(&mut u, 2, 1, 0, t + ms(1100)),
+            Some(BlockKey { piece: 7, block: 1 })
+        );
+        assert_eq!(u.stats().timed_out_blocks, 1);
+        assert_eq!(u.stats().raced_blocks, 0);
+        assert!(u.peer_speed(peer(1)).is_some());
+    }
+    #[test]
+    fn a_peer_that_unchokes_starts_clean() {
         let mut u = book(&[7], 1, Calm, 1, 10);
         let t = Instant::now();
         fast_peer_takes_all(&mut u, 10, t);
-        u.release_peer(peer(1));
-        assert!(u.peer_speed(peer(1)).is_some());
-        teach(&mut u, 2, 64 * MIB, t);
-        for inflight in 0..10 {
-            assert!(ask(&mut u, 2, 1, inflight, t).is_some());
-        }
-        // A block the choking peer still sends is not one this book knows.
+        u.choked(peer(1), t);
+        u.unchoked(peer(1));
+        // What it was asked before is gone on its side: nothing of it is
+        // still expected, and every block is free to be asked for again.
         assert!(!u.knows(peer(1), BlockKey { piece: 7, block: 0 }));
+        for inflight in 0..10 {
+            assert!(ask(&mut u, 1, 0, inflight, t).is_some());
+        }
+        assert_eq!(u.stats().timed_out_blocks, 0);
     }
     #[test]
     fn a_failed_hash_makes_every_block_available_again() {
