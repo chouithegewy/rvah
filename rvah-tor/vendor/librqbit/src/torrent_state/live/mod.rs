@@ -1193,6 +1193,9 @@ const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 struct PeerFlowControl {
     i_am_choked: bool,
     request_window: usize,
+    /// The peer sent a choke, as opposed to never having unchoked us yet.
+    /// Only then has it dropped requests of ours.
+    peer_choked_us: bool,
 }
 
 impl PeerFlowControl {
@@ -1200,6 +1203,7 @@ impl PeerFlowControl {
         Self {
             i_am_choked: true,
             request_window: max_request_window,
+            peer_choked_us: false,
         }
     }
 }
@@ -2020,7 +2024,11 @@ impl PeerHandler {
     }
 
     fn on_i_am_choked(&self) {
-        self.lock_flow_control("i_am_choked = true").i_am_choked = true;
+        {
+            let mut flow = self.lock_flow_control("i_am_choked = true");
+            flow.i_am_choked = true;
+            flow.peer_choked_us = true;
+        }
         // A choking peer drops the requests it has not answered, but what it
         // had already sent may still arrive. The scheduler keeps its requests
         // open for a moment, then gives the blocks to others.
@@ -2036,14 +2044,20 @@ impl PeerHandler {
 
     fn on_i_am_unchoked(&self) {
         trace!("we are unchoked");
+        let was_choked = {
+            let mut flow = self.lock_flow_control("i_am_choked = false");
+            flow.i_am_choked = false;
+            std::mem::take(&mut flow.peer_choked_us)
+        };
         // Whatever it was asked before it choked us is gone on its side:
-        // stop counting it as work the peer still owes, and start clean.
-        {
+        // stop counting it as work the peer still owes, and start clean. An
+        // unchoke that follows no choke (the first one, or a repeated one)
+        // voids nothing: what is in flight then will be answered.
+        if was_choked {
             let _requests = self.state.shared.requests.read();
             self.state.peers.with_live_mut(self.addr, "unchoked", |live| live.void_inflight_requests());
             self.state.shared.urgent.lock().unchoked(self.addr);
         }
-        self.lock_flow_control("i_am_choked = false").i_am_choked = false;
         self.state.new_pieces_notify.notify_waiters();
         self.notify_request_slots_changed();
     }
