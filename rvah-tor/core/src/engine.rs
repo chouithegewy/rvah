@@ -105,6 +105,9 @@ pub struct Engine {
     cache: Arc<Cache>,
     clearing: std::sync::atomic::AtomicBool,
     pool_start: AtomicU32,
+    /// Peer addresses added to every stream prepared from now on; empty
+    /// outside the leak audit.
+    extra_peers: Mutex<Vec<std::net::SocketAddr>>,
     /// Mixed into stream ids so that they do not reveal the info hash.
     salt: [u8; 16],
     streams: Mutex<HashMap<StreamId, Arc<Stream>>>,
@@ -167,6 +170,8 @@ struct Stream {
     applied: Mutex<Option<Applied>>,
     folder: PathBuf,
     pool_start: u32,
+    /// Peers to try beside those the trackers name; see `set_extra_peers`.
+    extra_peers: Vec<std::net::SocketAddr>,
 }
 
 #[derive(Clone)]
@@ -247,6 +252,7 @@ impl Engine {
             cache: Arc::new(Cache::new(cache_dir.clone(), budget)),
             clearing: std::sync::atomic::AtomicBool::new(false),
             pool_start: AtomicU32::new(0),
+            extra_peers: Mutex::default(),
             salt,
             streams: Mutex::default(),
             cleanups: Mutex::default(),
@@ -335,6 +341,7 @@ impl Engine {
                     n
                 }
             },
+            extra_peers: lock(&self.extra_peers).clone(),
         });
         streams.insert(id.clone(), stream.clone());
         self.peers.watch(info_hash);
@@ -538,6 +545,19 @@ impl Engine {
     }
     pub fn set_budget(&self, bytes: Option<u64>) {
         self.cache.set(bytes);
+    }
+    /// Extra peer addresses for streams prepared from now on. They are
+    /// dialled through the transport like any address a tracker names. The
+    /// leak audit uses this to offer the engine addresses that only a direct
+    /// connection could reach; the app's requests cannot set it.
+    pub fn set_extra_peers(&self, peers: Vec<std::net::SocketAddr>) {
+        *lock(&self.extra_peers) = peers;
+    }
+    /// Every peer address the transport has been asked to dial while a
+    /// stream is held, for the audit that checks that none of them was
+    /// reached in any other way. Empty once every stream is stopped.
+    pub fn dialled_peers(&self) -> Vec<std::net::SocketAddr> {
+        self.peers.dialled()
     }
     pub async fn clear_cache(&self) {
         self.clearing.store(true, Ordering::SeqCst);
@@ -781,6 +801,8 @@ impl StreamTask {
                 .collect(),
             peers_per_tunnel: Some(6),
             peer_limit: Some(64),
+            initial_peers: (!self.stream.extra_peers.is_empty())
+                .then(|| self.stream.extra_peers.clone()),
             ..Default::default()
         };
         self.session

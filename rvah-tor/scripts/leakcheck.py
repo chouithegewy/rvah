@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
-"""Audit companion TCP/UDP against current Tor relays and pinned bootstrap fallbacks.
+"""Audit companion TCP/UDP against current Tor relays and pinned bootstrap fallbacks,
+and prove that the swarm's peers are reached only through Tor.
 
-Host: leakcheck.py IFACE HASH [--binary PATH] [--duration 40]
+Host: leakcheck.py IFACE HASH [--binary PATH] [--runtime-s N] [--play-s 90]
+                              [--player-buffer-s 50] [--duration 150]
 Use --running-relays-only to reproduce the original stricter catalog check.
 Device: leakcheck.py --device [--pid N | --package com.rvah.tor]
+
+On the host the companion plays the film through its tunnel pool while four
+things are checked beside the relay catalog:
+  * trap peers: listeners on this machine's own addresses, which Tor cannot
+    reach, are given to the companion as peers; it must try them and nothing
+    may arrive;
+  * the real peers: no packet in the whole capture, in either direction, and
+    no connect call, may involve an address the companion dialled as a peer;
+  * names: the companion must not look a name up with the system resolver;
+  * no UDP socket and no listener, as before.
 
 The auditor (not the companion) fetches Onionoo over HTTPS. Temporary traces
 and packet captures can contain addresses, are private, and are deleted on
@@ -19,9 +31,12 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import signal
+import socket
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -141,6 +156,141 @@ def syscall_endpoints(trace):
     return found
 
 
+class Trap:
+    """Listeners on this machine's own addresses. Tor cannot reach them, so
+    whatever arrives here was sent around it."""
+    def __init__(self,hosts):
+        self._selector=selectors.DefaultSelector();self._sockets=[];self._addresses=[]
+        self._hits=0;self._lock=threading.Lock();self._closed=False
+        for host in hosts:
+            family=socket.AF_INET6 if ':' in host else socket.AF_INET
+            tcp=socket.socket(family,socket.SOCK_STREAM)
+            tcp.bind((host,0));tcp.listen(64);tcp.setblocking(False)
+            port=tcp.getsockname()[1]
+            udp=socket.socket(family,socket.SOCK_DGRAM)
+            udp.bind((host,port));udp.setblocking(False)
+            self._selector.register(tcp,selectors.EVENT_READ,'tcp')
+            self._selector.register(udp,selectors.EVENT_READ,'udp')
+            self._sockets+=[tcp,udp];self._addresses.append((normalized_ip(host),port))
+        self._thread=threading.Thread(target=self._watch,daemon=True);self._thread.start()
+    def _watch(self):
+        while not self._closed:
+            for key,_ in self._selector.select(timeout=.1):
+                try:
+                    if key.data=='tcp':
+                        connection,_=key.fileobj.accept();connection.close()
+                    else: key.fileobj.recvfrom(64)
+                except OSError: continue
+                with self._lock: self._hits+=1
+    def addresses(self): return list(self._addresses)
+    def hits(self):
+        with self._lock: return self._hits
+    def self_test(self):
+        """A direct connection and a datagram to each address must be seen."""
+        for host,port in self._addresses:
+            socket.create_connection((host,port),timeout=2).close()
+            family=socket.AF_INET6 if ':' in host else socket.AF_INET
+            with socket.socket(family,socket.SOCK_DGRAM) as datagram: datagram.sendto(b'trap',(host,port))
+        until=time.monotonic()+2
+        while self.hits()<2*len(self._addresses) and time.monotonic()<until: time.sleep(.02)
+        if self.hits()!=2*len(self._addresses): raise RuntimeError('the trap does not see a direct connection')
+        with self._lock: self._hits=0
+    def close(self):
+        self._closed=True;self._thread.join(timeout=2)
+        for item in self._sockets:
+            try: self._selector.unregister(item)
+            except (KeyError,ValueError): pass
+            item.close()
+        self._selector.close()
+
+
+def interface_addresses(interface):
+    """This machine's IPv4 addresses on the capture interface."""
+    if not shutil.which('ip'): return []
+    result=subprocess.run(['ip','-j','-4','addr','show','dev',interface],capture_output=True,text=True)
+    if result.returncode: return []
+    return [info['local'] for link in json.loads(result.stdout or '[]') for info in link.get('addr_info',[]) if info.get('local')]
+
+
+def read_peers(path):
+    """The addresses the companion's transport was asked to dial, one a line."""
+    try: text=Path(path).read_text()
+    except OSError: raise RuntimeError('the companion wrote no peer list')
+    peers=set()
+    for line in text.split():
+        host,_,port=line.rpartition(':')
+        try: peers.add((normalized_ip(host.strip('[]')),int(port)))
+        except ValueError: raise RuntimeError('the peer list holds something that is not an address')
+    return peers
+
+
+def trap_check(trap_addresses,dialled,hits):
+    if hits: raise RuntimeError('a connection or datagram reached a trap peer: peer traffic went outside Tor')
+    if any(address not in dialled for address in trap_addresses):
+        raise RuntimeError('the trap peers were never tried: the audit proved nothing')
+
+
+def peer_connect_check(targets,peers,allowed):
+    """A peer that is itself a listed relay endpoint is Tor traffic."""
+    if (targets&peers)-allowed: raise RuntimeError('a connect call went straight to a swarm peer (address masked)')
+
+
+RESOLVER_FILES=r'"(/etc/resolv\.conf|/etc/hosts|/etc/gai\.conf)"'
+RESOLVER_SOCKETS=r'sun_path="[^"]*(systemd/resolve|avahi|mdns)[^"]*"'
+def name_lookups(trace,require_opens=False):
+    """Signs that a name was looked up on this machine: the resolver's files
+    read, or its service called. A tracker's name must go to a Tor exit.
+    With `require_opens`, a trace that recorded no file open at all is an
+    error: it could not have shown a lookup."""
+    count=0;opens=0
+    for line in trace.splitlines():
+        if re.search(r'\bopen(at)?\(',line):
+            opens+=1
+            if re.search(RESOLVER_FILES,line): count+=1
+        elif 'connect(' in line and re.search(RESOLVER_SOCKETS,line): count+=1
+    if require_opens and not opens: raise RuntimeError('the trace holds no file opens: the name check proved nothing')
+    return count
+
+
+# The negative control: one datagram from the auditor to an address in the
+# range reserved for documentation (it is routed nowhere), named to the
+# companion as a peer. The audit must fail on it.
+PLANTED=('192.0.2.1',9)
+def control_verdict(error):
+    """0 when the planted packet was caught as peer traffic, else 1."""
+    if error is not None and 'swarm peer outside Tor' in str(error):
+        print(json.dumps({'result':'PASS','scope':'negative control','detail':'the planted packet to a peer address was caught'}))
+        return 0
+    reason='the audit passed' if error is None else 'the audit failed for another reason: '+str(error)
+    print('FAIL: the planted packet was not caught ('+reason+')',file=sys.stderr)
+    return 1
+
+
+def peer_packet_check(capture,peers,allowed):
+    """Every packet of the capture, whoever sent it: none may travel between
+    this machine and an address dialled as a peer. Returns the packets read."""
+    result=subprocess.run(['tshark','-n','-r',str(capture),'-Y','(tcp || udp) && !icmp && !icmpv6','-E','occurrence=f','-T','fields',
+        '-e','ip.src','-e','ipv6.src','-e','tcp.srcport','-e','udp.srcport',
+        '-e','ip.dst','-e','ipv6.dst','-e','tcp.dstport','-e','udp.dstport'],capture_output=True,text=True,check=True)
+    hosts={host for host,_ in peers}
+    count=0
+    for line in result.stdout.splitlines():
+        cells=line.split('\t')
+        if len(cells)!=8: continue
+        src,src6,tcp,udp,dst,dst6,dport,uport=cells
+        try:
+            source=(normalized_ip(src or src6),int(tcp or udp))
+            target=(normalized_ip(dst or dst6),int(dport or uport))
+        except ValueError: continue
+        count+=1
+        for end in (source,target):
+            if end in peers and end not in allowed:
+                raise RuntimeError('a packet travelled between this machine and a swarm peer outside Tor (address masked)')
+        if target[0] in hosts and target not in allowed:
+            raise RuntimeError('a packet went to a swarm peer\'s host on a port that is no relay (address masked)')
+    return count
+
+
 def stop_group(process):
     if process and process.poll() is None:
         os.killpg(process.pid,signal.SIGINT)
@@ -183,20 +333,30 @@ def host(args,allowed):
     if not re.fullmatch(r'[0-9a-fA-F]{40}',args.info_hash or ''): raise RuntimeError('a 40-digit info hash is required')
     with tempfile.TemporaryDirectory(prefix='rvah-leakcheck-') as tmp:
         tmp=Path(tmp); os.chmod(tmp,0o700)
-        trace=tmp/'syscalls';capture=tmp/'capture.pcapng'
+        trace=tmp/'syscalls';capture=tmp/'capture.pcapng';peer_list=tmp/'peers'
         cap=None;process=None;ports=set();seen=set();ready=False;samples=0;intentionally_stopped=False;last_result=None
+        trap=Trap(['127.0.0.1']+interface_addresses(args.interface))
         with (tmp/'capture.log').open('w+') as caplog, (tmp/'cli.log').open('w+') as log:
             try:
+                trap.self_test()
+                playing=['--play-s',str(args.play_s),'--player-buffer-s',str(args.player_buffer_s),'--audit-peers',str(peer_list)]
+                if args.runtime_s: playing+=['--runtime-s',str(args.runtime_s)]
+                for host_,port_ in trap.addresses(): playing+=['--peer',f'[{host_}]:{port_}' if ':' in host_ else f'{host_}:{port_}']
+                if args.plant_leak: playing+=['--peer','%s:%d'%PLANTED]
                 cap=subprocess.Popen(['dumpcap','-q','-i',args.interface,'-s','128','-w',str(capture)],stdout=caplog,stderr=caplog,start_new_session=True)
                 for _ in range(50):
                     if cap.poll() is not None: raise RuntimeError('packet capture could not start')
                     if capture.exists() and capture.stat().st_size: break
                     time.sleep(.1)
                 else: raise RuntimeError('packet capture did not become ready')
-                process=subprocess.Popen(['strace','-f','-qq','-s','0','-e','trace=socket,connect,bind,listen',
+                # Strings are kept so that file and socket paths can be read; the
+                # trace is private and deleted with the folder.
+                process=subprocess.Popen(['strace','-f','-qq','-s','256','-e','trace=socket,connect,bind,listen,open,openat',
                     '-o',str(trace),str(binary),'start','--state',str(tmp/'state'),'--cache',str(tmp/'cache'),
-                    '--info-hash',args.info_hash,'--timeout-s',str(args.duration+10)],stdout=log,stderr=log,start_new_session=True)
+                    '--info-hash',args.info_hash,'--timeout-s',str(args.duration+10)]+playing,stdout=log,stderr=log,start_new_session=True)
                 until=time.monotonic()+args.duration
+                if args.plant_leak:
+                    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as planted: planted.sendto(b'rvah-tor audit control',PLANTED)
                 while process.poll() is None and time.monotonic()<until:
                     # strace's child is the CLI; never audit the auditor's own HTTPS.
                     children=Path(f'/proc/{process.pid}/task/{process.pid}/children').read_text().split()
@@ -211,9 +371,20 @@ def host(args,allowed):
             finally:
                 intentionally_stopped=process is not None and process.poll() is None
                 stop_group(process);stop_group(cap)
+                trap_hits=trap.hits();trap_addresses=trap.addresses();trap.close()
             if process is None: raise RuntimeError('companion process never started')
-            trace_targets=syscall_endpoints(trace.read_text())
+            trace_text=trace.read_text()
+            trace_targets=syscall_endpoints(trace_text)
             if not trace_targets: raise RuntimeError('no internet connect syscall was audited')
+            # The peers first, so that a leak to one is named as what it is.
+            peers=read_peers(peer_list)
+            trap_check(trap_addresses,peers,trap_hits)
+            swarm=peers-set(trap_addresses)
+            if len(swarm)<5: raise RuntimeError('too few swarm peers were dialled for the audit to mean anything')
+            peer_connect_check(trace_targets,peers,allowed)
+            lookups=name_lookups(trace_text,require_opens=True)
+            if lookups: raise RuntimeError('the companion looked a name up on this machine instead of through Tor')
+            examined=peer_packet_check(capture,swarm,allowed)
             if trace_targets-allowed: raise RuntimeError('syscall attempted a non-relay TCP connection (address masked)')
             if not seen or not samples: raise RuntimeError('no live companion sockets were observed')
             packets=packet_check(capture,ports,allowed)
@@ -229,7 +400,10 @@ def host(args,allowed):
                 raise RuntimeError('companion failed during the audit')
             print(json.dumps({'result':'PASS','scope':'host CLI','socket_samples':samples,
                 'relay_endpoints':len(seen),'bootstrap_fallback_endpoints':len(seen & getattr(args,'fallbacks',set())), 'audited_connect_endpoints':len(trace_targets),
-                'attributed_packets':packets,'ready_observed':ready,'udp_sockets':0,'addresses':'masked'}))
+                'attributed_packets':packets,'ready_observed':ready,'udp_sockets':0,
+                'peers_dialled':len(swarm),'trap_peers':len(trap_addresses),'trap_hits':trap_hits,
+                'packets_checked_against_peers':examined,'local_name_lookups':lookups,
+                'last_result':last_result,'addresses':'masked'}))
 
 
 def adb_shell(serial,command):
@@ -294,10 +468,16 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('interface',nargs='?');parser.add_argument('info_hash',nargs='?')
     parser.add_argument('--binary',default=os.environ.get('RVAH_TOR_CLI',str(Path(os.environ.get('CARGO_TARGET_DIR','target'))/'release/rvah-tor-cli')))
-    parser.add_argument('--duration',type=int,default=40);parser.add_argument('--device',action='store_true')
+    parser.add_argument('--duration',type=int,default=None,help='seconds to watch (host default 150, device default 40)')
+    parser.add_argument('--device',action='store_true')
+    parser.add_argument('--play-s',type=int,default=90,help='seconds of film the companion plays under audit (host)')
+    parser.add_argument('--player-buffer-s',type=int,default=50,help="the player model's own buffer (host)")
+    parser.add_argument('--runtime-s',type=int,help="the film's running time, which sets its bitrate (host)")
+    parser.add_argument('--plant-leak',action='store_true',help='negative control: the auditor sends one datagram to a documentation address and names it as a peer; the audit must catch it (host)')
     parser.add_argument('--running-relays-only',action='store_true',help='exclude bundled Tor bootstrap fallbacks (stricter than Arti bootstrap behavior)')
     parser.add_argument('--pid',type=int);parser.add_argument('--package',default='com.rvah.tor')
     args=parser.parse_args()
+    if args.duration is None: args.duration=40 if args.device else 150
     if not 1<=args.duration<=3600: parser.error('duration must be between 1 and 3600 seconds')
     try:
         allowed=catalog()
@@ -306,6 +486,10 @@ def main():
         if args.device: device(args,allowed)
         else:
             if not args.interface: raise RuntimeError('capture interface is required')
+            if args.plant_leak:
+                try: host(args,allowed)
+                except RuntimeError as error: return control_verdict(error)
+                return control_verdict(None)
             host(args,allowed)
     except KeyboardInterrupt:
         print('FAIL: audit interrupted',file=sys.stderr);return 1

@@ -19,8 +19,14 @@ pub(crate) type InfoHash = [u8; 20];
 
 /// What is known of the peers of each watched info hash: the distinct
 /// addresses trackers named, and whether a connection to one ever succeeded.
+/// Beside it, every address the connector has been asked to dial while any
+/// hash is watched, for the audit that checks none of them was reached
+/// outside the transport.
 #[derive(Clone, Default)]
-pub(crate) struct PeerBook(Arc<Mutex<HashMap<InfoHash, Peers>>>);
+pub(crate) struct PeerBook(
+    Arc<Mutex<HashMap<InfoHash, Peers>>>,
+    Arc<Mutex<HashSet<SocketAddr>>>,
+);
 
 #[derive(Default)]
 struct Peers {
@@ -34,7 +40,17 @@ impl PeerBook {
     }
 
     pub(crate) fn forget(&self, info_hash: &InfoHash) {
-        lock(&self.0).remove(info_hash);
+        let mut watched = lock(&self.0);
+        watched.remove(info_hash);
+        // Peer addresses are not kept once nothing is streaming.
+        if watched.is_empty() {
+            lock(&self.1).clear();
+        }
+    }
+
+    /// Every address the connector has been asked to dial.
+    pub(crate) fn dialled(&self) -> Vec<SocketAddr> {
+        lock(&self.1).iter().copied().collect()
     }
 
     /// The distinct addresses trackers named for this hash.
@@ -102,6 +118,7 @@ struct Connecting {
 
 impl PeerConnector for Connecting {
     fn connect(&self, addr: SocketAddr) -> BoxFuture<'static, std::io::Result<BoxPeerStream>> {
+        lock(&self.book.1).insert(addr);
         let answer = self.inner.connect(addr);
         let book = self.book.clone();
         async move {

@@ -72,6 +72,7 @@ async fn run(args: StartArgs) -> i32 {
         }
     };
     engine.set_pool(args.pool);
+    engine.set_extra_peers(args.peers.clone());
     let request = PrepareRequest {
         info_hash: args.info_hash.clone(),
         name: String::new(),
@@ -206,6 +207,13 @@ async fn run(args: StartArgs) -> i32 {
         player.abort();
         let _ = player.await;
     }
+    // Before the stream is stopped: its peers are forgotten with it.
+    let dialled = engine.dialled_peers();
+    if let Some(path) = &args.audit_peers
+        && let Err(e) = write_private(path, &dialled)
+    {
+        eprintln!("rvah-tor-cli: could not write the audit file: {}", e.kind());
+    }
     clean_up(engine, id, &args.cache).await;
     let rounded = Timings {
         tor_ready: timings.tor_ready.map(tenths),
@@ -226,6 +234,7 @@ async fn run(args: StartArgs) -> i32 {
         "repeated_blocks": waste.2, "timed_out_blocks": waste.3});
     final_line["player"] = json!({"buffer_s": stats.buffer_s, "played_s": tenths(stats.played_s)});
     final_line["cpu_s"] = json!(cpu_seconds().map(tenths));
+    final_line["dialled_peers"] = json!(dialled.len());
     println!("{final_line}");
     code
 }
@@ -257,6 +266,23 @@ async fn clean_up(engine: std::sync::Arc<Engine>, id: Option<StreamId>, cache: &
     if !emptied && cache.exists() {
         eprintln!("rvah-tor-cli: could not delete everything in the cache directory");
     }
+}
+
+/// Writes the addresses one a line to a file only this user can read.
+fn write_private(path: &Path, addresses: &[std::net::SocketAddr]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    for address in addresses {
+        writeln!(file, "{address}")?;
+    }
+    Ok(())
 }
 
 /// User plus system CPU seconds of this process, where the system reports

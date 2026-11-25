@@ -99,9 +99,36 @@ process sockets and attributable captured packet headers. Python 3.11+, `ss`,
 `strace`, `dumpcap`, `tshark` and packet-capture permissions are required.
 
 ```sh
-python3 scripts/leakcheck.py "$IFACE" "$HASH" --binary target/release/rvah-tor-cli
+python3 scripts/leakcheck.py "$IFACE" "$HASH" --runtime-s "$RUNTIME_S" --binary target/release/rvah-tor-cli
+python3 scripts/leakcheck.py "$IFACE" "$HASH" --runtime-s "$RUNTIME_S" --plant-leak   # must also print PASS
 ANDROID_SERIAL="$ANDROID_SERIAL" scripts/leakcheck-device.sh
 ```
+
+**Peers are reached only through Tor.** A relay catalogue says where the
+companion may connect; it does not say that the swarm's peers were left
+alone. The host audit therefore plays the film through the tunnel pool
+(90 s by default, with the player model) and checks four more things:
+
+- *Trap peers.* The auditor listens, on TCP and UDP, on this machine's
+  loopback and LAN addresses, which Tor cannot reach, and gives them to the
+  companion as peers (`--peer`). The companion must have tried them through
+  its transport, and nothing may arrive. Each run first proves that the trap
+  sees a direct connection.
+- *The real peers on the wire.* The companion writes every address its
+  transport was asked to dial to a private file (`--audit-peers`). No packet
+  of the whole capture, in either direction and from any program on this
+  machine, may involve one of them, and no connect call may go to one.
+  Another torrent client running on the same machine will fail this check.
+- *Names.* No read of `/etc/resolv.conf`, `/etc/hosts` or `/etc/gai.conf` and
+  no call to the system's resolver service: a tracker's name is looked up by
+  a Tor exit or not at all.
+- *The negative control* (`--plant-leak`): the auditor itself sends one
+  datagram to an address in the range reserved for documentation and names
+  that address to the companion as a peer. The audit must catch it.
+
+The offline test `core/tests/peer_trap.rs` does the same against the engine
+alone: a trap peer and trap trackers beside a real local seeder, and a
+transport that refuses the trap.
 
 The auditor fetches a fresh running-relay catalogue itself. It also recognizes
 exact bootstrap IP/port pairs from the checksum-pinned `tor-dircommon` source

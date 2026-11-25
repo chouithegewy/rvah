@@ -86,4 +86,83 @@ class AuditTests(unittest.TestCase):
                 for packet in (good,icmp):
                     out.write(struct.pack('<IIII',0,0,len(packet),len(packet)));out.write(packet)
             self.assertEqual(check.packet_check(capture,{('127.0.0.1',1234)},{RELAY}),1)
+    # --- peers are reached only through Tor ---
+    PEER=('198.51.100.4',51413)
+    def _capture(self,*lines):
+        return patch.object(check.subprocess,'run',return_value=subprocess.CompletedProcess([],0,stdout='\n'.join(lines)+'\n'))
+    def test_a_packet_to_or_from_a_swarm_peer_fails(self):
+        for line in ('203.0.113.9\t\t40000\t\t198.51.100.4\t\t51413\t',   # TCP to the peer
+                     '198.51.100.4\t\t51413\t\t203.0.113.9\t\t40000\t',   # TCP from the peer
+                     '203.0.113.9\t\t\t40000\t198.51.100.4\t\t\t51413'):  # UDP to the peer
+            with self._capture(line):
+                with self.assertRaisesRegex(RuntimeError,'peer'):
+                    check.peer_packet_check(Path('unused'),{self.PEER},{RELAY})
+    def test_a_packet_to_a_peers_host_passes_only_on_a_relay_endpoint(self):
+        relay_there=('198.51.100.4',9001)
+        with self._capture('203.0.113.9\t\t40000\t\t198.51.100.4\t\t9001\t'):
+            self.assertEqual(check.peer_packet_check(Path('unused'),{self.PEER},{RELAY,relay_there}),1)
+        with self._capture('203.0.113.9\t\t40000\t\t198.51.100.4\t\t9002\t'):
+            with self.assertRaisesRegex(RuntimeError,'peer'):
+                check.peer_packet_check(Path('unused'),{self.PEER},{RELAY,relay_there})
+    def test_packets_to_relays_and_strangers_are_not_peer_traffic(self):
+        with self._capture('203.0.113.9\t\t40000\t\t192.0.2.7\t\t443\t','203.0.113.9\t\t40001\t\t192.0.2.99\t\t80\t'):
+            self.assertEqual(check.peer_packet_check(Path('unused'),{self.PEER},{RELAY}),2)
+    def test_a_peer_that_is_itself_a_relay_endpoint_is_tor_traffic(self):
+        with self._capture('203.0.113.9\t\t40000\t\t192.0.2.7\t\t443\t'):
+            self.assertEqual(check.peer_packet_check(Path('unused'),{RELAY},{RELAY}),1)
+    def test_a_connect_call_to_a_peer_is_reported_as_peer_traffic(self):
+        trace='3 connect(8, {sa_family=AF_INET, sin_port=htons(51413), sin_addr=inet_addr("198.51.100.4")}, 16) = -1 EINPROGRESS\n'
+        with self.assertRaisesRegex(RuntimeError,'peer'):
+            check.peer_connect_check(check.syscall_endpoints(trace),{self.PEER},{RELAY})
+        check.peer_connect_check({RELAY},{self.PEER},{RELAY})
+        check.peer_connect_check({RELAY},{RELAY},{RELAY})
+    def test_a_local_name_lookup_is_detected(self):
+        for line in ('5 openat(AT_FDCWD, "/etc/resolv.conf", O_RDONLY|O_CLOEXEC) = 9',
+                     '5 openat(AT_FDCWD, "/etc/hosts", O_RDONLY|O_CLOEXEC) = 9',
+                     '5 open("/etc/gai.conf", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)',
+                     '5 connect(9, {sa_family=AF_UNIX, sun_path="/run/systemd/resolve/io.systemd.Resolve"}, 42) = 0',
+                     '5 connect(9, {sa_family=AF_UNIX, sun_path="/run/avahi-daemon/socket"}, 26) = 0'):
+            self.assertEqual(check.name_lookups(line+'\n'),1,line)
+        benign=('5 openat(AT_FDCWD, "/etc/ssl/certs/ca.pem", O_RDONLY) = 9\n'
+                '5 openat(AT_FDCWD, "/home/u/.cache/x/hosts", O_RDONLY) = 9\n'
+                '5 openat(AT_FDCWD, "/etc/nsswitch.conf", O_RDONLY) = 9\n'
+                '5 connect(9, {sa_family=AF_UNIX, sun_path="/var/run/nscd/socket"}, 110) = -1 ENOENT\n'
+                '5 connect(8, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("192.0.2.7")}, 16) = 0\n')
+        self.assertEqual(check.name_lookups(benign),0)
+    def test_the_trap_counts_tcp_and_udp_and_its_self_test_leaves_it_clean(self):
+        import socket,time
+        trap=check.Trap(['127.0.0.1'])
+        try:
+            trap.self_test()
+            self.assertEqual(trap.hits(),0)
+            (host,port),=trap.addresses()
+            socket.create_connection((host,port),timeout=2).close()
+            datagram=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+            datagram.sendto(b'x',(host,port));datagram.close()
+            until=time.monotonic()+2
+            while trap.hits()<2 and time.monotonic()<until:time.sleep(.02)
+            self.assertEqual(trap.hits(),2)
+        finally:trap.close()
+    def test_trap_peers_must_have_been_tried_and_must_see_nothing(self):
+        trap=[('127.0.0.1',5000)]
+        with self.assertRaisesRegex(RuntimeError,'never tried'):check.trap_check(trap,{self.PEER},0)
+        with self.assertRaisesRegex(RuntimeError,'outside Tor'):check.trap_check(trap,{('127.0.0.1',5000)},1)
+        check.trap_check(trap,{('127.0.0.1',5000),self.PEER},0)
+    def test_the_peers_file_reads_ipv4_and_bracketed_ipv6(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            peers=Path(folder)/'peers';peers.write_text('198.51.100.4:51413\n[2001:db8::1]:6881\n\n')
+            self.assertEqual(check.read_peers(peers),{self.PEER,('2001:db8::1',6881)})
+            peers.write_text('not an address\n')
+            with self.assertRaises(RuntimeError):check.read_peers(peers)
+            with self.assertRaisesRegex(RuntimeError,'peer list'):check.read_peers(Path(folder)/'missing')
+    def test_the_negative_control_passes_only_when_the_planted_packet_is_caught(self):
+        caught=RuntimeError('a packet travelled between this machine and a swarm peer outside Tor (address masked)')
+        self.assertEqual(check.control_verdict(caught),0)
+        self.assertEqual(check.control_verdict(None),1)                          # the audit passed: not caught
+        self.assertEqual(check.control_verdict(RuntimeError('relay directory is stale')),1)   # failed for another reason
+    def test_a_trace_without_file_opens_proves_nothing_about_names(self):
+        with self.assertRaisesRegex(RuntimeError,'proved nothing'):
+            check.name_lookups('5 connect(8, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("192.0.2.7")}, 16) = 0\n',require_opens=True)
+        self.assertEqual(check.name_lookups('5 openat(AT_FDCWD, "/proc/self/stat", O_RDONLY) = 9\n',require_opens=True),0)
 if __name__=='__main__':unittest.main()

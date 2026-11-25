@@ -3,10 +3,11 @@
 //! Error messages never repeat a value from the command line: the info hash
 //! and the tracker URLs stay out of anything printed.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: rvah-tor-cli start --state DIR --cache DIR --info-hash HEX \
-[--tracker URL]... [--runtime-s N] [--timeout-s N] [--pool N] [--play-s N] [--player-buffer-s N]";
+[--tracker URL]... [--runtime-s N] [--timeout-s N] [--pool N] [--play-s N] [--player-buffer-s N] [--peer ADDR]... [--audit-peers FILE]";
 
 /// The default for `--timeout-s`.
 const DEFAULT_TIMEOUT_S: u64 = 180;
@@ -27,6 +28,12 @@ pub struct StartArgs {
     /// Seconds of video the reader holds for itself, like a real player; 0
     /// reads at exactly the video's bitrate with no buffer of its own.
     pub player_buffer_s: u64,
+    /// Extra peer addresses to try, as if a tracker had named them. The leak
+    /// audit passes addresses that only a direct connection could reach.
+    pub peers: Vec<SocketAddr>,
+    /// Where to write every peer address the transport was asked to dial,
+    /// one a line, on the way out. For the leak audit; the file is private.
+    pub audit_peers: Option<PathBuf>,
 }
 
 /// Parses the arguments after the program name.
@@ -47,6 +54,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
     let mut pool = None;
     let mut play_s = 0;
     let mut player_buffer_s = 0;
+    let mut peers = Vec::new();
+    let mut audit_peers = None;
     while let Some(flag) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match flag.as_str() {
@@ -81,6 +90,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
                     .parse()
                     .map_err(|_| "--play-s must be a nonnegative whole number of seconds")?;
             }
+            "--peer" => peers.push(
+                value("--peer")?
+                    .parse()
+                    .map_err(|_| "--peer must be an address and a port, like 127.0.0.1:6881")?,
+            ),
+            "--audit-peers" => audit_peers = Some(PathBuf::from(value("--audit-peers")?)),
             "--player-buffer-s" => {
                 player_buffer_s = value("--player-buffer-s")?.parse().map_err(
                     |_| "--player-buffer-s must be a nonnegative whole number of seconds",
@@ -107,6 +122,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<StartArgs, String
         pool,
         play_s,
         player_buffer_s,
+        peers,
+        audit_peers,
     })
 }
 
@@ -217,6 +234,29 @@ mod tests {
         assert!(parse(full(&["--play-s", "-1"])).is_err());
         assert_eq!(parse(full(&[])).unwrap().play_s, 0);
         assert_eq!(parse(full(&[])).unwrap().pool, None);
+    }
+    #[test]
+    fn extra_peers_repeat_and_a_bad_one_is_not_echoed() {
+        assert!(parse(full(&[])).unwrap().peers.is_empty());
+        let parsed = parse(full(&["--peer", "127.0.0.1:5000", "--peer", "[::1]:5001"])).unwrap();
+        assert_eq!(
+            parsed.peers,
+            [
+                "127.0.0.1:5000".parse().unwrap(),
+                "[::1]:5001".parse().unwrap()
+            ]
+        );
+        let err = parse(full(&["--peer", "peer.example:5000"])).unwrap_err();
+        assert!(err.contains("--peer"), "{err}");
+        assert!(!err.contains("example"), "{err}");
+        assert!(parse(full(&["--peer"])).is_err());
+    }
+    #[test]
+    fn the_audit_file_is_optional() {
+        assert_eq!(parse(full(&[])).unwrap().audit_peers, None);
+        let parsed = parse(full(&["--audit-peers", "peers.txt"])).unwrap();
+        assert_eq!(parsed.audit_peers, Some(PathBuf::from("peers.txt")));
+        assert!(parse(full(&["--audit-peers"])).is_err());
     }
     #[test]
     fn the_player_buffer_is_whole_seconds_and_off_by_default() {
