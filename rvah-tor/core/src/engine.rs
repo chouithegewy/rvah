@@ -98,8 +98,17 @@ const CLIENT_NAME_AND_VERSION: &str = "qBittorrent/5.0.4";
 const PEER_ID_CLIENT: [u8; 2] = *b"qB";
 const PEER_ID_VERSION: (u8, u8, u8, u8) = (5, 0, 4, 0);
 
-/// The most peers per torrent (and parallel metadata attempts).
-const PEER_LIMIT: usize = 64;
+/// The most peers a tunnel holds.
+const PEERS_PER_TUNNEL: usize = 6;
+/// The most addresses a tunnel tries at a time. Most addresses a tracker
+/// names never answer (through Tor only those that accept connections can
+/// be reached at all), and an address that does not answer keeps its place
+/// for ten seconds or more. Counted as peers, six to a tunnel, they left a
+/// start with two or three peers for its first ten seconds.
+const ATTEMPTS_PER_TUNNEL: usize = 32;
+/// The most addresses tried or connected per torrent, and the most asked
+/// at a time for a torrent's file list: what sixteen tunnels can hold.
+const PEER_LIMIT: usize = 16 * (PEERS_PER_TUNNEL + ATTEMPTS_PER_TUNNEL);
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const PEER_READ_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -926,8 +935,9 @@ impl StreamTask {
             tunnels: (0..self.stream.pool_start)
                 .map(|_| self.tunnel_spec())
                 .collect(),
-            peers_per_tunnel: Some(6),
-            peer_limit: Some(64),
+            peers_per_tunnel: Some(PEERS_PER_TUNNEL),
+            attempts_per_tunnel: Some(ATTEMPTS_PER_TUNNEL),
+            peer_limit: Some(PEER_LIMIT),
             initial_peers: (!self.stream.extra_peers.is_empty())
                 .then(|| self.stream.extra_peers.clone()),
             ..Default::default()

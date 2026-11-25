@@ -993,3 +993,25 @@ async fn the_end_of_the_file_is_there_when_a_player_opens_it() {
         .unwrap();
     assert_eq!(&data[..n], swarm.bytes(0, at..at + n as u64));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swarm_where_most_addresses_never_answer_starts_at_once() {
+    // A tracker names two hundred addresses that never answer, and then one
+    // that does. Tried a few dozen at a time, each for as long as a
+    // connection is given, the one that answers waits a minute for its turn.
+    let swarm = support::Swarm::new(8 << 20).await;
+    let transport = support::LoopbackTransport::mostly_unanswering(swarm.seeder_addr(), 200);
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let began = Instant::now();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(
+        &engine,
+        &id,
+        |s| s.state == State::Ready,
+        Duration::from_secs(8),
+    )
+    .await;
+    assert!(began.elapsed() < Duration::from_secs(8));
+}

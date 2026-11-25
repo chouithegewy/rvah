@@ -271,6 +271,9 @@ pub struct LoopbackTransport {
     throttle_bps: Option<u64>,
     /// Every byte read arrives this much later.
     delay: Option<Duration>,
+    /// Addresses that never answer: a connection to one neither succeeds nor
+    /// fails, as through an exit whose target drops what it is sent.
+    unanswering: Arc<Vec<SocketAddr>>,
 }
 
 impl LoopbackTransport {
@@ -296,6 +299,21 @@ impl LoopbackTransport {
     ) -> Arc<LoopbackTransport> {
         let mut transport = LoopbackTransport::throttled(seeder, bytes_per_s);
         Arc::get_mut(&mut transport).unwrap().delay = Some(delay);
+        transport
+    }
+
+    /// A ready transport whose trackers name `dead` addresses that never
+    /// answer and then `seeder`: most addresses of a real swarm are behind
+    /// home routers and cannot be reached.
+    pub fn mostly_unanswering(seeder: SocketAddr, dead: u16) -> Arc<LoopbackTransport> {
+        let unanswering: Vec<SocketAddr> = (0..dead)
+            .map(|n| SocketAddr::from((Ipv4Addr::LOCALHOST, 2000 + n)))
+            .filter(|addr| *addr != seeder)
+            .collect();
+        let mut peers = unanswering.clone();
+        peers.push(seeder);
+        let mut transport = LoopbackTransport::build(peers, 0, None);
+        Arc::get_mut(&mut transport).unwrap().unanswering = Arc::new(unanswering);
         transport
     }
 
@@ -335,6 +353,7 @@ impl LoopbackTransport {
             read_bytes: Arc::default(),
             throttle_bps: None,
             delay: None,
+            unanswering: Arc::default(),
         })
     }
 
@@ -369,6 +388,7 @@ struct LoopbackConnector {
     read_bytes: Arc<AtomicU64>,
     throttle_bps: Option<u64>,
     delay: Option<Duration>,
+    unanswering: Arc<Vec<SocketAddr>>,
 }
 
 impl PeerConnector for LoopbackConnector {
@@ -383,7 +403,11 @@ impl PeerConnector for LoopbackConnector {
             .map(|limit| (limit, self.read_bytes.clone()));
         let throttle = self.throttle_bps;
         let delay = self.delay;
+        let unanswering = self.unanswering.contains(&addr);
         async move {
+            if unanswering {
+                return std::future::pending().await;
+            }
             if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -602,6 +626,7 @@ impl Transport for LoopbackTransport {
             read_bytes: self.read_bytes.clone(),
             throttle_bps: self.throttle_bps,
             delay: self.delay,
+            unanswering: self.unanswering.clone(),
         })
     }
 
