@@ -34,11 +34,13 @@ const BLOCK: f64 = 16384.0;
 const QUEUE_S: f64 = 3.0;
 /// The same for near-zone blocks while starving, and for taking a repeat.
 const QUICK_QUEUE_S: f64 = 1.5;
-/// A peer may hold requests worth this many of its round trips at its own
-/// speed, when that is more than the seconds above. Asked for less than its
-/// circuit carries, a peer delivers what it is asked per round trip and no
-/// more, and that is the speed it shows: with twice that, it shows twice as
-/// much a round trip later, until it shows what it can really send.
+/// For the near zone of a starving stream a peer may hold requests worth
+/// this many of its round trips at its own speed, when that is more than
+/// the second and a half above (and never more than `QUEUE_S`). Asked for
+/// less than its circuit carries, a peer delivers what it is asked per round
+/// trip and no more, and that is the speed it shows: with twice that, it
+/// shows twice as much a round trip later, until it shows what it can
+/// really send.
 const FAR_QUEUE: f64 = 2.0;
 /// And it has room to spare while it holds no more than this many.
 const FAR_SPARE: f64 = 1.5;
@@ -323,8 +325,13 @@ impl Speed {
 }
 /// What one request has come to.
 struct Judged {
+    /// It has been out for as long as it should have taken: its answer is
+    /// due. Before that a copy would only be thrown away.
     old: bool,
     late: bool,
+    /// As old as the timeout, and several times as old as it should have
+    /// been: a peer that was given three seconds of work is not overdue
+    /// with the last of it after five.
     overdue: bool,
     /// Since when it has been lost, if it is.
     lost_at: Option<Instant>,
@@ -720,9 +727,9 @@ impl Urgent {
     }
 
     /// Whether `peer` may be asked for one more block: what it already holds,
-    /// plus this one, must be something it delivers soon. Soon is a few
-    /// seconds, or twice its round trip where that is longer: see
-    /// [`FAR_QUEUE`].
+    /// plus this one, must be something it delivers soon. For the near zone
+    /// of a starving stream, soon is a second and a half, or twice the
+    /// peer's round trip where that is longer: see [`FAR_QUEUE`].
     fn admit(&mut self, peer: PeerHandle, inflight: usize, now: Instant) -> Option<Room> {
         let urgency = self.cfg.urgency;
         let starving = urgency == Urgency::Starving;
@@ -762,10 +769,8 @@ impl Urgent {
             });
         };
         let queue_s = (inflight + 1) as f64 * BLOCK / bytes_per_s.max(1.0);
-        // Nothing is asked that would only be answered after the timeout.
-        let far = (FAR_QUEUE * lag_s).min(timeout.as_secs_f64());
-        (queue_s <= QUEUE_S.max(far)).then_some(Room {
-            near: !starving || queue_s <= QUICK_QUEUE_S.max(far),
+        (queue_s <= QUEUE_S).then_some(Room {
+            near: !starving || queue_s <= QUICK_QUEUE_S.max(FAR_QUEUE * lag_s),
             quick: queue_s <= QUICK_QUEUE_S.max(FAR_SPARE * lag_s),
             wait: Some(wait(queue_s)),
         })
@@ -780,8 +785,9 @@ impl Urgent {
                 .is_some_and(|s| now.saturating_duration_since(s) < self.cfg.block_timeout)
     }
 
-    /// What one request has come to: whether it is old, late, as old as the
-    /// timeout, or lost, and since when it has been lost.
+    /// What one request has come to: whether it is old (due), late,
+    /// overdue (as old as the timeout and far behind), or lost, and since
+    /// when it has been lost.
     ///
     /// Lost: its peer has been silent for the whole timeout, or choked us
     /// long enough ago that what it had not sent is gone (a choking peer
@@ -818,13 +824,14 @@ impl Urgent {
             None => urgency.late_unknown().min(timeout),
         }
         .max(lag.mul_f64(LAG_SLACK));
+        let floor = urgency.late_floor();
         let behind = attempt
             .wait
-            .is_some_and(|wait| age >= wait.mul_f64(urgency.late_multiple()).max(urgency.late_floor()));
+            .is_some_and(|wait| age >= wait.mul_f64(urgency.late_multiple()).max(floor));
         Judged {
-            old: age >= urgency.late_floor(),
+            old: age >= attempt.wait.unwrap_or(lag).max(floor),
             late: age >= timeout || silent >= quiet_limit || behind,
-            overdue: age >= timeout,
+            overdue: age >= timeout && (behind || attempt.wait.is_none()),
             lost_at: (now >= lost_at).then_some(lost_at),
         }
     }
@@ -832,10 +839,10 @@ impl Urgent {
     /// A block to ask for again.
     ///
     /// Without `racing`, only requests that are lost or late: a near block
-    /// whose request is late, a far block whose request is as old as the
-    /// timeout. With `racing`, requests that are merely old although their
-    /// peer still delivers: every near block while starving, and while short
-    /// the blocks of the piece the player is waiting for.
+    /// whose request is late, a far block whose request is overdue. With
+    /// `racing`, requests that are merely old (their answer is due) although
+    /// their peer still delivers: every near block while starving, and while
+    /// short the blocks of the piece the player is waiting for.
     ///
     /// A lost request is asked again of anyone, and costs nothing. Any other
     /// is asked again only of a `trusted` peer, on another tunnel, and paid
@@ -1545,7 +1552,9 @@ mod tests {
     #[test]
     fn while_starving_every_old_near_request_is_raced_in_playback_order() {
         let t = Instant::now();
-        let at = t + ms(400);
+        // Peer 1 delivers eight blocks a second and was asked for eight:
+        // after 1.1 s every one of them is due.
+        let at = t + ms(1100);
         let mut u = two_near_pieces_half_delivered(Starving, t, at);
         let got: Vec<_> = (0..6).map(|n| ask(&mut u, 2, 1, n, at).unwrap()).collect();
         assert_eq!(
@@ -1563,9 +1572,9 @@ mod tests {
         teach(&mut u, 2, 64 * MIB, t);
         ask(&mut u, 1, 0, 0, t).unwrap();
         ask(&mut u, 1, 0, 1, t).unwrap();
-        let at = t + ms(400);
-        // Peer 1 is still delivering, and neither request is behind its
-        // turn: they are old, not late.
+        let at = t + ms(600);
+        // Peer 1 is still delivering, and neither request is far behind its
+        // turn: the first, expected after half a second, is old, not late.
         u.note_arrival(peer(1), 0, 2, at - ms(10));
         // Two blocks have not been asked for at all: those come first.
         assert_eq!(ask(&mut u, 2, 1, 0, at), Some(BlockKey { piece: 7, block: 2 }));
@@ -2375,5 +2384,75 @@ mod tests {
         u.note_arrival(peer(1), 16384, 0, t + ms(1010));
         assert!(matches!(u.arrive(peer(1), first, 16384, t + ms(1010)), Arrival::Keep(_)));
         assert_eq!(u.peer_lag(peer(1)), None);
+    }
+
+    #[test]
+    fn a_request_is_raced_only_once_it_is_as_old_as_it_should_have_taken() {
+        // Starving. Peer 1 delivers four blocks a second and holds the whole
+        // piece: its sixth block is a second and a half away, and that is
+        // when it is expected. Nothing is left to ask for.
+        let mut u = book(&[7], 1, Starving, 1, 6);
+        let t = Instant::now();
+        teach(&mut u, 1, 64 * 1024, t);
+        for inflight in 0..6 {
+            assert!(ask(&mut u, 1, 0, inflight, t).is_some(), "block {inflight}");
+        }
+        teach(&mut u, 2, 64 * MIB, t);
+        // 400 ms on, peer 1 still delivering. Its first block, expected
+        // after 250 ms, has not come: that one is raced. The others are not
+        // due yet, and a copy of them would only be thrown away.
+        let at = t + ms(400);
+        u.note_arrival(peer(1), 0, 6, at - ms(10));
+        assert_eq!(ask(&mut u, 2, 1, 0, at), Some(BlockKey { piece: 7, block: 0 }));
+        assert!(ask(&mut u, 2, 1, 1, at).is_none());
+        assert_eq!(u.stats().raced_blocks, 1);
+        // At 600 ms the second is due too.
+        let at = t + ms(600);
+        u.note_arrival(peer(1), 0, 6, at - ms(10));
+        assert_eq!(ask(&mut u, 2, 1, 1, at), Some(BlockKey { piece: 7, block: 1 }));
+        assert!(ask(&mut u, 2, 1, 2, at).is_none());
+    }
+    #[test]
+    fn a_far_request_in_a_long_queue_is_not_overdue_at_the_timeout() {
+        // Calm, and nothing here is near. Peer 1 delivers four blocks a
+        // second and was given three seconds of work: its twelfth block is
+        // expected after three seconds. It then slows to a crawl without
+        // going silent.
+        let mut u = book(&[7], 0, Calm, 1, 64);
+        let t = Instant::now();
+        teach(&mut u, 1, 64 * 1024, t);
+        for inflight in 0..12 {
+            assert!(ask(&mut u, 1, 0, inflight, t).is_some(), "block {inflight}");
+        }
+        assert!(ask(&mut u, 1, 0, 12, t).is_none());
+        teach(&mut u, 2, 64 * MIB, t);
+        for i in 1..=10 {
+            u.note_arrival(peer(1), 1024, 12, t + ms(500 * i));
+        }
+        // 5.1 s on. The first five blocks, expected within 1.25 s, have
+        // taken four times as long as they should: those are asked again.
+        // The others are no more overdue than a slow queue makes them, and
+        // peer 2 goes on with first requests.
+        let at = t + ms(5100);
+        let got: Vec<_> = (0..8).map(|n| ask(&mut u, 2, 1, n, at).unwrap().block).collect();
+        assert_eq!(got, [0, 1, 2, 3, 4, 12, 13, 14]);
+        assert_eq!(u.stats().raced_blocks, 5);
+    }
+
+    #[test]
+    fn a_peer_however_far_holds_no_more_than_three_seconds_of_its_speed() {
+        // Calm. 2.5 s away and 256 KiB/s at most, 16 blocks a second: twice
+        // its round trip would be five seconds of work, and the last of it
+        // would come back as old as the timeout.
+        let mut u = book(&pieces(16), 16, Calm, 1, 64);
+        let t = Instant::now();
+        let mut far = Far::new(1, 0, ms(2500), 256 << 10, t);
+        far.ask_all(&mut u, t);
+        let mut most = 0;
+        for step in 1..=400 {
+            far.run(&mut u, t + ms(100 * step));
+            most = most.max(far.pending.len());
+        }
+        assert!((40..=50).contains(&most), "{most}");
     }
 }
