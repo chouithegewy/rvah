@@ -863,3 +863,20 @@ async fn a_piece_that_comes_into_the_window_goes_straight_to_the_schedule() -> a
     seed.stop().await;
     Ok(())
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_tunnel_is_made_up_for_long_before_the_five_second_timeout() -> anyhow::Result<()> {
+    // Five seconds is the companion's block timeout. One of four tunnels
+    // takes its share of the only piece and never delivers. Once the others
+    // have delivered theirs nothing is outstanding but its blocks, and
+    // nothing arrives from anyone: that is the silent tunnel's own silence.
+    // Its blocks are late after a second at most and go to the others. (On
+    // a clock that ran only while the swarm was heard from, this took ten
+    // seconds: the blocks were freed only when the engine gave the peer up.)
+    for urgency in [Urgency::Calm, Urgency::Short, Urgency::Starving] {
+        let out = download(Alter::StallFirst, urgency, true, 1, Duration::from_secs(5)).await?;
+        assert!(out.elapsed < Duration::from_secs(3), "{urgency:?}: {:?}", out.elapsed);
+        assert!(out.stats.raced_blocks > 0, "{urgency:?}");
+        assert_eq!(out.stats.timed_out_blocks, 0, "{urgency:?}");
+    }
+    Ok(())
+}

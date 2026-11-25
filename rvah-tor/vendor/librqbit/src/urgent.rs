@@ -53,9 +53,10 @@ const REMEMBER_LOSERS: Duration = Duration::from_secs(30);
 /// After a peer chokes us, what it had already sent may still arrive for
 /// this long; then the rest of what it was asked for counts as dropped.
 const CHOKE_GRACE: Duration = Duration::from_secs(1);
-/// A stretch in which nothing arrives from anyone counts on the live clock
-/// for at most this, or a few times the usual gap between arrivals.
-const STALL_FLOOR: Duration = Duration::from_millis(250);
+/// The most requests a second that are given up as lost and asked again for
+/// nothing. All of a device's circuits go through the same few guards and
+/// can stall together; then everything outstanding looks lost at once.
+const LOST_PER_S: f64 = 64.0;
 /// How often late blocks are looked for when the last look found none, and
 /// how often one peer looks again when there were some but none for it.
 const SCAN_EVERY: Duration = Duration::from_millis(50);
@@ -175,55 +176,9 @@ pub(crate) enum Arrival {
     Duplicate,
     Unexpected,
 }
-/// A clock that runs only while the swarm is heard from.
-///
-/// All of a device's circuits go through the same few guards, and they can
-/// stall together. Time in which nothing arrived from anyone is no peer's
-/// silence. Counted as such, every outstanding request was given up at
-/// once, asked again of peers that were just as stalled, and both copies
-/// arrived when the stall ended; and every peer's speed read as collapsed.
-/// So lateness, silence and speed are reckoned on this clock: a stretch
-/// with no arrival from anyone counts for a few times the usual gap between
-/// arrivals at most, and it does not start before the first arrival.
-#[derive(Default)]
-struct Live {
-    at: Duration,
-    heard: Option<Instant>,
-    /// The usual gap between arrivals from anyone, in seconds.
-    usual_gap_s: f64,
-    /// For tests that are about one peer among others that deliver: the
-    /// clock is plain time since this moment, whatever arrives or does not.
-    #[cfg(test)]
-    plain_since: Option<Instant>,
-}
-impl Live {
-    /// The most one stretch without an arrival counts for.
-    fn most(&self) -> Duration {
-        Duration::from_secs_f64((3.0 * self.usual_gap_s).clamp(STALL_FLOOR.as_secs_f64(), 3600.0))
-    }
-    /// Something arrived from some peer.
-    fn arrival(&mut self, now: Instant) {
-        if let Some(heard) = self.heard {
-            let gap = now.saturating_duration_since(heard).min(self.most());
-            self.at += gap;
-            self.usual_gap_s = 0.8 * self.usual_gap_s + 0.2 * gap.as_secs_f64().min(3600.0);
-        }
-        self.heard = Some(self.heard.map_or(now, |heard| heard.max(now)));
-    }
-    fn now(&self, now: Instant) -> Duration {
-        #[cfg(test)]
-        if let Some(origin) = self.plain_since {
-            return now.saturating_duration_since(origin);
-        }
-        self.heard.map_or(Duration::ZERO, |heard| {
-            self.at + now.saturating_duration_since(heard).min(self.most())
-        })
-    }
-}
 struct Attempt {
     tunnel: TunnelId,
-    /// On the live clock.
-    since: Duration,
+    since: Instant,
     /// How long the answer should take: everything the peer had been asked
     /// for at that moment, at its speed. `None` for a peer of unknown speed.
     wait: Option<Duration>,
@@ -278,11 +233,10 @@ struct Speed {
     /// Busy time seen so far, in seconds.
     busy_s: f64,
     known: bool,
-    /// The last moment the busy clock was read, on the live clock; `None`
-    /// while nothing is outstanding.
-    busy_since: Option<Duration>,
-    /// On the live clock.
-    last_arrival: Option<Duration>,
+    /// The last moment the busy clock was read; `None` while nothing is
+    /// outstanding.
+    busy_since: Option<Instant>,
+    last_arrival: Option<Instant>,
     /// When the peer choked us, while it does.
     choked_at: Option<Instant>,
     /// When this peer may look again for a block to ask again, and for one
@@ -291,11 +245,11 @@ struct Speed {
     next_race: Option<Instant>,
 }
 impl Speed {
-    fn note(&mut self, bytes: u32, still_busy: bool, now: Duration) {
+    fn note(&mut self, bytes: u32, still_busy: bool, now: Instant) {
         // Bytes count only against time the clock was running for: a block
         // that arrives with no clock started tells nothing about speed.
         if let Some(since) = self.busy_since {
-            let dt = now.saturating_sub(since).as_secs_f64();
+            let dt = now.saturating_duration_since(since).as_secs_f64();
             self.weighted = self.weighted * (-dt / SPEED_MEMORY_S).exp() + f64::from(bytes);
             self.busy_s += dt;
             self.known |= self.weighted > 0.0 && self.busy_s >= SAMPLE_TIME.as_secs_f64();
@@ -315,10 +269,10 @@ impl Speed {
     }
     /// The speed to plan with: a peer that has gone silent with requests
     /// outstanding counts for less the longer it stays silent.
-    fn current(&self, now: Duration) -> Option<f64> {
+    fn current(&self, now: Instant) -> Option<f64> {
         let silent = self
             .busy_since
-            .map_or(0.0, |since| now.saturating_sub(since).as_secs_f64());
+            .map_or(0.0, |since| now.saturating_duration_since(since).as_secs_f64());
         self.known.then(|| self.rate(silent))
     }
 }
@@ -327,8 +281,8 @@ struct Judged {
     old: bool,
     late: bool,
     overdue: bool,
-    /// Since when it has been lost, on the live clock, if it is.
-    lost_at: Option<Duration>,
+    /// Since when it has been lost, if it is.
+    lost_at: Option<Instant>,
 }
 /// What an asking peer has room for.
 struct Room {
@@ -353,7 +307,10 @@ pub(crate) struct Urgent {
     /// When to look again for late requests, and for old ones to race.
     next_scan: Option<Instant>,
     next_race: Option<Instant>,
-    live: Live,
+    /// How many lost requests may be given up for nothing right now, and
+    /// when that was last topped up.
+    lost_allowed: f64,
+    lost_topped_up: Option<Instant>,
 }
 impl Default for Urgent {
     fn default() -> Self {
@@ -410,7 +367,8 @@ impl Urgent {
             first_open: 0,
             next_scan: None,
             next_race: None,
-            live: Live::default(),
+            lost_allowed: LOST_PER_S,
+            lost_topped_up: None,
         }
     }
     pub fn timeout(&self) -> Duration {
@@ -517,12 +475,10 @@ impl Urgent {
     /// Every block received from `peer`, asked for here or not.
     /// `inflight_after` is how many requests it still has outstanding.
     pub fn note_arrival(&mut self, peer: PeerHandle, bytes: u32, inflight_after: usize, now: Instant) {
-        self.live.arrival(now);
-        let live = self.live.now(now);
         self.speeds
             .entry(peer)
             .or_default()
-            .note(bytes, inflight_after > 0, live);
+            .note(bytes, inflight_after > 0, now);
     }
     pub fn replace(
         &mut self,
@@ -634,6 +590,10 @@ impl Urgent {
             return None;
         }
         let room = self.admit(peer, inflight, now)?;
+        if let Some(since) = self.lost_topped_up.replace(now) {
+            let earned = LOST_PER_S * now.saturating_duration_since(since).as_secs_f64();
+            self.lost_allowed = (self.lost_allowed + earned).min(LOST_PER_S);
+        }
         let proven = room.wait.is_some();
         let others_proven = !proven && self.proven_at_work(now);
         if self.may_scan(peer, false, now) {
@@ -680,11 +640,10 @@ impl Urgent {
 
     /// Whether some peer of known speed is delivering.
     fn proven_at_work(&self, now: Instant) -> bool {
-        let live = self.live.now(now);
         self.speeds.values().any(|s| {
             s.known
                 && s.last_arrival
-                    .is_some_and(|last| live.saturating_sub(last) < PROVEN_WITHIN)
+                    .is_some_and(|last| now.saturating_duration_since(last) < PROVEN_WITHIN)
         })
     }
 
@@ -694,7 +653,6 @@ impl Urgent {
         let urgency = self.cfg.urgency;
         let starving = urgency == Urgency::Starving;
         let timeout = self.cfg.block_timeout;
-        let live = self.live.now(now);
         let speed = self.speeds.entry(peer).or_default();
         let wait = |queue_s: f64| Duration::from_secs_f64(queue_s.clamp(0.0, 3600.0));
         if inflight == 0 {
@@ -704,7 +662,7 @@ impl Urgent {
             // gone quiet by then, its old speed says nothing about it now,
             // and it is back on trial.
             if let Some(since) = speed.busy_since.take() {
-                let silent = live.saturating_sub(since);
+                let silent = now.saturating_duration_since(since);
                 if speed.measured().is_some_and(|rate| silent >= urgency.quiet_limit(rate, timeout)) {
                     (speed.known, speed.weighted, speed.busy_s) = (false, 0.0, 0.0);
                 }
@@ -715,7 +673,7 @@ impl Urgent {
                 wait: speed.measured().map(|rate| wait(BLOCK / rate.max(1.0))),
             });
         }
-        let Some(bytes_per_s) = speed.current(live) else {
+        let Some(bytes_per_s) = speed.current(now) else {
             return (inflight < UNKNOWN_DEPTH).then_some(Room {
                 near: true,
                 quick: false,
@@ -751,20 +709,15 @@ impl Urgent {
     fn judge(&self, other: PeerHandle, attempt: &Attempt, now: Instant) -> Judged {
         let urgency = self.cfg.urgency;
         let timeout = self.cfg.block_timeout;
-        let live = self.live.now(now);
         let speed = self.speeds.get(&other);
-        let age = live.saturating_sub(attempt.since);
+        let age = now.saturating_duration_since(attempt.since);
         let quiet_from = speed
             .and_then(|s| s.last_arrival)
             .map_or(attempt.since, |last| last.max(attempt.since));
-        let silent = live.saturating_sub(quiet_from);
-        let mut lost_at = (silent >= timeout).then_some(quiet_from + timeout);
-        // A choke is an event, not a silence: its second runs on the wall.
-        if speed
-            .and_then(|s| s.choked_at)
-            .is_some_and(|choked| now.saturating_duration_since(choked) >= CHOKE_GRACE)
-        {
-            lost_at = Some(quiet_from);
+        let silent = now.saturating_duration_since(quiet_from);
+        let mut lost_at = quiet_from + timeout;
+        if let Some(choked) = speed.and_then(|s| s.choked_at) {
+            lost_at = lost_at.min(choked + CHOKE_GRACE);
         }
         let quiet_limit = match speed.and_then(Speed::measured) {
             Some(rate) => urgency.quiet_limit(rate, timeout),
@@ -777,7 +730,7 @@ impl Urgent {
             old: age >= urgency.late_floor(),
             late: age >= timeout || silent >= quiet_limit || behind,
             overdue: age >= timeout,
-            lost_at,
+            lost_at: (now >= lost_at).then_some(lost_at),
         }
     }
 
@@ -805,7 +758,6 @@ impl Urgent {
     ) -> Scan {
         let urgency = self.cfg.urgency;
         let spare_from = self.spare_from();
-        let live = self.live.now(now);
         let mut first_missing = true;
         let mut seen = false;
         for (idx, &id) in self.cfg.pieces.iter().enumerate() {
@@ -834,7 +786,9 @@ impl Urgent {
                     continue;
                 }
                 let (mut old, mut late, mut overdue, mut lost) = (true, true, true, true);
-                let mut lost_since: Option<Duration> = None;
+                let mut lost_since: Option<Instant> = None;
+                // A request that is lost is not a copy on its way.
+                let mut copies = 0;
                 for (other, attempt) in &b.attempts {
                     let judged = self.judge(*other, attempt, now);
                     old &= judged.old;
@@ -843,12 +797,16 @@ impl Urgent {
                     // Lost only when every request is, and since the last of them.
                     match judged.lost_at {
                         Some(at) => lost_since = Some(lost_since.map_or(at, |since| since.max(at))),
-                        None => lost = false,
+                        None => {
+                            lost = false;
+                            copies += 1;
+                        }
                     }
                 }
                 let lost_since = lost_since.filter(|_| lost);
-                let free = !racing && lost_since.is_some();
-                let copies = b.attempts.len();
+                // Given up for nothing, at a bounded rate; beyond it a lost
+                // request is asked again like a late one, from the budget.
+                let free = !racing && lost_since.is_some() && self.lost_allowed >= 1.0;
                 let paid = self.budget >= 1.0
                     && match (racing, near) {
                         (true, _) => old && copies < urgency.copies(),
@@ -869,8 +827,8 @@ impl Urgent {
                 let same_tunnel = b.attempts.values().any(|a| a.tunnel == tunnel);
                 // The tunnel a block was lost on is asked again only when
                 // there is no other, or when the others have left it lying.
-                let left_lying =
-                    lost_since.is_some_and(|since| live.saturating_sub(since) >= SAME_TUNNEL_WAIT);
+                let left_lying = lost_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= SAME_TUNNEL_WAIT);
                 if free && (!same_tunnel || available < 2 || left_lying) {
                     return Scan::Take(id, block, true);
                 }
@@ -900,6 +858,7 @@ impl Urgent {
         let p = self.pieces.get_mut(&id)?;
         let b = p.blocks.get_mut(block)?;
         if lost {
+            self.lost_allowed -= 1.0;
             self.stats.timed_out_blocks = self.stats.timed_out_blocks.saturating_add(1);
         } else {
             self.budget -= 1.0;
@@ -908,7 +867,7 @@ impl Urgent {
                 b.raced = true;
             }
         }
-        let since = self.live.now(now);
+        let since = now;
         b.attempts.insert(peer, Attempt { tunnel, since, wait });
         p.used.insert(tunnel);
         let key = BlockKey {
@@ -1016,7 +975,7 @@ impl Urgent {
         p.started.get_or_insert(now);
         p.used.insert(tunnel);
         *p.assigned.entry(tunnel).or_default() += 1;
-        let (since, wait) = (self.live.now(now), room.wait);
+        let (since, wait) = (now, room.wait);
         p.blocks[block]
             .attempts
             .insert(peer, Attempt { tunnel, since, wait });
@@ -1038,12 +997,11 @@ impl Urgent {
     /// `peer` has just been asked for `key`.
     fn asked(&mut self, peer: PeerHandle, key: BlockKey, now: Instant) {
         self.retired.remove(&(peer, key));
-        let live = self.live.now(now);
         self.speeds
             .entry(peer)
             .or_default()
             .busy_since
-            .get_or_insert(live);
+            .get_or_insert(now);
     }
 
     pub fn arrive(&mut self, peer: PeerHandle, key: BlockKey, size: u32, now: Instant) -> Arrival {
@@ -1225,15 +1183,11 @@ mod tests {
             block_timeout: Duration::from_secs(5),
         }
     }
-    /// A schedule for tests about one peer among others that deliver: time
-    /// counts in full whether or not anything arrives.
     fn book(pieces: &[u32], near: usize, urgency: Urgency, min_tunnels: u8, blocks: usize) -> Urgent {
-        let mut u = Urgent::new(
+        Urgent::new(
             cfg(pieces, near, urgency, min_tunnels),
             pieces.iter().map(|p| (*p, vec![16384; blocks])).collect(),
-        );
-        u.live.plain_since = Some(Instant::now() - Duration::from_secs(3600));
-        u
+        )
     }
     /// Gives `p` a known speed: one second of steady arrivals ending at `now`,
     /// the last of them answering all that was still asked of it.
@@ -1722,15 +1676,13 @@ mod tests {
     /// `[7]` is the read-ahead and `[8, 9]` is spare work for the cache.
     fn with_spare(urgency: Urgency, blocks: usize) -> Urgent {
         let pieces = [7, 8, 9];
-        let mut u = Urgent::new(
+        Urgent::new(
             UrgentConfig {
                 spare: 2,
                 ..cfg(&pieces, 1, urgency, 1)
             },
             pieces.iter().map(|p| (*p, vec![16384; blocks])).collect(),
-        );
-        u.live.plain_since = Some(Instant::now() - Duration::from_secs(3600));
-        u
+        )
     }
     #[test]
     fn spare_pieces_come_after_the_read_ahead_and_only_while_the_stream_is_calm() {
@@ -1800,7 +1752,6 @@ mod tests {
             },
             pieces.iter().map(|p| (*p, vec![16384; 200])).collect(),
         );
-        u.live.plain_since = Some(Instant::now() - Duration::from_secs(3600));
         fast_peer_takes_all(&mut u, 400, t);
         let later = t + ms(1100);
         teach(&mut u, 2, 64 * MIB, later);
@@ -2039,51 +1990,78 @@ mod tests {
         assert_eq!(ask(&mut u, 2, 1, 0, later), Some(BlockKey { piece: 7, block: 0 }));
     }
     #[test]
-    fn when_every_peer_is_silent_together_nobody_is_late_and_nothing_is_lost() {
-        // All circuits of a device go through the same few guards: they can
-        // stall together. That is not a peer's silence. Asking everyone
-        // again for everything brings both copies in when the stall ends.
-        let mut u = book(&[7, 8, 9], 3, Calm, 1, 4);
-        // This one is about the clock itself: time as the scheduler has it.
-        u.live.plain_since = None;
-        let t = Instant::now();
-        // Both peers deliver a megabyte a second for a second, side by side.
-        let start = t - Duration::from_secs(1);
-        for i in 0..=128u64 {
-            let at = start + Duration::from_micros(7812 * i + i / 2);
-            for p in [1, 2] {
-                u.note_arrival(peer(p), if i == 0 { 0 } else { MIB / 128 }, usize::from(i < 128), at);
+    fn the_only_peer_holding_requests_goes_silent_and_another_takes_over() {
+        // Peer 1 holds everything that is outstanding and goes silent.
+        // Nothing arrives from anyone from then on: peer 2, on another
+        // tunnel, is healthy and has nothing to do. The silence is peer 1's
+        // own, and peer 2 must be given its blocks, at every level and
+        // whether or not peer 2 has shown its speed. (A clock that ran only
+        // while the swarm was heard from stood still here: a stream froze
+        // for ten seconds and more where it had frozen for one or two.)
+        for (urgency, by_ms) in [(Calm, 2200), (Short, 1700), (Starving, 1200)] {
+            for proven in [true, false] {
+                let mut u = book(&[7], 1, urgency, 1, 4);
+                let t = Instant::now();
+                teach(&mut u, 1, MIB, t);
+                if proven {
+                    teach(&mut u, 2, MIB, t);
+                }
+                for inflight in 0..4 {
+                    assert_eq!(u.next_block(peer(1), TunnelId(0), |_| true, 4, inflight, t).unwrap().piece, 7);
+                }
+                let at = t + ms(by_ms);
+                assert_eq!(
+                    u.next_block(peer(2), TunnelId(1), |_| true, 4, 0, at),
+                    Some(BlockKey { piece: 7, block: 0 }),
+                    "{urgency:?}, proven: {proven}"
+                );
             }
         }
-        let all = |_: u32| true;
-        for inflight in 0..4 {
-            assert_eq!(u.next_block(peer(1), TunnelId(0), all, 4, inflight, t).unwrap().piece, 7);
+    }
+    #[test]
+    fn requests_lost_all_at_once_are_given_up_at_a_bounded_rate() {
+        // All of a device's circuits go through the same few guards and can
+        // stall together. Then every outstanding request looks lost at the
+        // same moment. Given up all at once, 803 blocks in one measured
+        // run, they were asked again of peers that were just as stalled, and
+        // both copies arrived when the stall ended. At most 64 a second are
+        // given up for nothing; beyond that a repeat is paid for like any
+        // other.
+        let mut u = book(&[7], 1, Calm, 1, 200);
+        let t = Instant::now();
+        fast_peer_takes_all(&mut u, 200, t);
+        let later = t + ms(5100);
+        teach(&mut u, 2, 64 * MIB, later);
+        let mut asked = 0;
+        while ask(&mut u, 2, 1, asked, later).is_some() {
+            asked += 1;
         }
-        // Six seconds on nothing has arrived from anyone. Peer 2 is asked
-        // for what nobody has been asked for yet, not for peer 1's blocks.
-        let later = t + ms(6000);
-        assert_eq!(
-            u.next_block(peer(2), TunnelId(1), all, 4, 0, later),
-            Some(BlockKey { piece: 8, block: 0 })
-        );
-        // The stall ends: peer 2 delivers. Peer 1 has only just been given
-        // the chance to; nothing of its is late yet, let alone lost.
-        u.note_arrival(peer(2), 16384, 0, later + ms(100));
-        assert_eq!(
-            u.next_block(peer(2), TunnelId(1), all, 4, 0, later + ms(200)),
-            Some(BlockKey { piece: 8, block: 1 })
-        );
-        assert_eq!((u.stats().timed_out_blocks, u.stats().raced_blocks), (0, 0));
-        // And its speed is what it was: the stall was not its doing.
-        let speed = u.peer_speed(peer(2)).unwrap();
-        assert!(speed > 0.5 * f64::from(MIB), "{speed}");
-        // Peer 2 goes on delivering for a second and a half, and peer 1
-        // still sends nothing: that is its own silence, and it is late.
-        steady(&mut u, 2, MIB.into(), later + ms(200), later + ms(1700), 1);
-        assert_eq!(
-            u.next_block(peer(2), TunnelId(1), all, 4, 1, later + ms(1700)),
-            Some(BlockKey { piece: 7, block: 0 })
-        );
-        assert_eq!((u.stats().timed_out_blocks, u.stats().raced_blocks), (0, 1));
+        // 64 for nothing, and what the budget pays for: 16 to start with and
+        // a tenth of the 200 first requests.
+        assert_eq!((u.stats().timed_out_blocks, u.stats().raced_blocks), (64, 36));
+        // A second on, another 64.
+        let again = later + ms(1000);
+        while ask(&mut u, 2, 1, asked, again).is_some() {
+            asked += 1;
+        }
+        assert_eq!(u.stats().timed_out_blocks, 128);
+    }
+    #[test]
+    fn a_request_that_is_lost_is_not_a_copy() {
+        // Peer 1 took the block and choked us: its request is gone. Peer 2
+        // took it over and went silent. Peer 3 must not have to wait until
+        // peer 2's request is lost as well, as if two copies were on their
+        // way: one is.
+        let mut u = book(&[7], 1, Calm, 1, 1);
+        let t = Instant::now();
+        fast_peer_takes_all(&mut u, 1, t);
+        u.choked(peer(1), t);
+        teach(&mut u, 2, 64 * MIB, t);
+        teach(&mut u, 3, 64 * MIB, t);
+        let only = BlockKey { piece: 7, block: 0 };
+        assert_eq!(ask(&mut u, 2, 1, 0, t + ms(1100)), Some(only));
+        assert_eq!(u.stats().timed_out_blocks, 1);
+        assert_eq!(ask(&mut u, 3, 2, 0, t + ms(2300)), Some(only));
+        assert_eq!(u.stats().raced_blocks, 1);
     }
 }
