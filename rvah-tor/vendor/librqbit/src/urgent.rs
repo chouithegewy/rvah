@@ -15,6 +15,9 @@
 //!   the player needs last, once others have shown what they can do.
 //! * **Shared.** The first pieces (the near zone) are spread over several
 //!   tunnels, so no piece the player needs next waits on one circuit.
+//! * **Near zone first.** A stream that is starving asks for nothing past
+//!   the near zone. One that is short goes on past it only with what a peer
+//!   has to spare.
 use crate::{tunnels::TunnelId, type_aliases::PeerHandle};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -611,7 +614,8 @@ impl Urgent {
     /// In order: a request that is lost or late is asked again; then the
     /// first block nobody has been asked for; and when a stream that is
     /// short has nothing left to ask for, requests that are merely old are
-    /// raced. A stream that is short works on the near zone alone.
+    /// raced. The near zone comes first; see `take_first` for what may be
+    /// asked for past it.
     pub fn next_block(
         &mut self,
         peer: PeerHandle,
@@ -933,14 +937,24 @@ impl Urgent {
         while idx < self.cfg.pieces.len() {
             let id = self.cfg.pieces[idx];
             let near = idx < self.cfg.near;
-            // A stream that is short works on the near zone alone: what it
-            // has goes to the pieces the player needs next.
-            if !near && self.cfg.urgency != Urgency::Calm {
-                break;
+            // The near zone comes first: this loop is in playback order.
+            // Past it, a stream that is starving asks for nothing, so that
+            // every peer stays free for what the player needs next. A stream
+            // that is short goes on only with a peer that has room to spare:
+            // working on the near zone alone it could never hold more than
+            // the near zone, and would stay short for good although it had
+            // the capacity to build its read-ahead.
+            if !near {
+                match self.cfg.urgency {
+                    Urgency::Calm => {}
+                    Urgency::Short if room.quick => {}
+                    _ => break,
+                }
             }
-            // Spare work goes only to a peer that keeps room for the player.
+            // Spare work goes only to a peer that keeps room for the player,
+            // and only while the stream is calm.
             let spare = idx >= spare_from;
-            if spare && !room.quick {
+            if spare && !(room.quick && self.cfg.urgency == Urgency::Calm) {
                 break;
             }
             idx += 1;
@@ -1320,22 +1334,36 @@ mod tests {
         }
     }
     #[test]
-    fn while_short_or_starving_only_the_near_zone_is_dealt() {
+    fn a_stream_that_is_short_goes_on_past_the_near_zone_only_with_room_to_spare() {
         let t = Instant::now();
-        for (urgency, far) in [(Calm, true), (Short, false), (Starving, false)] {
+        for (urgency, far) in [(Calm, true), (Short, true), (Starving, false)] {
             let mut u = book(&[7, 8], 1, urgency, 1, 4);
             teach(&mut u, 1, 64 * MIB, t);
             for inflight in 0..4 {
                 assert_eq!(ask(&mut u, 1, 0, inflight, t).unwrap().piece, 7);
             }
-            // Everything the player needs next is asked for. Only a calm
-            // stream goes on to what lies further ahead.
+            // Everything the player needs next is asked for. A calm stream
+            // goes on to what lies further ahead. So does a short one, from
+            // a peer that has room to spare: working on the near zone alone
+            // it could never hold more than the near zone, and would stay
+            // short for good. A starving one keeps every peer free.
             assert_eq!(
                 ask(&mut u, 1, 0, 4, t).map(|b| b.piece),
                 far.then_some(8),
                 "{urgency:?}"
             );
         }
+        // Not from a peer whose queue is long: what it is asked for next
+        // must not wait behind work the player does not need yet.
+        let mut u = book(&[7, 8], 1, Short, 1, 4);
+        teach(&mut u, 1, MIB, t);
+        teach(&mut u, 2, 64 * MIB, t);
+        for inflight in 0..4 {
+            assert_eq!(ask(&mut u, 2, 1, inflight, t).unwrap().piece, 7);
+        }
+        // 110 requests are 1.7 s of peer 1's megabyte a second.
+        assert_eq!(ask(&mut u, 1, 0, 110, t), None);
+        assert_eq!(ask(&mut u, 1, 0, 50, t).map(|b| b.piece), Some(8));
     }
     /// Peer 1 (tunnel 0) takes both near pieces at `t`, delivers the first
     /// two blocks of piece 7, and is still delivering just before `at`. At
