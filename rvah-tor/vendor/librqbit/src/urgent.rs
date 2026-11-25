@@ -7,6 +7,11 @@
 //!   worth at most a few seconds of it. Fast tunnels carry the load, they are
 //!   the ones that get the earliest blocks, and a slow or dead peer never
 //!   holds more than a few.
+//! * **By distance.** Each peer's round trip is measured too: the shortest
+//!   time it has taken to answer. A peer that is asked little shows what its
+//!   round trip lets through, not what it could send, so it may always hold
+//!   twice what it delivers in one round trip, and shows more each time. And
+//!   no answer is late before it could have arrived.
 //! * **No copies up front.** A block is asked for again, on another tunnel,
 //!   only when its request is late, and only within a budget. A late block
 //!   comes before a first request: any peer of known speed that has room
@@ -29,6 +34,17 @@ const BLOCK: f64 = 16384.0;
 const QUEUE_S: f64 = 3.0;
 /// The same for near-zone blocks while starving, and for taking a repeat.
 const QUICK_QUEUE_S: f64 = 1.5;
+/// A peer may hold requests worth this many of its round trips at its own
+/// speed, when that is more than the seconds above. Asked for less than its
+/// circuit carries, a peer delivers what it is asked per round trip and no
+/// more, and that is the speed it shows: with twice that, it shows twice as
+/// much a round trip later, until it shows what it can really send.
+const FAR_QUEUE: f64 = 2.0;
+/// And it has room to spare while it holds no more than this many.
+const FAR_SPARE: f64 = 1.5;
+/// An answer may run over its peer's round trip by this share of it before
+/// the peer counts as quiet.
+const LAG_SLACK: f64 = 0.5;
 /// Blocks a peer of unknown speed may hold, to show what it can do.
 const UNKNOWN_DEPTH: usize = 2;
 /// A peer's speed is known once it has delivered something and has had
@@ -184,8 +200,12 @@ struct Attempt {
     tunnel: TunnelId,
     since: Instant,
     /// How long the answer should take: everything the peer had been asked
-    /// for at that moment, at its speed. `None` for a peer of unknown speed.
+    /// for at that moment, at its speed, and no less than its round trip.
+    /// `None` for a peer of unknown speed.
     wait: Option<Duration>,
+    /// The peer has no earlier request for this block whose answer may
+    /// still come: the time this one takes is the time the peer took.
+    fresh: bool,
 }
 /// What a look for blocks to ask again found.
 enum Scan {
@@ -250,6 +270,13 @@ struct Speed {
     /// to race, after a look that found some but none it could take.
     next_scan: Option<Instant>,
     next_race: Option<Instant>,
+    /// The shortest time it has taken to answer a request: its round trip,
+    /// with the sending of one block.
+    lag: Option<Duration>,
+    /// When a request of its was last forgotten because its piece left the
+    /// schedule. The answer may still come, and be taken for the answer to
+    /// a later request for the same block.
+    forgot_at: Option<Instant>,
 }
 impl Speed {
     fn note(&mut self, bytes: u32, still_busy: bool, now: Instant) {
@@ -275,12 +302,19 @@ impl Speed {
         self.known.then(|| self.rate(0.0))
     }
     /// The speed to plan with: a peer that has gone silent with requests
-    /// outstanding counts for less the longer it stays silent.
+    /// outstanding counts for less the longer it stays silent. Silence
+    /// within its round trip is not held against it: what it was asked last
+    /// cannot have been answered yet.
     fn current(&self, now: Instant) -> Option<f64> {
         let silent = self
             .busy_since
-            .map_or(0.0, |since| now.saturating_duration_since(since).as_secs_f64());
-        self.known.then(|| self.rate(silent))
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+            .saturating_sub(self.lag.unwrap_or_default());
+        self.known.then(|| self.rate(silent.as_secs_f64()))
+    }
+    /// Takes the time one answer took.
+    fn answered_in(&mut self, took: Duration) {
+        self.lag = Some(self.lag.map_or(took, |lag| lag.min(took)));
     }
 }
 /// What one request has come to.
@@ -488,6 +522,11 @@ impl Urgent {
     pub fn peer_speed(&self, peer: PeerHandle) -> Option<f64> {
         self.speeds.get(&peer).and_then(Speed::measured)
     }
+    /// The peer's round trip, once an answer has shown it.
+    #[cfg(test)]
+    pub fn peer_lag(&self, peer: PeerHandle) -> Option<Duration> {
+        self.speeds.get(&peer).and_then(|s| s.lag)
+    }
     /// Every block received from `peer`, asked for here or not.
     /// `inflight_after` is how many requests it still has outstanding.
     pub fn note_arrival(&mut self, peer: PeerHandle, bytes: u32, inflight_after: usize, now: Instant) {
@@ -522,6 +561,7 @@ impl Urgent {
                             at: now,
                         };
                         self.retired.insert((peer, key), gone);
+                        self.speeds.entry(peer).or_default().forgot_at = Some(now);
                         cancel.push((peer, key));
                     }
                 }
@@ -661,32 +701,43 @@ impl Urgent {
         all.is_none_or(|at| now >= at) && own.is_none_or(|at| now >= at)
     }
 
-    /// Whether some peer of known speed is delivering.
+    /// Whether some peer of known speed is delivering: it did within the
+    /// last second, or within two of its round trips.
     fn proven_at_work(&self, now: Instant) -> bool {
         self.speeds.values().any(|s| {
+            let within = PROVEN_WITHIN.max(s.lag.unwrap_or_default() * 2);
             s.known
                 && s.last_arrival
-                    .is_some_and(|last| now.saturating_duration_since(last) < PROVEN_WITHIN)
+                    .is_some_and(|last| now.saturating_duration_since(last) < within)
         })
     }
 
     /// Whether `peer` may be asked for one more block: what it already holds,
-    /// plus this one, must be something it delivers soon.
+    /// plus this one, must be something it delivers soon. Soon is a few
+    /// seconds, or twice its round trip where that is longer: see
+    /// [`FAR_QUEUE`].
     fn admit(&mut self, peer: PeerHandle, inflight: usize, now: Instant) -> Option<Room> {
         let urgency = self.cfg.urgency;
         let starving = urgency == Urgency::Starving;
         let timeout = self.cfg.block_timeout;
         let speed = self.speeds.entry(peer).or_default();
-        let wait = |queue_s: f64| Duration::from_secs_f64(queue_s.clamp(0.0, 3600.0));
+        let lag = speed.lag.unwrap_or_default();
+        let lag_s = lag.as_secs_f64();
+        // No sooner than its round trip, however short its queue.
+        let wait = |queue_s: f64| Duration::from_secs_f64(queue_s.max(lag_s).clamp(0.0, 3600.0));
         if inflight == 0 {
             // Idle time is not its fault: the clock restarts with the request.
             // Silence is. With the clock still running, nothing it was asked
             // for was answered at the end: it was all taken away. If it had
-            // gone quiet by then, its old speed says nothing about it now,
-            // and it is back on trial.
+            // gone quiet by then (its round trip over, and nothing for as
+            // long as makes a peer quiet), its old speed says nothing about
+            // it now, and it is back on trial.
             if let Some(since) = speed.busy_since.take() {
                 let silent = now.saturating_duration_since(since);
-                if speed.measured().is_some_and(|rate| silent >= urgency.quiet_limit(rate, timeout)) {
+                if speed
+                    .measured()
+                    .is_some_and(|rate| silent >= lag + urgency.quiet_limit(rate, timeout))
+                {
                     (speed.known, speed.weighted, speed.busy_s) = (false, 0.0, 0.0);
                 }
             }
@@ -704,9 +755,11 @@ impl Urgent {
             });
         };
         let queue_s = (inflight + 1) as f64 * BLOCK / bytes_per_s.max(1.0);
-        (queue_s <= QUEUE_S).then_some(Room {
-            near: !starving || queue_s <= QUICK_QUEUE_S,
-            quick: queue_s <= QUICK_QUEUE_S,
+        // Nothing is asked that would only be answered after the timeout.
+        let far = (FAR_QUEUE * lag_s).min(timeout.as_secs_f64());
+        (queue_s <= QUEUE_S.max(far)).then_some(Room {
+            near: !starving || queue_s <= QUICK_QUEUE_S.max(far),
+            quick: queue_s <= QUICK_QUEUE_S.max(FAR_SPARE * lag_s),
             wait: Some(wait(queue_s)),
         })
     }
@@ -729,23 +782,35 @@ impl Urgent {
     /// several times its usual gap between blocks, or the request has taken
     /// several times as long as it should have, although the peer still
     /// delivers.
+    ///
+    /// Silence counts from the moment an answer was due. Until a request is
+    /// as old as its peer's round trip, less the peer's usual gap between
+    /// blocks, its answer cannot be the next thing to arrive, and the
+    /// peer's silence says nothing about it.
     fn judge(&self, other: PeerHandle, attempt: &Attempt, now: Instant) -> Judged {
         let urgency = self.cfg.urgency;
         let timeout = self.cfg.block_timeout;
         let speed = self.speeds.get(&other);
         let age = now.saturating_duration_since(attempt.since);
+        let rate = speed.and_then(Speed::measured);
+        let lag = speed.and_then(|s| s.lag).unwrap_or_default();
+        let gap = rate.map_or(Duration::ZERO, |rate| {
+            Duration::from_secs_f64((BLOCK / rate.max(1.0)).min(3600.0))
+        });
+        let due_from = attempt.since + lag.saturating_sub(gap);
         let quiet_from = speed
             .and_then(|s| s.last_arrival)
-            .map_or(attempt.since, |last| last.max(attempt.since));
+            .map_or(due_from, |last| last.max(due_from));
         let silent = now.saturating_duration_since(quiet_from);
         let mut lost_at = quiet_from + timeout;
         if let Some(choked) = speed.and_then(|s| s.choked_at) {
             lost_at = lost_at.min(choked + CHOKE_GRACE);
         }
-        let quiet_limit = match speed.and_then(Speed::measured) {
+        let quiet_limit = match rate {
             Some(rate) => urgency.quiet_limit(rate, timeout),
             None => urgency.late_unknown().min(timeout),
-        };
+        }
+        .max(lag.mul_f64(LAG_SLACK));
         let behind = attempt
             .wait
             .is_some_and(|wait| age >= wait.mul_f64(urgency.late_multiple()).max(urgency.late_floor()));
@@ -878,6 +943,7 @@ impl Urgent {
         wait: Option<Duration>,
         now: Instant,
     ) -> Option<BlockKey> {
+        let timeout = self.cfg.block_timeout;
         let p = self.pieces.get_mut(&id)?;
         let b = p.blocks.get_mut(block)?;
         if lost {
@@ -890,14 +956,13 @@ impl Urgent {
                 b.raced = true;
             }
         }
-        let since = now;
-        b.attempts.insert(peer, Attempt { tunnel, since, wait });
-        p.used.insert(tunnel);
         let key = BlockKey {
             piece: id,
             block: u32::try_from(block).expect("piece block index fits the protocol"),
         };
-        self.asked(peer, key, now);
+        let (since, fresh) = (now, Self::asked(&mut self.retired, &mut self.speeds, peer, key, timeout, now));
+        b.attempts.insert(peer, Attempt { tunnel, since, wait, fresh });
+        p.used.insert(tunnel);
         Some(key)
     }
 
@@ -998,10 +1063,15 @@ impl Urgent {
         p.started.get_or_insert(now);
         p.used.insert(tunnel);
         *p.assigned.entry(tunnel).or_default() += 1;
+        let key = BlockKey {
+            piece: id,
+            block: u32::try_from(block).expect("piece block index fits the protocol"),
+        };
         let (since, wait) = (now, room.wait);
+        let fresh = Self::asked(&mut self.retired, &mut self.speeds, peer, key, timeout, now);
         p.blocks[block]
             .attempts
-            .insert(peer, Attempt { tunnel, since, wait });
+            .insert(peer, Attempt { tunnel, since, wait, fresh });
         // Repeats are a share of what the player is asked for; spare
         // work does not pay for them.
         if !spare {
@@ -1009,22 +1079,28 @@ impl Urgent {
             self.budget =
                 (self.budget + urgency.budget_share()).min(urgency.budget_cap().max(self.budget));
         }
-        let key = BlockKey {
-            piece: id,
-            block: u32::try_from(block).expect("piece block index fits the protocol"),
-        };
-        self.asked(peer, key, now);
         Some(key)
     }
 
-    /// `peer` has just been asked for `key`.
-    fn asked(&mut self, peer: PeerHandle, key: BlockKey, now: Instant) {
-        self.retired.remove(&(peer, key));
-        self.speeds
-            .entry(peer)
-            .or_default()
-            .busy_since
-            .get_or_insert(now);
+    /// `peer` is being asked for `key`: its clock starts. Returns whether
+    /// the answer will be the answer to this request for certain: the peer
+    /// has no cancelled request for the same block that may still be
+    /// answered, and none of its requests was forgotten a moment ago.
+    fn asked(
+        retired: &mut HashMap<(PeerHandle, BlockKey), Retired>,
+        speeds: &mut HashMap<PeerHandle, Speed>,
+        peer: PeerHandle,
+        key: BlockKey,
+        timeout: Duration,
+        now: Instant,
+    ) -> bool {
+        let again = retired.remove(&(peer, key)).is_some();
+        let speed = speeds.entry(peer).or_default();
+        speed.busy_since.get_or_insert(now);
+        !again
+            && speed
+                .forgot_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= timeout)
     }
 
     pub fn arrive(&mut self, peer: PeerHandle, key: BlockKey, size: u32, now: Instant) -> Arrival {
@@ -1061,8 +1137,15 @@ impl Urgent {
         let Some(b) = p.blocks.get_mut(key.block as usize) else {
             return Arrival::Unexpected;
         };
-        if b.size != size || b.attempts.remove(&peer).is_none() {
+        if b.size != size {
             return Arrival::Unexpected;
+        }
+        let Some(attempt) = b.attempts.remove(&peer) else {
+            return Arrival::Unexpected;
+        };
+        if attempt.fresh {
+            let took = now.saturating_duration_since(attempt.since);
+            self.speeds.entry(peer).or_default().answered_in(took);
         }
         Arrival::Keep(self.won(peer, key, now))
     }
@@ -2115,5 +2198,175 @@ mod tests {
         assert_eq!(u.stats().timed_out_blocks, 1);
         assert_eq!(ask(&mut u, 3, 2, 0, t + ms(2300)), Some(only));
         assert_eq!(u.stats().raced_blocks, 1);
+    }
+
+    /// A peer some way off: what it is asked arrives `lag` after it has
+    /// sent it, and it sends one block every `per_block` at most.
+    struct Far {
+        p: u16,
+        tunnel: u32,
+        lag: Duration,
+        per_block: Duration,
+        /// Asked and not yet answered, with the moment each answer arrives.
+        pending: std::collections::VecDeque<(BlockKey, Instant)>,
+        /// When it will have sent everything it has been asked for.
+        sent: Instant,
+    }
+    impl Far {
+        fn new(p: u16, tunnel: u32, lag: Duration, bytes_per_s: u64, now: Instant) -> Far {
+            Far {
+                p,
+                tunnel,
+                lag,
+                per_block: Duration::from_micros(16384 * 1_000_000 / bytes_per_s),
+                pending: Default::default(),
+                sent: now,
+            }
+        }
+        /// Asks for everything the scheduler gives it at `now`.
+        fn ask_all(&mut self, u: &mut Urgent, now: Instant) -> usize {
+            let mut asked = 0;
+            while let Some(key) = ask(u, self.p, self.tunnel, self.pending.len(), now) {
+                self.sent = self.sent.max(now) + self.per_block;
+                self.pending.push_back((key, self.sent + self.lag));
+                asked += 1;
+            }
+            asked
+        }
+        /// Takes every answer that arrives up to `until`, asking again after
+        /// each. Returns how many blocks it asked for.
+        fn run(&mut self, u: &mut Urgent, until: Instant) -> usize {
+            let mut asked = 0;
+            while let Some(&(key, at)) = self.pending.front() {
+                if at > until {
+                    break;
+                }
+                self.pending.pop_front();
+                u.note_arrival(peer(self.p), 16384, self.pending.len(), at);
+                assert!(matches!(u.arrive(peer(self.p), key, 16384, at), Arrival::Keep(_)));
+                asked += self.ask_all(u, at);
+            }
+            asked
+        }
+    }
+    fn pieces(n: u32) -> Vec<u32> {
+        (0..n).collect()
+    }
+    #[test]
+    fn a_peer_far_away_is_asked_for_more_with_every_round_trip() {
+        // Starving, and the only peer is a second and a half away with
+        // capacity to spare. Asked two blocks, it shows two blocks per round
+        // trip: that is how far it is, not how slow.
+        let mut u = book(&pieces(16), 16, Starving, 1, 64);
+        let t = Instant::now();
+        let mut far = Far::new(1, 0, ms(1500), 64 << 20, t);
+        let mut asked = vec![far.ask_all(&mut u, t)];
+        for round in 1..=3 {
+            asked.push(far.run(&mut u, t + ms(1500 * round + 100)));
+        }
+        assert_eq!(asked[0], 2);
+        assert!(asked[1] >= 4 && asked[2] >= 8 && asked[3] >= 16, "{asked:?}");
+    }
+    #[test]
+    fn a_peer_far_away_that_cannot_keep_up_holds_twice_its_round_trip() {
+        // The same distance, and 256 KiB/s at most: 16 blocks a second. Its
+        // round trip, as an answer shows it, is 1.5 s and the sending of one
+        // block; twice that at its speed is 50 blocks.
+        let mut u = book(&pieces(16), 16, Starving, 1, 64);
+        let t = Instant::now();
+        let mut far = Far::new(1, 0, ms(1500), 256 << 10, t);
+        far.ask_all(&mut u, t);
+        let mut most = 0;
+        for step in 1..=300 {
+            far.run(&mut u, t + ms(100 * step));
+            most = most.max(far.pending.len());
+        }
+        assert!((44..=50).contains(&most), "{most}");
+    }
+    #[test]
+    fn a_slow_peer_nearby_holds_no_more_than_a_peer_of_unknown_speed() {
+        // 16 KiB/s, a tenth of a second away: every answer takes a second
+        // because the block takes that long to send. That is not distance.
+        let mut u = book(&pieces(4), 4, Starving, 1, 64);
+        let t = Instant::now();
+        let mut slow = Far::new(1, 0, ms(100), 16384, t);
+        slow.ask_all(&mut u, t);
+        let mut most = 0;
+        for step in 1..=200 {
+            slow.run(&mut u, t + ms(100 * step));
+            most = most.max(slow.pending.len());
+        }
+        assert_eq!(most, 2);
+    }
+    /// Peer 1 on tunnel 0, a second and a half away, has answered two blocks
+    /// of piece 7 and has just been asked for its other two. Returns the
+    /// moment of that.
+    fn far_peer_holds_the_rest_of_the_first_piece(u: &mut Urgent) -> Instant {
+        let t = Instant::now();
+        let (a, b) = (ask(u, 1, 0, 0, t).unwrap(), ask(u, 1, 0, 1, t).unwrap());
+        let at = t + ms(1500);
+        u.note_arrival(peer(1), 16384, 1, at);
+        assert!(matches!(u.arrive(peer(1), a, 16384, at), Arrival::Keep(_)));
+        u.note_arrival(peer(1), 16384, 0, at);
+        assert!(matches!(u.arrive(peer(1), b, 16384, at), Arrival::Keep(_)));
+        assert_eq!(u.peer_lag(peer(1)), Some(ms(1500)));
+        assert_eq!(ask(u, 1, 0, 0, at), Some(BlockKey { piece: 7, block: 2 }));
+        assert_eq!(ask(u, 1, 0, 1, at), Some(BlockKey { piece: 7, block: 3 }));
+        at
+    }
+    #[test]
+    fn an_answer_is_not_late_before_it_could_have_arrived() {
+        let mut u = book(&[7, 8], 2, Starving, 1, 4);
+        let asked = far_peer_holds_the_rest_of_the_first_piece(&mut u);
+        // Peer 2, proven and with room, on another tunnel. 1.2 s on, peer 1
+        // has been silent for longer than its usual gap between blocks, and
+        // its answer cannot be here yet: no copy, a first request.
+        teach(&mut u, 2, MIB, asked);
+        assert_eq!(
+            ask(&mut u, 2, 1, 0, asked + ms(1200)),
+            Some(BlockKey { piece: 8, block: 0 })
+        );
+        assert_eq!(u.stats().raced_blocks, 0);
+        u.note_arrival(peer(2), 16384, 0, asked + ms(1250));
+        u.arrive(peer(2), BlockKey { piece: 8, block: 0 }, 16384, asked + ms(1250));
+        // A second and more past the round trip, with nothing from peer 1.
+        assert_eq!(
+            ask(&mut u, 2, 1, 0, asked + ms(2700)),
+            Some(BlockKey { piece: 7, block: 2 })
+        );
+        assert_eq!(u.stats().raced_blocks, 1);
+    }
+    #[test]
+    fn a_peer_whose_requests_were_taken_away_within_its_round_trip_keeps_its_speed() {
+        let mut u = book(&[7, 8, 9], 3, Starving, 1, 4);
+        let asked = far_peer_holds_the_rest_of_the_first_piece(&mut u);
+        // The window moves on 1.2 s later: nothing is asked of it any more,
+        // and nothing it was asked could have been answered yet.
+        u.retain(|p| p != 7, asked + ms(1200));
+        assert_eq!(
+            ask(&mut u, 1, 0, 0, asked + ms(1200)),
+            Some(BlockKey { piece: 8, block: 0 })
+        );
+        assert!(u.peer_speed(peer(1)).is_some());
+        // Its next request is taken away too. Silent for its round trip and
+        // long after, with nothing to show, it is back on trial.
+        u.retain(|p| p != 8, asked + ms(1300));
+        ask(&mut u, 1, 0, 0, asked + ms(6000));
+        assert!(u.peer_speed(peer(1)).is_none());
+    }
+    #[test]
+    fn a_round_trip_is_not_learned_from_the_answer_to_an_earlier_request() {
+        let mut u = book(&[7], 1, Calm, 1, 4);
+        let t = Instant::now();
+        let first = ask(&mut u, 1, 0, 0, t).unwrap();
+        // The piece leaves the schedule and comes back; the peer is asked
+        // for the same block again, and the answer to the first request
+        // arrives a moment later.
+        u.replace(cfg(&[], 0, Calm, 1), BTreeMap::new(), t + ms(900));
+        u.replace(cfg(&[7], 1, Calm, 1), [(7, vec![16384; 4])].into(), t + ms(950));
+        assert_eq!(ask(&mut u, 1, 0, 1, t + ms(1000)), Some(first));
+        u.note_arrival(peer(1), 16384, 0, t + ms(1010));
+        assert!(matches!(u.arrive(peer(1), first, 16384, t + ms(1010)), Arrival::Keep(_)));
+        assert_eq!(u.peer_lag(peer(1)), None);
     }
 }
