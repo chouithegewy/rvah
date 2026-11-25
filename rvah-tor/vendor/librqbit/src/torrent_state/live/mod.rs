@@ -2071,6 +2071,7 @@ impl PeerHandler {
                 {
                     return Ok(());
                 }
+                self.state.shared.urgent.lock().record_unscheduled();
             }
         }
     }

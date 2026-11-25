@@ -184,6 +184,10 @@ pub struct UrgentStats {
     /// the piece came into the schedule. It stays at 0 when the window and
     /// the schedule are set together.
     pub taken_back_requests: u64,
+    /// Requests sent for a piece that is not in the schedule: the engine
+    /// fetches such a piece whole, and one peer may take it over from
+    /// another. It stays at 0 when everything in the window is scheduled.
+    pub unscheduled_requests: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BlockKey {
@@ -487,6 +491,9 @@ impl Urgent {
     }
     pub(crate) fn record_taken_back(&mut self, requests: usize) {
         self.stats.taken_back_requests = self.stats.taken_back_requests.saturating_add(requests as u64);
+    }
+    pub(crate) fn record_unscheduled(&mut self) {
+        self.stats.unscheduled_requests = self.stats.unscheduled_requests.saturating_add(1);
     }
     pub(crate) fn record_cancelled_bytes(&mut self, bytes: u32) {
         self.stats.cancelled_bytes = self.stats.cancelled_bytes.saturating_add(u64::from(bytes));
