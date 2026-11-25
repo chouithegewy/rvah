@@ -192,6 +192,18 @@ pub struct StreamStatus {
     /// `calm`, `short` or `starving`: how close the player is to running dry.
     #[serde(default)]
     pub urgency: String,
+    /// Bytes handed to the cache, when one is attached.
+    #[serde(default)]
+    pub cache_handed_off_bytes: u64,
+    /// Pieces that were deleted before the cache got them.
+    #[serde(default)]
+    pub cache_missed_pieces: u64,
+    /// Of the bytes handed off, those fetched for the cache alone.
+    #[serde(default)]
+    pub cache_fill_bytes: u64,
+    /// Room taken by pieces fetched for the cache and not yet handed off.
+    #[serde(default)]
+    pub cache_staged_bytes: u64,
     pub dead_reason: Option<DeadReason>,
 }
 
@@ -232,6 +244,10 @@ mod tests {
             read_ahead_s: 0.0,
             player_lead_s: 0.0,
             urgency: "calm".into(),
+            cache_handed_off_bytes: 0,
+            cache_missed_pieces: 0,
+            cache_fill_bytes: 0,
+            cache_staged_bytes: 0,
             dead_reason: None,
         }
     }
@@ -265,6 +281,10 @@ mod tests {
             "read_ahead_s": 0.0,
             "player_lead_s": 0.0,
             "urgency": "calm",
+            "cache_handed_off_bytes": 0,
+            "cache_missed_pieces": 0,
+            "cache_fill_bytes": 0,
+            "cache_staged_bytes": 0,
             "dead_reason": null
         });
         let st = status();

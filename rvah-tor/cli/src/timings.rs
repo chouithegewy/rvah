@@ -97,6 +97,10 @@ mod tests {
             read_ahead_s: 0.0,
             player_lead_s: 0.0,
             urgency: "calm".into(),
+            cache_handed_off_bytes: 0,
+            cache_missed_pieces: 0,
+            cache_fill_bytes: 0,
+            cache_staged_bytes: 0,
             dead_reason: None,
         }
     }

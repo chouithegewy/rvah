@@ -29,6 +29,7 @@ use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::api::{DeadReason, PrepareError, PrepareRequest, Stage, State, StreamId, StreamStatus};
 use crate::cache::Cache;
+use crate::cache_duty::{CacheSink, Duty, Fill};
 use crate::peer_book::{InfoHash, PeerBook};
 use crate::pick::pick_file;
 use crate::reader::{Playback, Reader};
@@ -71,6 +72,16 @@ const NEEDED_S: f32 = 10.0;
 /// grows when delivery proves bursty (see `adapt::ReadAhead`).
 const READ_AHEAD_S: f32 = 30.0;
 
+/// The most a device with four cores or fewer fetches for the cache alone.
+const FILL_CAP_SMALL_BPS: u64 = 4_000_000;
+
+/// How long a stream must have been calm, full and read from before
+/// anything is fetched for the cache.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// A hand-off the cache has not answered in this long has failed.
+const HAND_OFF_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The bitrate assumed when the runtime is not known: 8 Mbit/s.
 const DEFAULT_BITRATE_BPS: u64 = 8_000_000;
 
@@ -112,6 +123,10 @@ pub struct Engine {
     /// Peer addresses added to every stream prepared from now on; empty
     /// outside the leak audit.
     extra_peers: Mutex<Vec<std::net::SocketAddr>>,
+    /// The person's own cache, for streams prepared from now on.
+    cache_sink: Mutex<Option<Arc<dyn CacheSink>>>,
+    /// The most that is fetched for the cache alone, in bits a second.
+    fill_cap_bps: Mutex<Option<u64>>,
     /// Mixed into stream ids so that they do not reveal the info hash.
     salt: [u8; 16],
     streams: Mutex<HashMap<StreamId, Arc<Stream>>>,
@@ -185,6 +200,25 @@ struct Stream {
     was_ready: std::sync::atomic::AtomicBool,
     /// The player's typical reading rate in bit/s, once one was measured.
     measured_bps: std::sync::atomic::AtomicU64,
+    /// Cache duty for this stream, when a cache is attached.
+    duty: Option<Arc<DutyShared>>,
+}
+
+/// One stream's cache duty: the cache, and what has been decided for it.
+struct DutyShared {
+    sink: Arc<dyn CacheSink>,
+    state: Mutex<Duty>,
+    rate_cap_bps: Option<u64>,
+    /// Since when the stream has been calm, full and read from.
+    settled_since: Mutex<Option<Instant>>,
+}
+
+/// A task that ends with its owner.
+struct AbortOnDrop(JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Clone)]
@@ -266,6 +300,13 @@ impl Engine {
             clearing: std::sync::atomic::AtomicBool::new(false),
             pool_start: AtomicU32::new(0),
             extra_peers: Mutex::default(),
+            cache_sink: Mutex::default(),
+            // Fetching for the cache costs a small device about one core per
+            // 10 Mbit/s; it is held to under half a core there.
+            fill_cap_bps: Mutex::new(
+                (std::thread::available_parallelism().map_or(4, usize::from) <= 4)
+                    .then_some(FILL_CAP_SMALL_BPS),
+            ),
             salt,
             streams: Mutex::default(),
             cleanups: Mutex::default(),
@@ -359,6 +400,14 @@ impl Engine {
             read_ahead: Mutex::default(),
             was_ready: std::sync::atomic::AtomicBool::new(false),
             measured_bps: std::sync::atomic::AtomicU64::new(0),
+            duty: lock(&self.cache_sink).clone().map(|sink| {
+                Arc::new(DutyShared {
+                    sink,
+                    state: Mutex::new(Duty::new()),
+                    rate_cap_bps: *lock(&self.fill_cap_bps),
+                    settled_since: Mutex::new(None),
+                })
+            }),
         });
         streams.insert(id.clone(), stream.clone());
         self.peers.watch(info_hash);
@@ -415,6 +464,10 @@ impl Engine {
             read_ahead_s: 0.0,
             player_lead_s: 0.0,
             urgency: "calm".into(),
+            cache_handed_off_bytes: 0,
+            cache_missed_pieces: 0,
+            cache_fill_bytes: 0,
+            cache_staged_bytes: 0,
             dead_reason: None,
         };
 
@@ -459,6 +512,15 @@ impl Engine {
                 status.repeated_blocks = waste.raced_blocks;
                 status.timed_out_blocks = waste.timed_out_blocks;
                 status.read_ahead_s = f32::from_bits(stream.read_ahead_s.load(Ordering::Relaxed));
+                if let Some(duty) = &stream.duty {
+                    let duty = lock(&duty.state);
+                    let done = duty.stats();
+                    status.cache_handed_off_bytes = done.handed_off_bytes;
+                    status.cache_missed_pieces = done.missed_pieces;
+                    status.cache_fill_bytes = done.fill_bytes;
+                    status.cache_staged_bytes =
+                        duty.staged().len() as u64 * u64::from(chosen.layout.piece_len);
+                }
                 status.player_lead_s = lock(&stream.playback.lead).seconds(Instant::now());
                 // Everything from the read position to the end is held:
                 // nothing is left to run dry of.
@@ -591,6 +653,19 @@ impl Engine {
     }
     pub fn set_budget(&self, bytes: Option<u64>) {
         self.cache.set(bytes);
+    }
+    /// Attaches the person's own cache, for streams prepared from now on,
+    /// or detaches it. With a cache, every verified piece is handed to it
+    /// before it is deleted, and capacity playback leaves over fetches what
+    /// the session will not play. The app's requests cannot set it.
+    pub fn set_cache_sink(&self, sink: Option<Arc<dyn CacheSink>>) {
+        *lock(&self.cache_sink) = sink;
+    }
+    /// The most that is fetched for the cache alone, in bits a second, for
+    /// streams prepared from now on; `None` for no cap. The default is
+    /// 4 Mbit/s on a device with four cores or fewer and no cap elsewhere.
+    pub fn set_cache_fill_limit(&self, bits_per_s: Option<u64>) {
+        *lock(&self.fill_cap_bps) = bits_per_s;
     }
     /// Extra peer addresses for streams prepared from now on. They are
     /// dialled through the transport like any address a tracker names. The
@@ -917,6 +992,32 @@ impl StreamTask {
             bitrate_bps: bitrate_bps(file_bytes, self.stream.runtime_s),
             layout,
         };
+        if let Some(duty) = &self.stream.duty {
+            let told = chosen
+                .handle
+                .with_metadata(|metadata| crate::cache_duty::Torrent {
+                    info_hash: self.stream.info_hash,
+                    info: metadata.info_bytes.clone(),
+                    piece_len: chosen.layout.piece_len,
+                    total_pieces: chosen.layout.total_pieces,
+                    files: metadata
+                        .file_infos
+                        .iter()
+                        .map(|file| crate::cache_duty::TorrentFile {
+                            name: file.relative_filename.to_string_lossy().into_owned(),
+                            offset: file.offset_in_torrent,
+                            len: file.len,
+                        })
+                        .collect(),
+                    playing: file_id,
+                });
+            if let Ok(torrent) = told {
+                // The cache may read its folder or ask its server: off the
+                // async threads.
+                let sink = duty.sink.clone();
+                let _ = tokio::task::spawn_blocking(move || sink.started(&torrent)).await;
+            }
+        }
         // Known from here on, so that the first reads are counted in seconds
         // of this film and not of a film of unknown bitrate.
         self.stream
@@ -950,8 +1051,18 @@ impl StreamTask {
             0,
             chosen.bitrate_bps,
             false,
+            false,
         );
         let mut history: HashMap<u32, VecDeque<(Instant, u64)>> = HashMap::new();
+        // Hands verified pieces to the cache for as long as the stream lives.
+        let _hand_off = self.stream.duty.clone().map(|duty| {
+            AbortOnDrop(tokio::spawn(hand_off(
+                duty,
+                chosen.handle.clone(),
+                self.stream.info_hash,
+                chosen.layout.total_pieces,
+            )))
+        });
         loop {
             ticker.tick().await;
             if !self.stream.playback.reading.load(Ordering::SeqCst)
@@ -1038,6 +1149,8 @@ impl StreamTask {
             // position, and what it already took beyond real time.
             let player = buffered + lock(&self.stream.playback.lead).seconds(Instant::now());
             let ready = buffered >= NEEDED_S || buffered >= remaining;
+            let spare_work =
+                self.plan_cache_duty(&chosen, position, buffered, player, target, cap, rate);
             let actions = pool.tick(
                 now,
                 &samples,
@@ -1047,6 +1160,7 @@ impl StreamTask {
                 arrival_bps,
                 rate,
                 ready,
+                spare_work,
             );
             for action in actions {
                 match action {
@@ -1084,6 +1198,73 @@ impl StreamTask {
             }
             self.stream.ejected.store(pool.ejected(), Ordering::Relaxed);
         }
+    }
+
+    /// Decides what is fetched for the cache from now on, and says whether
+    /// there is such work. The window takes it up at its next refresh.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_cache_duty(
+        &self,
+        chosen: &Chosen,
+        position: u64,
+        buffered: f32,
+        player: f32,
+        target: f32,
+        cap: u64,
+        rate: u64,
+    ) -> bool {
+        let Some(duty) = &self.stream.duty else {
+            return false;
+        };
+        let now = Instant::now();
+        // Playback first: the stream is calm, its read-ahead is full, a
+        // reader is open, and it has been so for a while.
+        let settled = {
+            let mut since = lock(&duty.settled_since);
+            if window::urgency_for(player) == librqbit::Urgency::Calm
+                && buffered >= target * 0.9
+                && self.stream.playback.active.load(Ordering::SeqCst)
+            {
+                now.duration_since(*since.get_or_insert(now)) >= SETTLE
+            } else {
+                *since = None;
+                false
+            }
+        };
+        let layout = &chosen.layout;
+        let wanted_s = lock(&self.stream.read_ahead).target_s();
+        let Some(plan) = window::plan(layout, position, rate, wanted_s, cap) else {
+            return false;
+        };
+        let held: HashSet<u32> = chosen
+            .handle
+            .have_pieces_in(0..layout.total_pieces)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        // What playback itself holds or may fetch, and so what the budget
+        // has left over.
+        let staged: HashSet<u32> = lock(&duty.state).staged().iter().copied().collect();
+        let mut playback: HashSet<u32> = held.difference(&staged).copied().collect();
+        for range in &plan.window {
+            playback.extend(range.clone());
+        }
+        let room = cap
+            .saturating_sub(16 * MIB)
+            .saturating_sub(playback.len() as u64 * u64::from(layout.piece_len));
+        let wanted = duty.sink.wanted(self.stream.info_hash);
+        let staged = lock(&duty.state).plan_fill(Fill {
+            now,
+            allowed: settled,
+            wanted: &wanted,
+            held: &held,
+            playback: &plan.window,
+            will_play: layout.pieces(position, layout.file_len),
+            piece_len: layout.piece_len,
+            room,
+            rate_cap_bps: duty.rate_cap_bps,
+        });
+        !staged.is_empty()
     }
 
     /// Reports the stream dead, then removes its torrent and files. Dead
@@ -1172,22 +1353,55 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
     stream
         .low_storage
         .store(plan.low_storage || cap < 256 * MIB, Ordering::Relaxed);
+    // Pieces staged for the cache join the window, unless playback has moved
+    // onto them since they were chosen.
+    let will_play = chosen.layout.pieces(pos, chosen.layout.file_len);
+    let mut staged: Vec<u32> = stream
+        .duty
+        .as_ref()
+        .map(|duty| lock(&duty.state).staged().to_vec())
+        .unwrap_or_default();
+    staged.retain(|p| !will_play.contains(p) && !plan.window.iter().any(|r| r.contains(p)));
+    if apply_window(stream, chosen, &plan, &staged, pos, cap)? {
+        return Ok(());
+    }
+    // With the staged pieces the reservation does not fit: cache duty gives
+    // way, and the stream goes on with what playback needs.
+    anyhow::ensure!(
+        !staged.is_empty() && apply_window(stream, chosen, &plan, &[], pos, cap)?,
+        "cache reservation exceeds budget"
+    );
+    Ok(())
+}
+
+/// Applies the playback plan with these pieces staged for the cache: the
+/// window, what is deleted, and the schedule. `false` when the reservation
+/// would exceed the budget; nothing new is permitted then.
+fn apply_window(
+    stream: &Stream,
+    chosen: &Chosen,
+    plan: &window::Plan,
+    staged: &[u32],
+    pos: u64,
+    cap: u64,
+) -> anyhow::Result<bool> {
+    let window = window::with_pieces(&plan.window, staged);
     // Close the old request set first, cancelling out-of-window work. The
     // engine drops those partial pieces before admitting new reservations.
     let previous = lock(&stream.applied).clone();
     if previous
         .as_ref()
-        .is_some_and(|(w, k, c)| *w == plan.window && *k == plan.keep_from_piece && *c == cap)
+        .is_some_and(|(w, k, c)| *w == window && *k == plan.keep_from_piece && *c == cap)
     {
         chosen
             .handle
-            .set_urgent(schedule(stream, chosen, &plan, pos))?;
-        return Ok(());
+            .set_urgent(schedule(stream, chosen, plan, staged, pos))?;
+        return Ok(true);
     }
     let mut narrowed = Vec::new();
     if let Some((old, _, _)) = &previous {
         for a in old {
-            for b in &plan.window {
+            for b in &window {
                 let start = a.start.max(b.start);
                 let end = a.end.min(b.end);
                 if start < end {
@@ -1202,17 +1416,24 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .handle
         .have_pieces_in(0..chosen.layout.total_pieces)
         .unwrap_or_default();
+    // Kept: the pinned head and tail, what lies behind the read position for
+    // rewinding, the window, and what is staged for the cache until the
+    // cache has it.
     let forget: Vec<_> = retained
         .iter()
         .copied()
         .filter(|p| {
             !pins.iter().any(|r| r.contains(p))
+                && !staged.contains(p)
                 && (*p < plan.keep_from_piece
-                    || !plan.window.iter().any(|r| r.contains(p))
+                    || !window.iter().any(|r| r.contains(p))
                         && *p >= chosen.layout.pieces(pos, pos.saturating_add(1)).start)
         })
         .collect();
     chosen.handle.forget_pieces(&forget)?;
+    if let Some(duty) = &stream.duty {
+        lock(&duty.state).forgotten(&forget);
+    }
     // Charge every held or permitted piece once, including missing pieces in
     // flight. The additional reserve covers work finishing during cancellation.
     let held = chosen
@@ -1220,20 +1441,63 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .have_pieces_in(0..chosen.layout.total_pieces)
         .unwrap_or_default();
     let mut reserved: HashSet<u32> = held.into_iter().collect();
-    for range in &plan.window {
+    for range in &window {
         reserved.extend(range.clone());
     }
     let bytes = (reserved.len() as u64).saturating_mul(u64::from(chosen.layout.piece_len));
-    anyhow::ensure!(
-        bytes.saturating_add(16 * MIB) <= cap,
-        "cache reservation exceeds budget"
-    );
-    chosen.handle.set_piece_window(&plan.window)?;
+    if bytes.saturating_add(16 * MIB) > cap {
+        return Ok(false);
+    }
+    chosen.handle.set_piece_window(&window)?;
     chosen
         .handle
-        .set_urgent(schedule(stream, chosen, &plan, pos))?;
-    *lock(&stream.applied) = Some((plan.window, plan.keep_from_piece, cap));
-    Ok(())
+        .set_urgent(schedule(stream, chosen, plan, staged, pos))?;
+    *lock(&stream.applied) = Some((window, plan.keep_from_piece, cap));
+    Ok(true)
+}
+
+/// Hands verified pieces to the cache, at most two at a time: those fetched
+/// for it first, then the lowest held, which is the next to be deleted. A
+/// piece is read back and checked on a blocking thread, then given to the
+/// cache; a piece deleted in the meantime is counted as missed. It never
+/// keeps a piece from being deleted.
+async fn hand_off(
+    duty: Arc<DutyShared>,
+    handle: Arc<ManagedTorrent>,
+    info_hash: InfoHash,
+    total_pieces: u32,
+) {
+    let mut in_hand = tokio::task::JoinSet::new();
+    let mut again = tokio::time::interval(Duration::from_millis(200));
+    again.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = again.tick() => {}
+            Some(_) = in_hand.join_next() => {}
+        }
+        let held = handle.have_pieces_in(0..total_pieces).unwrap_or_default();
+        let next = lock(&duty.state).next_hand_offs(&held, Instant::now());
+        for piece in next {
+            let (duty, handle) = (duty.clone(), handle.clone());
+            in_hand.spawn(async move {
+                if duty.sink.has(info_hash, piece) {
+                    lock(&duty.state).cache_has(piece);
+                    return;
+                }
+                let read = tokio::task::spawn_blocking(move || handle.read_piece(piece)).await;
+                let Ok(Ok(data)) = read else {
+                    lock(&duty.state).hand_off_dropped(piece);
+                    return;
+                };
+                let bytes = data.len() as u64;
+                let put = duty.sink.put(info_hash, piece, data.into());
+                match tokio::time::timeout(HAND_OFF_TIMEOUT, put).await {
+                    Ok(Ok(())) => lock(&duty.state).handed_off(piece, bytes),
+                    _ => lock(&duty.state).hand_off_failed(piece, Instant::now()),
+                }
+            });
+        }
+    }
 }
 
 /// What the player has in hand, in seconds: what is ready behind its read
@@ -1245,17 +1509,21 @@ fn player_buffer_s(stream: &Stream, chosen: &Chosen, pos: u64) -> f32 {
 
 /// What the engine's block scheduler is asked to fetch for this plan: the
 /// whole read-ahead in playback order, its first ten seconds as the near
-/// zone, and how short the player is.
+/// zone, how short the player is, and after it the pieces staged for the
+/// cache as spare work.
 fn schedule(
     stream: &Stream,
     chosen: &Chosen,
     plan: &window::Plan,
+    staged: &[u32],
     pos: u64,
 ) -> librqbit::UrgentConfig {
+    let mut pieces = plan.urgent.clone();
+    pieces.extend_from_slice(staged);
     librqbit::UrgentConfig {
-        pieces: plan.urgent.clone(),
+        pieces,
         near: plan.near,
-        spare: 0,
+        spare: staged.len(),
         urgency: window::urgency_for(player_buffer_s(stream, chosen, pos)),
         min_tunnels: 4,
         block_timeout: Duration::from_secs(5),

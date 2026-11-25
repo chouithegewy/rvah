@@ -50,7 +50,9 @@ struct Known {
 impl Known {
     fn piece_bytes(&self, piece: u32) -> u64 {
         let start = u64::from(piece) * u64::from(self.piece_len);
-        self.len.saturating_sub(start).min(u64::from(self.piece_len))
+        self.len
+            .saturating_sub(start)
+            .min(u64::from(self.piece_len))
     }
     /// The pieces of `range` that are not held, as ranges.
     fn missing(&self, range: Range<u32>) -> Vec<Range<u32>> {
@@ -116,7 +118,10 @@ impl Inner {
             held: HashSet::new(),
         };
         for entry in std::fs::read_dir(&pieces_dir)?.flatten() {
-            let Some(piece) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok())
+            let Some(piece) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
             else {
                 continue;
             };
@@ -177,7 +182,10 @@ impl CacheSink for DirSink {
                 let known = torrents
                     .get(&info_hash)
                     .ok_or_else(|| anyhow::anyhow!("the cache was not told of this torrent"))?;
-                anyhow::ensure!(piece < known.total_pieces, "the piece is not in the torrent");
+                anyhow::ensure!(
+                    piece < known.total_pieces,
+                    "the piece is not in the torrent"
+                );
                 anyhow::ensure!(
                     data.len() as u64 == known.piece_bytes(piece),
                     "the piece has the wrong length"
@@ -233,7 +241,9 @@ mod tests {
         let sink = DirSink::new(dir.path().into(), Want::Nothing).unwrap();
         sink.started(&torrent());
         assert!(!sink.has(HASH, 5));
-        sink.put(HASH, 5, Bytes::from_static(b"wxyz")).await.unwrap();
+        sink.put(HASH, 5, Bytes::from_static(b"wxyz"))
+            .await
+            .unwrap();
         assert!(sink.has(HASH, 5));
         let folder = folder(dir.path());
         assert_eq!(std::fs::read(folder.join("pieces/5")).unwrap(), b"wxyz");
@@ -249,10 +259,18 @@ mod tests {
     async fn a_piece_of_the_wrong_length_or_of_an_unknown_torrent_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let sink = DirSink::new(dir.path().into(), Want::Nothing).unwrap();
-        assert!(sink.put(HASH, 5, Bytes::from_static(b"wxyz")).await.is_err());
+        assert!(
+            sink.put(HASH, 5, Bytes::from_static(b"wxyz"))
+                .await
+                .is_err()
+        );
         sink.started(&torrent());
         assert!(sink.put(HASH, 5, Bytes::from_static(b"wxy")).await.is_err());
-        assert!(sink.put(HASH, 10, Bytes::from_static(b"wxyz")).await.is_err());
+        assert!(
+            sink.put(HASH, 10, Bytes::from_static(b"wxyz"))
+                .await
+                .is_err()
+        );
         // The last piece is the short one.
         sink.put(HASH, 9, Bytes::from_static(b"wx")).await.unwrap();
         assert!(!sink.has(HASH, 5) && sink.has(HASH, 9));
@@ -262,7 +280,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = DirSink::new(dir.path().into(), Want::Nothing).unwrap();
         first.started(&torrent());
-        first.put(HASH, 5, Bytes::from_static(b"wxyz")).await.unwrap();
+        first
+            .put(HASH, 5, Bytes::from_static(b"wxyz"))
+            .await
+            .unwrap();
         // A half-written piece, and one cut short: neither is held.
         let pieces = folder(dir.path()).join("pieces");
         std::fs::write(pieces.join("6.part"), b"wxyz").unwrap();

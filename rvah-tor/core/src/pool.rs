@@ -113,6 +113,7 @@ impl Pool {
         arrival_bps: u64,
         bitrate_bps: u64,
         ready: bool,
+        spare_work: bool,
     ) -> Vec<Action> {
         let Some(start) = self.start else {
             self.start = Some(now);
@@ -196,7 +197,8 @@ impl Pool {
         // Tunnels are compared only while the stream wants more than it
         // gets. With a full read-ahead the scheduler hands the little there
         // is to the fastest peers: a tunnel that got nothing was not asked.
-        let wanting = buffered_s < read_ahead_target_s * 0.9;
+        // Tunnels fetching for the cache are all being offered work too.
+        let wanting = spare_work || buffered_s < read_ahead_target_s * 0.9;
         for s in tunnels {
             let r = self.rated.get_mut(&s.id).expect("rated above");
             if now.duration_since(r.last_window) < Duration::from_secs(10) {
@@ -248,8 +250,11 @@ impl Pool {
         }
         if buffered_s >= read_ahead_target_s {
             let since = self.full_since.get_or_insert(now);
+            // Tunnels playback does not need stay while they have work to
+            // do for the cache.
             if now.duration_since(*since) >= Duration::from_secs(60)
                 && tunnels.len() > self.cfg.min_active as usize
+                && !spare_work
             {
                 let mut sorted = tunnels.to_vec();
                 sorted.sort_by_key(|s| s.bytes_10s);
@@ -346,6 +351,7 @@ mod tests {
             rate,
             1_000_000,
             ready,
+            false,
         )
     }
     #[test]
@@ -378,7 +384,7 @@ mod tests {
         for t in 1..40 {
             let at = b + Duration::from_secs(t);
             assert!(
-                p.tick(at, &s, 2., 40., 30., 1_000_000, 1_000_000, true)
+                p.tick(at, &s, 2., 40., 30., 1_000_000, 1_000_000, true, false)
                     .is_empty()
             );
         }
@@ -498,6 +504,34 @@ mod tests {
         assert!(tick(&mut p, b, 60, &s, 30., 2_000_000, true).is_empty());
         assert_eq!(
             tick(&mut p, b, 61, &s, 30., 2_000_000, true),
+            vec![Action::Eject(vec![0, 1, 2, 3])]
+        );
+    }
+    #[test]
+    fn spare_work_keeps_the_pool_from_shrinking() {
+        let b = Instant::now();
+        let mut p = Pool::new(cfg(8, 8));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        let s = samples(8, 30., 100);
+        // The read-ahead is full, but the tunnels are fetching for the cache.
+        for t in 1..200 {
+            let at = b + Duration::from_secs(t);
+            let actions = p.tick(at, &s, 30., 30., 30., 2_000_000, 1_000_000, true, true);
+            assert!(actions.is_empty(), "{actions:?} at {t}");
+        }
+        // Without it they would have been closed after a minute.
+        assert_eq!(
+            p.tick(
+                b + Duration::from_secs(261),
+                &s,
+                30.,
+                30.,
+                30.,
+                2_000_000,
+                1_000_000,
+                true,
+                false
+            ),
             vec![Action::Eject(vec![0, 1, 2, 3])]
         );
     }

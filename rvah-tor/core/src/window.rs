@@ -95,6 +95,12 @@ fn merge(mut ranges: Vec<Range<u32>>) -> Vec<Range<u32>> {
     }
     result
 }
+/// A window with single pieces added to it.
+pub(crate) fn with_pieces(window: &[Range<u32>], pieces: &[u32]) -> Vec<Range<u32>> {
+    let mut ranges = window.to_vec();
+    ranges.extend(pieces.iter().map(|piece| *piece..piece.saturating_add(1)));
+    merge(ranges)
+}
 fn cost(layout: &Layout, pins: &[Range<u32>], pos: u64, ahead: u64, rewind: u64) -> u64 {
     let mut ranges = pins.to_vec();
     ranges.push(layout.pieces(pos.saturating_sub(rewind), pos.saturating_add(ahead)));

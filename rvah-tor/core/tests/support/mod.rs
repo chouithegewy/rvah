@@ -789,3 +789,85 @@ impl Transport for PerTunnelTransport {
         }
     }
 }
+
+/// A cache that keeps what it is given in memory, for tests of cache duty.
+#[derive(Clone)]
+pub struct RecordingSink(Arc<Recorded>);
+struct Recorded {
+    /// It asks for every piece of the torrent, or for nothing.
+    wants_everything: bool,
+    /// How long it takes to store one piece.
+    delay: Duration,
+    failing: AtomicBool,
+    total_pieces: AtomicU64,
+    puts: std::sync::Mutex<Vec<(u32, Vec<u8>)>>,
+}
+impl RecordingSink {
+    pub fn new(wants_everything: bool, delay: Duration) -> RecordingSink {
+        RecordingSink(Arc::new(Recorded {
+            wants_everything,
+            delay,
+            failing: AtomicBool::new(false),
+            total_pieces: AtomicU64::new(0),
+            puts: Default::default(),
+        }))
+    }
+    /// From now on every hand-off is refused.
+    pub fn fail(&self) {
+        self.0.failing.store(true, Ordering::SeqCst);
+    }
+    /// The pieces it holds, in the order it was given them.
+    pub fn pieces(&self) -> Vec<u32> {
+        self.0
+            .puts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| *p)
+            .collect()
+    }
+    /// What it was given for this piece.
+    pub fn bytes_of(&self, piece: u32) -> Option<Vec<u8>> {
+        let puts = self.0.puts.lock().unwrap();
+        puts.iter()
+            .find(|(p, _)| *p == piece)
+            .map(|(_, d)| d.clone())
+    }
+}
+impl rvah_tor::cache_duty::CacheSink for RecordingSink {
+    fn started(&self, torrent: &rvah_tor::cache_duty::Torrent) {
+        self.0
+            .total_pieces
+            .store(u64::from(torrent.total_pieces), Ordering::SeqCst);
+    }
+    // One range: the whole torrent.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn wanted(&self, _info_hash: [u8; 20]) -> Vec<Range<u32>> {
+        if self.0.wants_everything {
+            vec![0..self.0.total_pieces.load(Ordering::SeqCst) as u32]
+        } else {
+            Vec::new()
+        }
+    }
+    fn has(&self, _info_hash: [u8; 20], piece: u32) -> bool {
+        self.0.puts.lock().unwrap().iter().any(|(p, _)| *p == piece)
+    }
+    fn put(
+        &self,
+        _info_hash: [u8; 20],
+        piece: u32,
+        data: bytes::Bytes,
+    ) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+        let recorded = self.0.clone();
+        async move {
+            tokio::time::sleep(recorded.delay).await;
+            anyhow::ensure!(
+                !recorded.failing.load(Ordering::SeqCst),
+                "the test cache refuses"
+            );
+            recorded.puts.lock().unwrap().push((piece, data.to_vec()));
+            Ok(())
+        }
+        .boxed()
+    }
+}

@@ -230,8 +230,7 @@ impl Duty {
         let piece = u64::from(fill.piece_len.max(1));
         if let Some(cap) = fill.rate_cap_bps {
             let since = self.refilled.unwrap_or(fill.now);
-            let earned =
-                cap as f64 / 8.0 * fill.now.saturating_duration_since(since).as_secs_f64();
+            let earned = cap as f64 / 8.0 * fill.now.saturating_duration_since(since).as_secs_f64();
             self.allowance = (self.allowance + earned).min(STAGING as f64);
         }
         self.refilled = Some(fill.now);
@@ -240,8 +239,9 @@ impl Duty {
         let playback_needs =
             |p: u32| fill.will_play.contains(&p) || fill.playback.iter().any(|r| r.contains(&p));
         let done = &self.done;
-        self.staged
-            .retain(|p| !done.contains(p) && !playback_needs(*p) && (active || fill.held.contains(p)));
+        self.staged.retain(|p| {
+            !done.contains(p) && !playback_needs(*p) && (active || fill.held.contains(p))
+        });
         let fits = usize::try_from(fill.room.min(STAGING) / piece).unwrap_or(usize::MAX);
         self.staged.truncate(fits);
         if !active {
@@ -274,6 +274,8 @@ impl Duty {
 }
 
 #[cfg(test)]
+// What a cache wants is a list of ranges, often of one: spelled `&[a..b]`.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -321,7 +323,10 @@ mod tests {
         assert_eq!(duty.next_hand_offs(&[3, 4, 5, 90], t), vec![4]);
         let stats = duty.stats();
         assert_eq!((stats.handed_off_pieces, stats.fill_pieces), (1, 1));
-        assert_eq!((stats.handed_off_bytes, stats.fill_bytes), (1 << 20, 1 << 20));
+        assert_eq!(
+            (stats.handed_off_bytes, stats.fill_bytes),
+            (1 << 20, 1 << 20)
+        );
     }
     #[test]
     fn a_piece_is_handed_off_once() {
@@ -477,7 +482,10 @@ mod tests {
         assert_eq!(duty.next_hand_offs(&[1, 2], t), vec![1, 2]);
         duty.hand_off_failed(1, t);
         assert!(duty.paused(t + Duration::from_secs(4)));
-        assert!(duty.next_hand_offs(&[1, 2, 3], t + Duration::from_secs(1)).is_empty());
+        assert!(
+            duty.next_hand_offs(&[1, 2, 3], t + Duration::from_secs(1))
+                .is_empty()
+        );
         // Nothing is fetched for a cache that is not taking it.
         let staged = duty.plan_fill(fill(
             t + Duration::from_secs(1),
