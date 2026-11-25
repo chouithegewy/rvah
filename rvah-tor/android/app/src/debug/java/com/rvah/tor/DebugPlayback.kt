@@ -45,6 +45,12 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
     private var ejected = 0
     private var swaps = 0
     private var wastedBytes = 0L
+    private var wastedRaceBytes = 0L
+    private var wastedCancelledBytes = 0L
+    private var repeatedBlocks = 0L
+    private var peersLive = 0
+    private var urgency = ""
+    private var playerLeadS = 0.0
     private var bufferedS = 0.0
     @Volatile private var seekStarted = 0L
     @Volatile private var seekLatencyMs = -1L
@@ -56,7 +62,7 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
                 p.videoDecoderCounters?.let { it.ensureUpdated(); rendered = it.renderedOutputBufferCount.toLong(); dropped = it.droppedBufferCount.toLong() }
                 val elapsed = SystemClock.elapsedRealtime() - started
                 if (!seekDone && seekAfterMs >= 0 && elapsed >= seekAfterMs) { seekDone = true; seekStarted = SystemClock.elapsedRealtime(); p.seekTo(seekToMs); emit("seek", p.currentPosition) }
-                val json = JSONObject().put("event", "sample").put("elapsed_ms", elapsed).put("position_ms", p.currentPosition).put("duration_ms", p.duration).put("rendered_frames", rendered).put("dropped_frames", dropped).put("stalls", stalls).put("seek_buffers", seekBuffers).put("stall_ms", stallMs + if (bufferingSince>0 && !bufferingForSeek) SystemClock.elapsedRealtime()-bufferingSince else 0L).put("state", state).put("first_frame_ms", firstFrame).put("seek_latency_ms", seekLatencyMs).put("cache_bytes", cacheBytes).put("cache_cap_bytes", cacheCapBytes).put("tunnels", tunnels).put("tunnels_ejected", ejected).put("swaps", swaps).put("wasted_bytes", wastedBytes).put("buffered_s", bufferedS)
+                val json = JSONObject().put("event", "sample").put("elapsed_ms", elapsed).put("position_ms", p.currentPosition).put("duration_ms", p.duration).put("rendered_frames", rendered).put("dropped_frames", dropped).put("stalls", stalls).put("seek_buffers", seekBuffers).put("stall_ms", stallMs + if (bufferingSince>0 && !bufferingForSeek) SystemClock.elapsedRealtime()-bufferingSince else 0L).put("state", state).put("first_frame_ms", firstFrame).put("seek_latency_ms", seekLatencyMs).put("cache_bytes", cacheBytes).put("cache_cap_bytes", cacheCapBytes).put("tunnels", tunnels).put("tunnels_ejected", ejected).put("swaps", swaps).put("wasted_bytes", wastedBytes).put("wasted_race_bytes", wastedRaceBytes).put("wasted_cancelled_bytes", wastedCancelledBytes).put("repeated_blocks", repeatedBlocks).put("peers_live", peersLive).put("urgency", urgency).put("player_lead_s", playerLeadS).put("buffered_s", bufferedS)
                 metrics.text = json.toString()
                 Log.i("RVAHTorTest", json.toString())
                 if (elapsed >= playLimitMs) {
@@ -146,6 +152,12 @@ class DebugPlayback(private val activity: Activity, body: LinearLayout) {
         ejected = status?.optInt("tunnels_ejected") ?: 0
         swaps = status?.optInt("swaps") ?: 0
         wastedBytes = status?.optLong("wasted_bytes") ?: 0
+        wastedRaceBytes = status?.optLong("wasted_race_bytes") ?: 0
+        wastedCancelledBytes = status?.optLong("wasted_cancelled_bytes") ?: 0
+        repeatedBlocks = status?.optLong("repeated_blocks") ?: 0
+        peersLive = status?.optInt("peers_live") ?: 0
+        urgency = status?.optString("urgency") ?: ""
+        playerLeadS = status?.optDouble("player_lead_s") ?: 0.0
         bufferedS = status?.optDouble("buffered_s") ?: 0.0
         if (!pending || status == null || status.optString("stream_id") != streamId || status.optString("state") != "ready") return
         pending = false

@@ -70,7 +70,8 @@ when the core reports `ready`; the test duration begins when the player starts.
 
 Logcat tag `RVAHTorTest` emits JSON events and one-second samples with elapsed
 and playback time, rendered and dropped video frames, unexpected rebuffer count and duration, intentional seek-buffer count, first
-frame time, seek-to-rendered-frame latency, cache bytes/cap, tunnel/ejection counts, swaps and duplicate bytes. At the duration
+frame time, seek-to-rendered-frame latency, cache bytes/cap, tunnel/ejection counts, swaps, duplicate bytes (in all and by
+cause), blocks asked again, peers connected, how short the stream is and the player's lead. At the duration
 limit it emits a `summary`, releases the player, and stops that test stream.
 `player_error` contains only the numeric Media3 error code. No hash, file name,
 URI, destination, or exception text is logged. The visible video surface and
