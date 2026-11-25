@@ -305,6 +305,7 @@ async fn download(
         handle.set_urgent(UrgentConfig {
             pieces: (0..scheduled).collect(),
             near: scheduled as usize,
+            pinned: 0,
             spare: 0,
             urgency,
             min_tunnels: 4,
@@ -388,6 +389,7 @@ async fn download(
         handle.set_urgent(UrgentConfig {
             pieces: Vec::new(),
             near: 0,
+            pinned: 0,
             spare: 0,
             urgency,
             min_tunnels: 4,
@@ -609,6 +611,7 @@ async fn tunnel_removed_mid_write(hold_the_writers: bool) -> anyhow::Result<bool
     handle.set_urgent(UrgentConfig {
         pieces: (0..pieces).collect(),
         near: pieces as usize,
+        pinned: 0,
         spare: 0,
         urgency: Urgency::Starving,
         min_tunnels: 4,
@@ -747,6 +750,7 @@ async fn the_same_schedule_again_is_not_rebuilt_and_only_the_urgency_is_taken() 
     let schedule = |urgency| UrgentConfig {
         pieces: vec![0, 1, 2, 3],
         near: 2,
+        pinned: 0,
         spare: 0,
         urgency,
         min_tunnels: 4,
@@ -905,6 +909,7 @@ async fn a_piece_that_comes_into_the_window_goes_straight_to_the_schedule() -> a
             UrgentConfig {
                 pieces: (first..last).collect(),
                 near: 2.min((last - first) as usize),
+                pinned: 0,
                 spare: 0,
                 urgency: Urgency::Calm,
                 min_tunnels: 4,

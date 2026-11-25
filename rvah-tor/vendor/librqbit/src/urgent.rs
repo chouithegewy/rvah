@@ -26,7 +26,9 @@
 //!   tunnels, so no piece the player needs next waits on one circuit.
 //! * **Near zone first.** A stream that is starving asks for nothing past
 //!   the near zone. One that is short goes on past it only with what a peer
-//!   has to spare.
+//!   has to spare. The pieces kept for good (a file's head and tail) come
+//!   right after the near zone and are fetched with what a peer has to
+//!   spare, whatever the urgency.
 use crate::{tunnels::TunnelId, type_aliases::PeerHandle};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -168,6 +170,10 @@ pub struct UrgentConfig {
     pub pieces: Vec<u32>,
     /// How many leading pieces are the near zone.
     pub near: usize,
+    /// How many pieces right after the near zone are kept for good (the
+    /// head and tail of a file, which a player reads when it opens it):
+    /// fetched with what peers have to spare, whatever the urgency.
+    pub pinned: usize,
     /// How many trailing pieces are spare work, fetched for a cache and not
     /// for the player: asked for last, only while the stream is calm, only of
     /// peers with a short queue, repeated only when lost and never raced.
@@ -390,6 +396,7 @@ impl Default for Urgent {
             UrgentConfig {
                 pieces: Vec::new(),
                 near: 0,
+                pinned: 0,
                 spare: 0,
                 urgency: Urgency::Calm,
                 min_tunnels: 1,
@@ -460,6 +467,7 @@ impl Urgent {
     pub fn same_plan(&self, cfg: &UrgentConfig) -> bool {
         self.cfg.pieces == cfg.pieces
             && self.cfg.near == cfg.near
+            && self.cfg.pinned == cfg.pinned
             && self.cfg.spare == cfg.spare
             && self.cfg.min_tunnels == cfg.min_tunnels
             && self.cfg.block_timeout == cfg.block_timeout
@@ -504,6 +512,10 @@ impl Urgent {
     #[cfg(test)]
     pub fn near(&self) -> usize {
         self.cfg.near
+    }
+    #[cfg(test)]
+    pub fn pinned(&self) -> usize {
+        self.cfg.pinned
     }
     #[cfg(test)]
     pub fn spare(&self) -> usize {
@@ -625,6 +637,14 @@ impl Urgent {
             .take(self.cfg.near)
             .filter(|p| keep(**p))
             .count();
+        let pinned = self
+            .cfg
+            .pieces
+            .iter()
+            .skip(self.cfg.near)
+            .take(self.cfg.pinned)
+            .filter(|p| keep(**p))
+            .count();
         let spare = self
             .cfg
             .pieces
@@ -647,6 +667,7 @@ impl Urgent {
             UrgentConfig {
                 pieces: ids,
                 near,
+                pinned,
                 spare,
                 ..self.cfg.clone()
             },
@@ -904,8 +925,12 @@ impl Urgent {
         let mut seen = false;
         for (idx, &id) in self.cfg.pieces.iter().enumerate() {
             let near = idx < self.cfg.near;
-            // A stream that is short works on the near zone alone.
-            if !near && urgency != Urgency::Calm {
+            // Past the near zone nothing is raced, and a stream that is
+            // behind asks again only for what is kept for good.
+            if !near
+                && (racing
+                    || (urgency != Urgency::Calm && idx >= self.cfg.near + self.cfg.pinned))
+            {
                 break;
             }
             let Some(p) = self.pieces.get(&id) else {
@@ -1058,11 +1083,20 @@ impl Urgent {
             // working on the near zone alone it could never hold more than
             // the near zone, and would stay short for good although it had
             // the capacity to build its read-ahead.
+            //
+            // What is kept for good comes right after the near zone, and is
+            // fetched with what a peer has to spare whatever the urgency: a
+            // player reads the end of the file when it opens it, and a
+            // stream that is starting is starving.
             if !near {
-                match self.cfg.urgency {
-                    Urgency::Calm => {}
-                    Urgency::Short if room.quick => {}
-                    _ => break,
+                let pinned = idx < self.cfg.near + self.cfg.pinned;
+                let allowed = match self.cfg.urgency {
+                    Urgency::Calm => true,
+                    Urgency::Short => room.quick,
+                    Urgency::Starving => pinned && room.quick,
+                };
+                if !allowed {
+                    break;
                 }
             }
             // Spare work goes only to a peer that keeps room for the player,
@@ -1361,6 +1395,7 @@ mod tests {
         UrgentConfig {
             pieces: pieces.to_vec(),
             near,
+            pinned: 0,
             spare: 0,
             urgency,
             min_tunnels,
@@ -2594,5 +2629,82 @@ mod tests {
             most = most.max(far.pending.len());
         }
         assert!((40..=50).contains(&most), "{most}");
+    }
+
+    /// Piece 7 is the near zone, piece 90 is pinned (the tail of the file),
+    /// piece 8 is the rest of the read-ahead.
+    fn with_a_pinned_piece(urgency: Urgency) -> Urgent {
+        let pieces = [7, 90, 8];
+        Urgent::new(
+            UrgentConfig {
+                pinned: 1,
+                ..cfg(&pieces, 1, urgency, 1)
+            },
+            pieces.iter().map(|p| (*p, vec![16384; 4])).collect(),
+        )
+    }
+    #[test]
+    fn pinned_pieces_are_fetched_with_what_peers_have_to_spare_whatever_the_urgency() {
+        // A player reads the end of the file when it opens it. If the tail
+        // waited for the stream to be calm, every start would pay for a seek.
+        for urgency in [Starving, Short, Calm] {
+            let mut u = with_a_pinned_piece(urgency);
+            let t = Instant::now();
+            teach(&mut u, 1, 64 * MIB, t);
+            for inflight in 0..4 {
+                assert_eq!(ask(&mut u, 1, 0, inflight, t).unwrap().piece, 7);
+            }
+            // Nothing of the near zone is left to ask for. A fast peer has
+            // room to spare: the pinned piece is next, even while starving.
+            for inflight in 4..8 {
+                assert_eq!(ask(&mut u, 1, 0, inflight, t).unwrap().piece, 90, "{urgency:?}");
+            }
+            // And the rest of the read-ahead is what it was: not for a
+            // stream that is starving.
+            assert_eq!(
+                ask(&mut u, 1, 0, 8, t).map(|b| b.piece),
+                (urgency != Starving).then_some(8),
+                "{urgency:?}"
+            );
+        }
+    }
+    #[test]
+    fn pinned_pieces_never_take_room_that_a_stream_behind_needs() {
+        // 16 KiB/s with one request out: one more would be two seconds of
+        // queue, which is not room to spare.
+        for (urgency, taken) in [(Starving, false), (Short, false), (Calm, true)] {
+            let mut u = with_a_pinned_piece(urgency);
+            let t = Instant::now();
+            teach(&mut u, 1, 64 * MIB, t);
+            for inflight in 0..4 {
+                assert_eq!(ask(&mut u, 1, 0, inflight, t).unwrap().piece, 7);
+            }
+            teach(&mut u, 2, 16384, t);
+            assert_eq!(ask(&mut u, 2, 1, 1, t).map(|b| b.piece), taken.then_some(90), "{urgency:?}");
+        }
+    }
+    #[test]
+    fn a_pinned_block_whose_peer_died_is_asked_again_while_the_stream_is_behind() {
+        let mut u = with_a_pinned_piece(Starving);
+        let t = Instant::now();
+        teach(&mut u, 1, 64 * MIB, t);
+        for inflight in 0..8 {
+            assert!(ask(&mut u, 1, 0, inflight, t).is_some());
+        }
+        // Peer 1 is never heard from again. Its near-zone blocks are late
+        // within a second; its pinned blocks are lost after the timeout, and
+        // are asked again although the stream is starving.
+        teach(&mut u, 2, 64 * MIB, t + ms(5000));
+        let got: Vec<_> = (0..8).map(|n| ask(&mut u, 2, 1, n, t + ms(5100)).unwrap().piece).collect();
+        assert_eq!(got, [7, 7, 7, 7, 90, 90, 90, 90]);
+    }
+    #[test]
+    fn dropping_pieces_keeps_the_pinned_zone_on_the_pieces_that_stay() {
+        let mut u = with_a_pinned_piece(Calm);
+        u.retain(|p| p != 7, Instant::now());
+        assert_eq!(u.ids(), vec![90, 8]);
+        assert_eq!((u.near(), u.pinned()), (0, 1));
+        u.retain(|p| p != 90, Instant::now());
+        assert_eq!((u.ids(), u.near(), u.pinned()), (vec![8], 0, 0));
     }
 }
