@@ -1212,8 +1212,7 @@ impl StreamTask {
                 self.stream.first_buffer.store(true, Ordering::Relaxed);
             }
             let ready = self.stream.first_buffer.load(Ordering::Relaxed);
-            let spare_work =
-                self.plan_cache_duty(&chosen, position, buffered, player, target, cap, rate);
+            let spare_work = self.plan_cache_duty(&chosen, position, player, cap, rate);
             let actions = pool.tick(
                 now,
                 &samples,
@@ -1265,14 +1264,11 @@ impl StreamTask {
 
     /// Decides what is fetched for the cache from now on, and says whether
     /// there is such work. The window takes it up at its next refresh.
-    #[allow(clippy::too_many_arguments)]
     fn plan_cache_duty(
         &self,
         chosen: &Chosen,
         position: u64,
-        buffered: f32,
         player: f32,
-        target: f32,
         cap: u64,
         rate: u64,
     ) -> bool {
@@ -1280,12 +1276,28 @@ impl StreamTask {
             return false;
         };
         let now = Instant::now();
-        // Playback first: the stream is calm, its read-ahead is full, a
-        // reader is open, and it has been so for a while.
+        let layout = &chosen.layout;
+        let wanted_s = lock(&self.stream.read_ahead).target_s();
+        // The plan the window is applied with: what the read-ahead already
+        // reaches is kept, and that room is not the cache's to take.
+        let reading = layout.pieces(position, position.saturating_add(1)).start;
+        let keep = window::keep_until(lock(&self.stream.reaches).as_ref(), reading);
+        let plan = window::plan_keeping(layout, position, rate, wanted_s, cap, keep);
+        let held: HashSet<u32> = chosen
+            .handle
+            .have_pieces_in(0..layout.total_pieces)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        // Playback first: the stream is calm, its read-ahead is full (a
+        // late piece somewhere in it aside), a reader is open, and it has
+        // been so for a while.
         let settled = {
             let mut since = lock(&duty.settled_since);
             if window::urgency_for(player) == librqbit::Urgency::Calm
-                && buffered >= target * 0.9
+                && plan
+                    .as_ref()
+                    .is_some_and(|plan| window::read_ahead_held(&plan.urgent, &held))
                 && self.stream.playback.active.load(Ordering::SeqCst)
             {
                 now.duration_since(*since.get_or_insert(now)) >= SETTLE
@@ -1294,21 +1306,9 @@ impl StreamTask {
                 false
             }
         };
-        let layout = &chosen.layout;
-        let wanted_s = lock(&self.stream.read_ahead).target_s();
-        // The plan the window is applied with: what the read-ahead already
-        // reaches is kept, and that room is not the cache's to take.
-        let reading = layout.pieces(position, position.saturating_add(1)).start;
-        let keep = window::keep_until(lock(&self.stream.reaches).as_ref(), reading);
-        let Some(plan) = window::plan_keeping(layout, position, rate, wanted_s, cap, keep) else {
+        let Some(plan) = plan else {
             return false;
         };
-        let held: HashSet<u32> = chosen
-            .handle
-            .have_pieces_in(0..layout.total_pieces)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
         // What playback itself holds or may fetch, and so what the budget
         // has left over.
         let staged: HashSet<u32> = lock(&duty.state).staged().iter().copied().collect();

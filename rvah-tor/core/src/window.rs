@@ -161,6 +161,20 @@ pub fn scheduled(plan: &Plan, pins: &[Range<u32>], staged: &[u32], looked_at: &[
         pieces: [&looked_at, first, &pinned, rest, staged].concat(),
     }
 }
+/// Whether the read-ahead is full enough for work that only takes what
+/// playback leaves over: nine tenths of its pieces are held, wherever the
+/// missing ones are.
+///
+/// Counted from the read position without a gap, one late piece far ahead
+/// made a read-ahead that was all there but for it look half empty. A hole
+/// past the near zone is asked again only when its request is far behind
+/// its turn, so such holes last for seconds, and fetching for a cache
+/// stopped for each: 35 and 64 MiB were fetched in two minutes where it had
+/// been 174 to 266.
+pub fn read_ahead_held(urgent: &[u32], held: &std::collections::HashSet<u32>) -> bool {
+    let have = urgent.iter().filter(|piece| held.contains(piece)).count();
+    have * 10 >= urgent.len() * 9
+}
 /// A window with single pieces added to it.
 pub(crate) fn with_pieces(window: &[Range<u32>], pieces: &[u32]) -> Vec<Range<u32>> {
     let mut ranges = window.to_vec();
@@ -472,6 +486,28 @@ mod tests {
             read_ahead_s: 30.0,
             rewind_s: 0.0,
         }
+    }
+    #[test]
+    fn a_read_ahead_with_a_hole_in_it_still_counts_as_full() {
+        // Thirty pieces. One late piece a third of the way in: counted from
+        // the read position without a gap that is a read-ahead a third
+        // full, and it is all there but one piece.
+        let urgent: Vec<u32> = (100..130).collect();
+        let all_but = |missing: &[u32]| -> std::collections::HashSet<u32> {
+            urgent
+                .iter()
+                .copied()
+                .filter(|p| !missing.contains(p))
+                .collect()
+        };
+        assert!(read_ahead_held(&urgent, &all_but(&[])));
+        assert!(read_ahead_held(&urgent, &all_but(&[110])));
+        assert!(read_ahead_held(&urgent, &all_but(&[110, 111, 129])));
+        // Under nine tenths it is not full, wherever the pieces are missing.
+        assert!(!read_ahead_held(&urgent, &all_but(&[126, 127, 128, 129])));
+        assert!(!read_ahead_held(&urgent, &all_but(&[100, 110, 120, 129])));
+        // At the end of a film there is nothing left to hold.
+        assert!(read_ahead_held(&[], &all_but(&[])));
     }
     #[test]
     fn what_a_reader_is_looking_at_comes_first() {
