@@ -1,7 +1,7 @@
 //! Loopback proxies alter only generated torrent blocks, never real network data.
 use crate::{
     AddTorrent, AddTorrentOptions, BoxPeerStream, CreateTorrentOptions, PeerConnector, Session,
-    SessionOptions, TunnelSpec, UrgentConfig, UrgentStats, create_torrent,
+    SessionOptions, TunnelSpec, Urgency, UrgentConfig, UrgentStats, create_torrent,
     spawn_utils::BlockingSpawner,
 };
 use futures::FutureExt;
@@ -21,6 +21,18 @@ enum Alter {
     StallFirst,
     ThrottleFirst,
     CorruptFirst,
+    /// The first tunnel delivers this many blocks, then nothing more.
+    StopFirstAfter(usize),
+}
+struct Outcome {
+    stats: UrgentStats,
+    elapsed: Duration,
+    requests: Vec<usize>,
+    cancels: usize,
+    /// Bytes fetched by each tunnel, in the order they were added.
+    tunnel_bytes: Vec<u64>,
+    /// The longest time in which nothing more was completed.
+    longest_gap: Duration,
 }
 struct Proxy {
     seed: SocketAddr,
@@ -77,6 +89,7 @@ impl PeerConnector for Proxy {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                     pw.write_all(&hs).await?;
+                    let mut delivered = 0usize;
                     loop {
                         let len = sr.read_u32().await?;
                         let mut msg = vec![0; len as usize];
@@ -90,6 +103,12 @@ impl PeerConnector for Proxy {
                                 Alter::CorruptFirst if !corrupted.swap(true, Ordering::SeqCst) => {
                                     let last = msg.last_mut().unwrap();
                                     *last ^= 1;
+                                }
+                                Alter::StopFirstAfter(blocks) => {
+                                    if delivered >= blocks {
+                                        continue;
+                                    }
+                                    delivered += 1;
                                 }
                                 _ => {}
                             }
@@ -108,13 +127,19 @@ impl PeerConnector for Proxy {
     }
 }
 
+/// Downloads `pieces` pieces of 1 MiB through four tunnels, the first of
+/// them altered, with every piece in the near zone.
 async fn download(
     alter: Alter,
-    copies: u8,
+    urgency: Urgency,
     urgent: bool,
-) -> anyhow::Result<(UrgentStats, Duration, Vec<usize>, usize)> {
+    pieces: u32,
+    block_timeout: Duration,
+) -> anyhow::Result<Outcome> {
     let source = tempfile::tempdir()?;
-    let data: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let data: Vec<u8> = (0..pieces as usize * 1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect();
     std::fs::write(source.path().join("data"), &data)?;
     let torrent = create_torrent(
         source.path(),
@@ -199,13 +224,14 @@ async fn download(
         .into_handle()
         .unwrap();
     handle.wait_until_initialized().await?;
-    handle.set_piece_window(&[0..1])?;
+    handle.set_piece_window(&[0..pieces])?;
     if urgent {
         handle.set_urgent(UrgentConfig {
-            pieces: vec![0],
-            copies,
+            pieces: (0..pieces).collect(),
+            near: pieces as usize,
+            urgency,
             min_tunnels: 4,
-            block_timeout: Duration::from_millis(500),
+            block_timeout,
         })?;
     }
     let start = Instant::now();
@@ -215,20 +241,42 @@ async fn download(
     } else {
         Duration::from_secs(20)
     };
+    let watched = handle.clone();
+    let gaps = tokio::spawn(async move {
+        let (mut longest, mut last, mut seen) = (Duration::ZERO, Instant::now(), 0);
+        loop {
+            let stats = watched.stats();
+            if stats.progress_bytes != seen {
+                (seen, last) = (stats.progress_bytes, Instant::now());
+            }
+            longest = longest.max(last.elapsed());
+            if stats.finished {
+                return longest;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
     tokio::time::timeout(limit, handle.wait_until_completed()).await??;
     let elapsed = start.elapsed();
+    let longest_gap = gaps.await?;
+    let tunnel_bytes = handle
+        .tunnel_stats()
+        .iter()
+        .map(|t| t.fetched_bytes)
+        .collect();
     let mut stream = handle.clone().stream(0).await?;
     let mut read = vec![0; data.len()];
     stream.read_exact(&mut read).await?;
     assert_eq!(read, data);
     // Already-sent copies behind the throttled proxy must arrive and be counted.
-    if matches!(alter, Alter::ThrottleFirst) {
+    if matches!(alter, Alter::ThrottleFirst) && pieces == 1 {
         // Late copies must still count after the playback window moved on.
         handle.set_urgent(UrgentConfig {
             pieces: Vec::new(),
-            copies: 2,
+            near: 0,
+            urgency,
             min_tunnels: 4,
-            block_timeout: Duration::from_millis(500),
+            block_timeout,
         })?;
         tokio::time::timeout(Duration::from_secs(3), async {
             while handle.urgent_stats().duplicate_bytes == 0 {
@@ -238,45 +286,105 @@ async fn download(
         .await?;
     }
     let stats = handle.urgent_stats();
-    let counts = requests.iter().map(|r| r.load(Ordering::SeqCst)).collect();
-    let canceled = cancels.load(Ordering::SeqCst);
+    let requests = requests.iter().map(|r| r.load(Ordering::SeqCst)).collect();
+    let cancels = cancels.load(Ordering::SeqCst);
     if matches!(alter, Alter::CorruptFirst) {
         assert!(corrupted.load(Ordering::SeqCst));
     }
     client.stop().await;
     seed.stop().await;
-    Ok((stats, elapsed, counts, canceled))
+    Ok(Outcome {
+        stats,
+        elapsed,
+        requests,
+        cancels,
+        tunnel_bytes,
+        longest_gap,
+    })
 }
+const HALF_SECOND: Duration = Duration::from_millis(500);
+const MIB: u64 = 1 << 20;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit whole-piece baseline; no live network"]
 async fn whole_piece_baseline_stalls_past_three_seconds() {
-    assert!(download(Alter::StallFirst, 1, false).await.is_err());
+    assert!(
+        download(Alter::StallFirst, Urgency::Calm, false, 1, HALF_SECOND)
+            .await
+            .is_err()
+    );
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn urgent_piece_finishes_with_a_stalled_tunnel_under_three_seconds() -> anyhow::Result<()> {
-    let (stats, elapsed, requests, _) = download(Alter::StallFirst, 1, true).await?;
-    assert!(elapsed < Duration::from_secs(3));
-    assert!(requests.iter().all(|n| *n > 0));
-    assert!(stats.timed_out_blocks > 0);
+    let out = download(Alter::StallFirst, Urgency::Calm, true, 1, HALF_SECOND).await?;
+    assert!(out.elapsed < Duration::from_secs(3));
+    assert!(out.requests.iter().all(|n| *n > 0));
+    assert!(out.stats.timed_out_blocks > 0);
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn urgent_races_a_throttled_tunnel_and_counts_late_copies() -> anyhow::Result<()> {
-    let (stats, _, _, cancels) = download(Alter::ThrottleFirst, 2, true).await?;
-    assert!(stats.duplicate_bytes > 0);
-    assert!(stats.raced_blocks > 0);
-    assert!(cancels > 0);
+    let out = download(Alter::ThrottleFirst, Urgency::Starving, true, 1, HALF_SECOND).await?;
+    assert!(out.stats.duplicate_bytes > 0);
+    assert!(out.stats.lost_race_bytes > 0);
+    assert!(out.stats.raced_blocks > 0);
+    assert!(out.cancels > 0);
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn urgent_download_without_throttling_matches_the_source() -> anyhow::Result<()> {
-    download(Alter::Healthy, 2, true).await?;
+    let out = download(Alter::Healthy, Urgency::Starving, true, 1, HALF_SECOND).await?;
+    assert_eq!(out.stats.duplicate_bytes, 0, "healthy tunnels were raced");
     Ok(())
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn urgent_corrupt_block_is_refetched_and_bytes_match() -> anyhow::Result<()> {
-    let (_, _, requests, _) = download(Alter::CorruptFirst, 1, true).await?;
-    assert!(requests.iter().sum::<usize>() > 64);
+    let out = download(Alter::CorruptFirst, Urgency::Calm, true, 1, HALF_SECOND).await?;
+    assert!(out.requests.iter().sum::<usize>() > 64);
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_throttled_tunnel_carries_a_small_share() -> anyhow::Result<()> {
+    // One tunnel at 64 KiB/s beside three fast ones, dealt by speed: it is
+    // asked for little, so it neither holds the others up nor needs racing.
+    let out = download(
+        Alter::ThrottleFirst,
+        Urgency::Calm,
+        true,
+        16,
+        Duration::from_secs(5),
+    )
+    .await?;
+    // It may hold three seconds of its own speed, and no more.
+    assert!(out.elapsed < Duration::from_secs(5), "{:?}", out.elapsed);
+    assert!(
+        out.tunnel_bytes[0] < 16 * MIB / 10,
+        "{:?}",
+        out.tunnel_bytes
+    );
+    assert!(
+        out.stats.duplicate_bytes < 16 * MIB / 20,
+        "{:?}",
+        out.stats
+    );
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tunnel_that_stops_mid_stream_does_not_stall_the_rest() -> anyhow::Result<()> {
+    // A fast tunnel dies holding everything it had been asked for.
+    let out = download(
+        Alter::StopFirstAfter(64),
+        Urgency::Starving,
+        true,
+        16,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(
+        out.longest_gap < Duration::from_secs(2),
+        "{:?}",
+        out.longest_gap
+    );
+    assert!(out.stats.raced_blocks > 0);
     Ok(())
 }

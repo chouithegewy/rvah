@@ -223,14 +223,16 @@ impl TorrentStateLive {
         let disk = self.shared.disk_writes.lock();
         let (cancel, whole) = {
             let mut g = self.lock_write("set_urgent");
-            let sizes = super::validate_urgent(&cfg, g.get_chunks()?)?;
+            let (sizes, held) = super::validate_urgent(&cfg, g.get_chunks()?)?;
             let mut urgent = self.shared.urgent.lock();
             let newly:Vec<_>=cfg.pieces.iter().copied().filter(|p|!urgent.contains(*p)).collect();
             let old=urgent.ids();
             let whole=g.get_pieces_mut()?.release_for_urgent(&newly);
             let removed:Vec<_>=old.into_iter().filter(|p|!cfg.pieces.contains(p)).collect();
             g.get_pieces_mut()?.release_for_urgent(&removed);
-            (urgent.replace(cfg,sizes),whole)
+            let cancel=urgent.replace(cfg,sizes,std::time::Instant::now());
+            for piece in held {urgent.mark_held(piece);}
+            (cancel,whole)
         };
         drop(disk);
         for (piece,peer) in whole {self.peers.with_live_mut(peer,"cancel_whole_for_urgent",|p|p.cancel_inflight_requests_for_piece(piece));}
@@ -929,7 +931,7 @@ impl TorrentStateLive {
             let chunks=g.get_chunks()?;
             self.shared.urgent.lock().ids().into_iter().filter(|id|self.lengths.validate_piece_index(*id).is_some_and(|p|chunks.is_in_window(p))).collect()
         };
-        let urgent_cancel = self.shared.urgent.lock().retain(|id|kept_urgent.contains(&id));
+        let urgent_cancel = self.shared.urgent.lock().retain(|id|kept_urgent.contains(&id),std::time::Instant::now());
         drop(disk);
         for (peer,key) in urgent_cancel {self.cancel_urgent_request(peer,key);}
         // With the state lock released: peer table first, then state (see the top).
@@ -1964,12 +1966,15 @@ impl PeerHandler {
         let Some(tunnel) = self.tunnel.as_ref().map(|t|t.lock().id) else {return Ok(false);};
         let available = self.state.shared.tunnels.stats().iter().filter(|t|t.live_peers>0).count();
         let candidate = self.state.peers.with_live_mut(self.addr,"acquire_urgent",|live| {
+            // Everything this peer has been asked for and not yet sent: the
+            // scheduler gives it only what it can deliver soon.
+            let inflight=live.requested_inflight_count();
             let g=self.state.lock_read("acquire_urgent");
             let Ok(chunks)=g.get_chunks() else {return None;};
             let mut urgent=self.state.shared.urgent.lock();
             let key=urgent.next_block(self.addr,tunnel,|id| {
                 self.state.lengths.validate_piece_index(id).is_some_and(|p| chunks.is_in_window(p) && !chunks.is_piece_have(p) && live.bitfield.get(id as usize).is_some_and(|b|*b))
-            },available,std::time::Instant::now())?;
+            },available,inflight,std::time::Instant::now())?;
             Some((key,urgent.generation(key.piece)?))
         }).flatten();
         let Some((key,generation))=candidate else {return Ok(false);};
@@ -1987,6 +1992,14 @@ impl PeerHandler {
 
     fn on_i_am_choked(&self) {
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
+        // A choking peer drops the requests it has not answered. Give its
+        // blocks to others now instead of waiting for them to time out, and
+        // stop counting them as work it still owes.
+        let _requests = self.state.shared.requests.read();
+        self.state.peers.with_live_mut(self.addr, "choked", |live| live.void_inflight_requests());
+        self.state.shared.urgent.lock().release_peer(self.addr);
+        drop(_requests);
+        self.state.new_pieces_notify.notify_waiters();
         self.notify_request_slots_changed();
     }
 
@@ -2028,12 +2041,13 @@ impl PeerHandler {
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
         self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
 
-        let expected = self.state.peers.with_live_mut(self.addr,"inflight_requests.remove",|h|h.remove_inflight_request(&chunk_info)).context("peer not found")?;
+        let (expected, inflight_after) = self.state.peers.with_live_mut(self.addr,"inflight_requests.remove",|h|(h.remove_inflight_request(&chunk_info),h.requested_inflight_count())).context("peer not found")?;
         let key=crate::urgent::BlockKey {piece:piece.index,block:chunk_info.chunk_index};
         let (urgent_receipt,cancel,drop_block)={
             let mut urgent=self.state.shared.urgent.lock();
+            urgent.note_arrival(self.addr,chunk_info.size,inflight_after,std::time::Instant::now());
             if urgent.knows(self.addr,key) {
-                match urgent.arrive(self.addr,key,chunk_info.size) {
+                match urgent.arrive(self.addr,key,chunk_info.size,std::time::Instant::now()) {
                     crate::urgent::Arrival::Keep(cancel)=>(Some((key,urgent.generation(key.piece).unwrap())),cancel,false),
                     crate::urgent::Arrival::Duplicate=>(None,Vec::new(),true),
                     crate::urgent::Arrival::Unexpected=>anyhow::bail!("unexpected urgent block"),

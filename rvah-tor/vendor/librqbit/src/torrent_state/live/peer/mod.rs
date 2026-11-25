@@ -343,6 +343,20 @@ impl LivePeerState {
         }
     }
 
+    /// The peer choked us: it will not answer what it was asked. A block
+    /// already on its way is tolerated, like one that races a cancel.
+    pub fn void_inflight_requests(&mut self) -> usize {
+        let voided = self.inflight_requests.len();
+        if voided > 0 {
+            self.inflight_requests.clear();
+            self.late_cancelled_request_tolerance = self
+                .late_cancelled_request_tolerance
+                .saturating_add(u32::try_from(voided).unwrap_or(u32::MAX));
+            self.request_slots_changed.notify_waiters();
+        }
+        voided
+    }
+
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;

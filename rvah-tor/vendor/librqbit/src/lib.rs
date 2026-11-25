@@ -131,4 +131,4 @@ pub use tunnels::{TunnelId, TunnelSpec, TunnelStats};
 
 pub mod urgent;
 
-pub use urgent::{UrgentConfig, UrgentStats};
+pub use urgent::{Urgency, UrgentConfig, UrgentStats};
