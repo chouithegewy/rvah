@@ -17,8 +17,9 @@
 //! * **No copies up front.** A block is asked for again, on another tunnel,
 //!   only when its request is late, and only within a budget. A late block
 //!   comes before a first request: any peer of known speed that has room
-//!   takes it. When a stream that is behind has nothing left to ask for, a
-//!   request is raced only by a peer that should answer well before it.
+//!   takes it. When a stream that is starving has nothing left to ask for,
+//!   its tunnels overlap on what the player needs next; one that is short
+//!   races a request only with a peer that should answer well before it.
 //! * **On trial.** A peer that has shown nothing yet is tried on the blocks
 //!   the player needs last, once others have shown what they can do.
 //! * **Shared.** The first pieces (the near zone) are spread over several
@@ -56,9 +57,10 @@ const FAR_SPARE: f64 = 1.5;
 /// While a request's own answer is what is awaited, it may run over its
 /// peer's round trip by this share of it before the peer counts as quiet.
 const LAG_SLACK: f64 = 0.5;
-/// A request whose peer is still delivering is raced only when a copy
-/// should be there well before it: in less than one part in this many of
-/// the time the request still has, and sooner by the urgency's floor.
+/// While a stream is short, a request whose peer is still delivering is
+/// raced only when a copy should be there well before it: in less than one
+/// part in this many of the time the request still has, and sooner by the
+/// urgency's floor.
 const RACE_AHEAD: f64 = 2.0;
 /// Blocks a peer of unknown speed may hold, to show what it can do.
 const UNKNOWN_DEPTH: usize = 2;
@@ -909,9 +911,10 @@ impl Urgent {
     /// Without `racing`, only requests that are lost or late: a near block
     /// whose request is late, a far block whose request is overdue. With
     /// `racing` (how long the asking peer would take to answer), requests
-    /// whose peer still delivers and that the asking peer would answer well
-    /// before: every near block while starving, and while short those of
-    /// the piece the player is waiting for.
+    /// whose peer still delivers. While starving: those of the piece the
+    /// player is waiting for once they are old, and every other near block
+    /// whose answer is due. While short: those of the piece the player is
+    /// waiting for that the asking peer would answer well before.
     ///
     /// A lost request is asked again of anyone, and costs nothing. Any other
     /// is asked again only of a `trusted` peer, on another tunnel, and paid
@@ -960,7 +963,8 @@ impl Urgent {
                 if b.have || b.attempts.is_empty() {
                     continue;
                 }
-                let (mut old, mut late, mut overdue, mut lost) = (true, true, true, true);
+                let (mut old, mut due, mut late, mut overdue, mut lost) =
+                    (true, true, true, true, true);
                 // The soonest an answer to any of its requests is expected.
                 let mut soonest: Option<Duration> = None;
                 let mut lost_since: Option<Instant> = None;
@@ -969,6 +973,7 @@ impl Urgent {
                 for (other, attempt) in &b.attempts {
                     let judged = self.judge(*other, attempt, now);
                     old &= judged.old;
+                    due &= judged.left.is_none_or(|left| left.is_zero());
                     if let Some(left) = judged.left {
                         soonest = Some(soonest.map_or(left, |soonest| soonest.min(left)));
                     }
@@ -989,9 +994,20 @@ impl Urgent {
                 let free = racing.is_none() && lost_since.is_some() && self.lost_allowed >= 1.0;
                 let paid = self.budget >= 1.0
                     && match (racing, near) {
-                        // Raced only when the copy should be there well
-                        // before any answer that is expected. A request
-                        // that is due is not raced: its answer mostly
+                        // A stream that is starving overlaps (every start
+                        // and every seek is one): the piece the player
+                        // waits for is raced as soon as its requests are
+                        // old, anything else once its answer is due. It
+                        // costs copies and buys seconds: with a stricter
+                        // rule a start took a median of three seconds
+                        // longer.
+                        (Some(_), _) if urgency == Urgency::Starving => {
+                            old && (waited_for || due) && copies < urgency.copies()
+                        }
+                        // A stream that is short has seconds in hand. Its
+                        // requests are raced only when the copy should be
+                        // there well before any answer that is expected;
+                        // one that is due is not raced: its answer mostly
                         // comes a moment later, and when it does not, the
                         // request turns late.
                         (Some(copy), _) => {
@@ -1676,21 +1692,18 @@ mod tests {
         assert_eq!(u.stats().raced_blocks, 2);
     }
     #[test]
-    fn while_starving_every_near_request_a_copy_would_beat_is_raced_in_playback_order() {
+    fn while_starving_every_old_near_request_is_raced_in_playback_order() {
         let t = Instant::now();
-        // Peer 1 delivers eight blocks a second and was asked for eight.
-        // After 400 ms the third (expected at 375 ms) is due any moment,
-        // and the next two are expected within 300 ms: a copy would gain
-        // little. The last three have 350 ms and more to go, and peer 2
-        // answers at once.
-        let at = t + ms(400);
+        // Peer 1 delivers eight blocks a second and was asked for eight:
+        // after 1.1 s every one of them is due.
+        let at = t + ms(1100);
         let mut u = two_near_pieces_half_delivered(Starving, t, at);
-        let got: Vec<_> = (0..3).map(|n| ask(&mut u, 2, 1, n, at).unwrap()).collect();
+        let got: Vec<_> = (0..6).map(|n| ask(&mut u, 2, 1, n, at).unwrap()).collect();
         assert_eq!(
             got.iter().map(|b| (b.piece, b.block)).collect::<Vec<_>>(),
-            [(8, 1), (8, 2), (8, 3)]
+            [(7, 2), (7, 3), (8, 0), (8, 1), (8, 2), (8, 3)]
         );
-        assert!(ask(&mut u, 2, 1, 3, at).is_none());
+        assert!(ask(&mut u, 2, 1, 6, at).is_none());
     }
     #[test]
     fn an_old_near_request_is_raced_only_when_nothing_is_left_to_ask_for() {
@@ -1701,20 +1714,16 @@ mod tests {
         teach(&mut u, 2, 64 * MIB, t);
         ask(&mut u, 1, 0, 0, t).unwrap();
         ask(&mut u, 1, 0, 1, t).unwrap();
-        let at = t + ms(400);
-        // Peer 1 is still delivering, and neither request is behind its
-        // turn: the first is expected a tenth of a second from now, the
-        // second in 600 ms.
+        let at = t + ms(600);
+        // Peer 1 is still delivering, and neither request is far behind its
+        // turn: the first, expected after half a second, is old, not late.
         u.note_arrival(peer(1), 0, 2, at - ms(10));
         // Two blocks have not been asked for at all: those come first.
         assert_eq!(ask(&mut u, 2, 1, 0, at), Some(BlockKey { piece: 7, block: 2 }));
         assert_eq!(ask(&mut u, 2, 1, 1, at), Some(BlockKey { piece: 7, block: 3 }));
         assert_eq!(u.stats().raced_blocks, 0);
-        // Then the second is raced. The first is not: a copy would gain a
-        // tenth of a second.
-        assert_eq!(ask(&mut u, 2, 1, 2, at), Some(BlockKey { piece: 7, block: 1 }));
+        assert_eq!(ask(&mut u, 2, 1, 2, at), Some(BlockKey { piece: 7, block: 0 }));
         assert_eq!(u.stats().raced_blocks, 1);
-        assert!(ask(&mut u, 2, 1, 3, at).is_none());
     }
     #[test]
     fn a_tunnel_at_its_quarter_moves_to_the_next_piece() {
@@ -2543,43 +2552,73 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_raced_only_when_it_would_be_there_well_before_the_first_request() {
+    fn while_starving_the_piece_the_player_waits_for_is_raced_early_and_the_rest_when_due() {
         // Peer 1 delivers four blocks a second and holds two pieces of three
-        // blocks, expected after 0.25, 0.5 ... 1.5 s. Nothing is left to ask
-        // for. Peer 2 is fast, and 300 ms away.
-        let mut u = book(&[7, 8, 9], 2, Starving, 1, 3);
+        // blocks: the last of them is a second and a half away, and that is
+        // when it is expected. Nothing is left to ask for.
+        let mut u = book(&[7, 8], 2, Starving, 1, 3);
+        let t = Instant::now();
+        teach(&mut u, 1, 64 * 1024, t);
+        for inflight in 0..6 {
+            assert!(ask(&mut u, 1, 0, inflight, t).is_some(), "block {inflight}");
+        }
+        teach(&mut u, 2, 64 * MIB, t);
+        // 400 ms on, peer 1 still delivering. The player waits for piece 7:
+        // all of it is raced, due or not (its second and third blocks are
+        // expected at 500 and 750 ms). Piece 8 is not what the player waits
+        // for and none of it is due: a copy would only be thrown away.
+        let at = t + ms(400);
+        u.note_arrival(peer(1), 0, 6, at - ms(10));
+        let got: Vec<_> = (0..3).map(|n| ask(&mut u, 2, 1, n, at).unwrap()).collect();
+        assert_eq!(
+            got.iter().map(|b| (b.piece, b.block)).collect::<Vec<_>>(),
+            [(7, 0), (7, 1), (7, 2)]
+        );
+        assert!(ask(&mut u, 2, 1, 3, at).is_none());
+        // At 1.1 s the first block of piece 8, expected after a second, is
+        // due; the one after it is not.
+        let at = t + ms(1100);
+        u.note_arrival(peer(1), 0, 6, at - ms(10));
+        assert_eq!(ask(&mut u, 2, 1, 3, at), Some(BlockKey { piece: 8, block: 0 }));
+        assert!(ask(&mut u, 2, 1, 4, at).is_none());
+    }
+    #[test]
+    fn while_short_a_copy_is_raced_only_when_it_would_be_there_well_before_the_first_request() {
+        // Short, and the player waits for piece 7. Peer 2 is fast and
+        // 300 ms away, and has delivered the first of its six blocks.
+        let mut u = book(&[7, 8], 2, Short, 1, 6);
         let t0 = Instant::now();
-        // (It shows how far away it is with a block of a piece that is not
-        // in the near zone, asked while the stream was calm.)
-        u.set_urgency(Calm);
         let first = ask(&mut u, 2, 1, 0, t0).unwrap();
-        assert_eq!(first.piece, 7);
+        assert_eq!((first.piece, first.block), (7, 0));
         u.note_arrival(peer(2), 16384, 0, t0 + ms(300));
         assert!(matches!(u.arrive(peer(2), first, 16384, t0 + ms(300)), Arrival::Keep(_)));
         assert_eq!(u.peer_lag(peer(2)), Some(ms(300)));
-        u.set_urgency(Starving);
         let t = t0 + ms(1000);
         teach(&mut u, 2, 64 * MIB, t);
-        teach(&mut u, 1, 64 * 1024, t);
-        // Peer 1 takes the other five blocks of the near zone, and the
-        // first of the piece after it.
-        for inflight in 0..5 {
+        // Peer 1 delivers two blocks a second and takes the other five and
+        // one of the next piece: expected after 0.5, 1, 1.5, 2, 2.5 and 3 s.
+        teach(&mut u, 1, 32 * 1024, t);
+        for inflight in 0..6 {
             assert!(ask(&mut u, 1, 0, inflight, t).is_some(), "block {inflight}");
         }
-        // 350 ms on, peer 1 still delivering. Its blocks are expected 0.25,
-        // 0.5, 0.75, 1 and 1.25 s after they were asked: the first is due,
-        // and a copy from 300 ms away would not be there well before the
-        // next two either. It would for the last two, with 650 and 900 ms
-        // to go.
-        let at = t + ms(350);
-        u.note_arrival(peer(1), 0, 5, at - ms(10));
-        let got: Vec<_> = (0..2).map(|n| ask(&mut u, 2, 1, n, at).unwrap()).collect();
+        // Peer 2 takes what is left of the next piece, and then has
+        // nothing to ask for.
+        for inflight in 0..5 {
+            assert_eq!(ask(&mut u, 2, 1, inflight, t).unwrap().piece, 8);
+        }
+        // 550 ms on, peer 1 still delivering. Its first block is due and
+        // its second is 450 ms away: a copy from 300 ms away would gain
+        // too little. The other three have 950 ms and more to go.
+        let at = t + ms(550);
+        u.note_arrival(peer(1), 0, 6, at - ms(10));
+        let got: Vec<_> = (5..8).map(|n| ask(&mut u, 2, 1, n, at).unwrap()).collect();
         assert_eq!(
             got.iter().map(|b| (b.piece, b.block)).collect::<Vec<_>>(),
-            [(8, 1), (8, 2)]
+            [(7, 3), (7, 4), (7, 5)]
         );
-        assert!(ask(&mut u, 2, 1, 2, at).is_none());
-        assert_eq!(u.stats().raced_blocks, 2);
+        // The next piece is not the one the player waits for.
+        assert!(ask(&mut u, 2, 1, 8, at).is_none());
+        assert_eq!(u.stats().raced_blocks, 3);
     }
     /// Peer 1, 1.5 s away and delivering 16 blocks a second, has shown its
     /// round trip with the first two blocks of piece 7, and peer 2 is fast.
