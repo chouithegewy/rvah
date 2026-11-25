@@ -147,6 +147,15 @@ impl TunnelPool {
             live: false,
         })
     }
+    /// How many tunnels have at least one live peer.
+    pub fn live_count(&self) -> usize {
+        self.table
+            .lock()
+            .tunnels
+            .values()
+            .filter(|t| t.counters.lock().live > 0)
+            .count()
+    }
     pub fn stats(&self) -> Vec<TunnelStats> {
         self.entries()
             .into_iter()

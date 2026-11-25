@@ -231,7 +231,9 @@ pub(crate) struct Urgent {
     budget: f64,
     /// Every piece before this index of `cfg.pieces` has no free block.
     first_open: usize,
+    /// When to look again for late requests, and for old ones to race.
     next_scan: Option<Instant>,
+    next_race: Option<Instant>,
 }
 impl Default for Urgent {
     fn default() -> Self {
@@ -286,6 +288,7 @@ impl Urgent {
             budget: BUDGET_START,
             first_open: 0,
             next_scan: None,
+            next_race: None,
         }
     }
     pub fn timeout(&self) -> Duration {
@@ -309,6 +312,10 @@ impl Urgent {
     }
     pub fn contains(&self, p: u32) -> bool {
         self.pieces.contains_key(&p)
+    }
+    /// Nothing is scheduled.
+    pub fn is_empty(&self) -> bool {
+        self.cfg.pieces.is_empty()
     }
     pub fn ids(&self) -> Vec<u32> {
         self.cfg.pieces.clone()
@@ -396,6 +403,7 @@ impl Urgent {
         self.pieces = next.pieces;
         self.first_open = 0;
         self.next_scan = None;
+        self.next_race = None;
         // Peer bookkeeping still recognizes late cancelled replies. Keep this
         // detailed table bounded by the current window and a short memory of
         // lost races, not by the film's length.
@@ -442,6 +450,11 @@ impl Urgent {
     /// The next block `peer` should ask for, if it has room for one.
     /// `inflight` is every request it has outstanding, of any kind;
     /// `available` is how many tunnels have live peers.
+    ///
+    /// In order: a request that is lost or late is asked again; then the
+    /// first block nobody has been asked for; and when a stream that is
+    /// short has nothing left to ask for, requests that are merely old are
+    /// raced. A stream that is short works on the near zone alone.
     pub fn next_block(
         &mut self,
         peer: PeerHandle,
@@ -456,14 +469,28 @@ impl Urgent {
         }
         let room = self.admit(peer, inflight, now)?;
         if self.next_scan.is_none_or(|at| now >= at) {
-            match self.find_repeat(peer, tunnel, &has, available, room.quick, now) {
+            match self.find_repeat(peer, tunnel, &has, available, room.quick, false, now) {
                 Some((id, block, lost)) => {
                     return self.take_repeat(peer, tunnel, id, block, lost, now);
                 }
                 None => self.next_scan = Some(now + SCAN_EVERY),
             }
         }
-        self.take_first(peer, tunnel, &has, available, room.near, now)
+        if let Some(key) = self.take_first(peer, tunnel, &has, available, room.near, now) {
+            return Some(key);
+        }
+        if self.cfg.urgency != Urgency::Calm
+            && room.quick
+            && self.next_race.is_none_or(|at| now >= at)
+        {
+            match self.find_repeat(peer, tunnel, &has, available, true, true, now) {
+                Some((id, block, _)) => {
+                    return self.take_repeat(peer, tunnel, id, block, false, now);
+                }
+                None => self.next_race = Some(now + SCAN_EVERY),
+            }
+        }
+        None
     }
 
     /// Whether `peer` may be asked for one more block: what it already holds,
@@ -523,6 +550,13 @@ impl Urgent {
     /// A block to ask for again: its piece, its index, and whether its first
     /// request is lost (its peers silent for the whole timeout), which costs
     /// no budget.
+    ///
+    /// Without `racing`, only requests that are lost or late: a near block
+    /// whose peer has gone quiet, a far block whose request is as old as the
+    /// timeout. With `racing`, requests that are merely old although their
+    /// peer still delivers: every near block while starving, and while short
+    /// the blocks of the piece the player is waiting for.
+    #[allow(clippy::too_many_arguments)]
     fn find_repeat(
         &self,
         peer: PeerHandle,
@@ -530,52 +564,58 @@ impl Urgent {
         has: &impl Fn(u32) -> bool,
         available: usize,
         quick: bool,
+        racing: bool,
         now: Instant,
     ) -> Option<(u32, usize, bool)> {
         let timeout = self.cfg.block_timeout;
         let urgency = self.cfg.urgency;
         let mut first_missing = true;
         for (idx, &id) in self.cfg.pieces.iter().enumerate() {
+            let near = idx < self.cfg.near;
+            // A stream that is short works on the near zone alone.
+            if !near && urgency != Urgency::Calm {
+                break;
+            }
             let Some(p) = self.pieces.get(&id) else {
                 continue;
             };
             if !p.blocks.iter().any(|b| !b.have) {
                 continue;
             }
-            // The piece the player is waiting for, once all of it is asked for:
-            // while the stream is short its last blocks are raced.
+            // The piece the player is waiting for, once all of it is asked for.
             let waited_for = std::mem::replace(&mut first_missing, false)
-                && urgency != Urgency::Calm
                 && p.blocks.iter().all(|b| b.have || !b.attempts.is_empty());
+            if racing && !(urgency == Urgency::Starving || waited_for) {
+                continue;
+            }
             if !has(id) || self.avoids(p, peer, available, now) {
                 continue;
             }
-            let near = idx < self.cfg.near;
             for (block, b) in p.blocks.iter().enumerate() {
                 if b.have || b.attempts.is_empty() || b.attempts.contains_key(&peer) {
                     continue;
                 }
                 let same_tunnel = b.attempts.values().any(|a| a.tunnel == tunnel);
-                let (mut lost, mut late, mut overdue, mut aged) = (true, true, true, true);
+                let (mut lost, mut late, mut overdue, mut old) = (true, true, true, true);
                 for (other, attempt) in &b.attempts {
                     let age = now.saturating_duration_since(attempt.since);
                     let silent = self.silent(*other, attempt.since, now);
                     lost &= silent >= timeout;
                     overdue &= age >= timeout;
                     late &= age >= timeout || silent >= self.late_after(*other);
-                    aged &= age >= urgency.late_floor();
+                    old &= age >= urgency.late_floor();
                 }
                 // With one tunnel there is no other circuit to try.
-                if lost && (!same_tunnel || available < 2) {
+                if !racing && lost && (!same_tunnel || available < 2) {
                     return Some((id, block, true));
                 }
                 if same_tunnel || !quick || self.budget < 1.0 {
                     continue;
                 }
-                let wanted = if near {
-                    (late || (waited_for && aged)) && b.attempts.len() < urgency.copies()
-                } else {
-                    overdue && b.attempts.len() < 2
+                let wanted = match (racing, near) {
+                    (true, _) => old && b.attempts.len() < urgency.copies(),
+                    (false, true) => late && b.attempts.len() < urgency.copies(),
+                    (false, false) => overdue && b.attempts.len() < 2,
                 };
                 if wanted {
                     return Some((id, block, false));
@@ -631,6 +671,11 @@ impl Urgent {
         while idx < self.cfg.pieces.len() {
             let id = self.cfg.pieces[idx];
             let near = idx < self.cfg.near;
+            // A stream that is short works on the near zone alone: what it
+            // has goes to the pieces the player needs next.
+            if !near && self.cfg.urgency != Urgency::Calm {
+                break;
+            }
             idx += 1;
             let Some(p) = self.pieces.get_mut(&id) else {
                 continue;
@@ -887,9 +932,6 @@ mod tests {
         let mut near = book(&[7], 1, Starving, 1, 64);
         teach(&mut near, 1, 16384, t);
         assert!(ask(&mut near, 1, 0, 1, t).is_none());
-        let mut far = book(&[7], 0, Starving, 1, 64);
-        teach(&mut far, 1, 16384, t);
-        assert!(ask(&mut far, 1, 0, 1, t).is_some());
         let mut calm = book(&[7], 1, Calm, 1, 64);
         teach(&mut calm, 1, 16384, t);
         assert!(ask(&mut calm, 1, 0, 1, t).is_some());
@@ -925,7 +967,7 @@ mod tests {
     }
     #[test]
     fn a_far_block_is_repeated_only_when_its_peer_has_been_silent_for_the_timeout() {
-        let mut u = book(&[7], 0, Starving, 1, 4);
+        let mut u = book(&[7], 0, Calm, 1, 4);
         let t = Instant::now();
         fast_peer_takes_all(&mut u, 4, t);
         // Peer 2 has no known speed: a lost request needs no proof of speed.
@@ -976,29 +1018,91 @@ mod tests {
         }
     }
     #[test]
-    fn while_starving_the_last_blocks_of_the_first_piece_are_raced() {
+    fn while_short_or_starving_only_the_near_zone_is_dealt() {
         let t = Instant::now();
-        for (urgency, raced) in [(Calm, false), (Starving, true)] {
-            let mut u = book(&[7, 8], 2, urgency, 1, 4);
-            fast_peer_takes_all(&mut u, 8, t);
-            teach(&mut u, 2, 64 * MIB, t);
-            // Peer 1 is alive and delivering, block by block, into piece 7.
-            for block in 0..2 {
-                u.note_arrival(peer(1), 16384, 7 - block as usize, t + ms(100));
-                let key = BlockKey { piece: 7, block };
-                assert!(matches!(u.arrive(peer(1), key, 16384, t), Arrival::Keep(_)));
+        for (urgency, far) in [(Calm, true), (Short, false), (Starving, false)] {
+            let mut u = book(&[7, 8], 1, urgency, 1, 4);
+            teach(&mut u, 1, 64 * MIB, t);
+            for inflight in 0..4 {
+                assert_eq!(ask(&mut u, 1, 0, inflight, t).unwrap().piece, 7);
             }
-            u.note_arrival(peer(1), 0, 6, t + ms(390));
-            // 400 ms on, the two blocks left of the first piece are old enough.
-            let got = ask(&mut u, 2, 1, 0, t + ms(400));
-            assert_eq!(got.is_some(), raced, "{urgency:?}");
-            if raced {
-                assert_eq!(got.unwrap().piece, 7);
-                assert_eq!(ask(&mut u, 2, 1, 1, t + ms(400)).unwrap().piece, 7);
-                // The second piece is not the one the player waits for.
-                assert!(ask(&mut u, 2, 1, 2, t + ms(400)).is_none());
-            }
+            // Everything the player needs next is asked for. Only a calm
+            // stream goes on to what lies further ahead.
+            assert_eq!(
+                ask(&mut u, 1, 0, 4, t).map(|b| b.piece),
+                far.then_some(8),
+                "{urgency:?}"
+            );
         }
+    }
+    /// Peer 1 (tunnel 0) takes both near pieces at `t`, delivers the first
+    /// two blocks of piece 7, and is still delivering just before `at`.
+    fn two_near_pieces_half_delivered(urgency: Urgency, t: Instant, at: Instant) -> Urgent {
+        let mut u = book(&[7, 8], 2, urgency, 1, 4);
+        fast_peer_takes_all(&mut u, 8, t);
+        teach(&mut u, 2, 64 * MIB, t);
+        for block in 0..2 {
+            u.note_arrival(peer(1), 16384, 7 - block as usize, t + ms(100));
+            let key = BlockKey { piece: 7, block };
+            assert!(matches!(
+                u.arrive(peer(1), key, 16384, t),
+                Arrival::Keep(_)
+            ));
+        }
+        u.note_arrival(peer(1), 0, 6, at - ms(10));
+        u
+    }
+    #[test]
+    fn a_calm_stream_races_nothing_that_is_still_being_delivered() {
+        let t = Instant::now();
+        let at = t + ms(1500);
+        let mut u = two_near_pieces_half_delivered(Calm, t, at);
+        assert!(ask(&mut u, 2, 1, 0, at).is_none());
+        assert_eq!(u.stats().raced_blocks, 0);
+    }
+    #[test]
+    fn while_short_the_last_blocks_of_the_piece_the_player_waits_for_are_raced() {
+        let t = Instant::now();
+        // Not before the requests are half a second old.
+        let mut early = two_near_pieces_half_delivered(Short, t, t + ms(400));
+        assert!(ask(&mut early, 2, 1, 0, t + ms(400)).is_none());
+        let at = t + ms(600);
+        let mut u = two_near_pieces_half_delivered(Short, t, at);
+        assert_eq!(ask(&mut u, 2, 1, 0, at), Some(BlockKey { piece: 7, block: 2 }));
+        assert_eq!(ask(&mut u, 2, 1, 1, at), Some(BlockKey { piece: 7, block: 3 }));
+        // The second piece is not the one the player waits for.
+        assert!(ask(&mut u, 2, 1, 2, at).is_none());
+        assert_eq!(u.stats().raced_blocks, 2);
+    }
+    #[test]
+    fn while_starving_every_old_near_request_is_raced_in_playback_order() {
+        let t = Instant::now();
+        let at = t + ms(400);
+        let mut u = two_near_pieces_half_delivered(Starving, t, at);
+        let got: Vec<_> = (0..6).map(|n| ask(&mut u, 2, 1, n, at).unwrap()).collect();
+        assert_eq!(
+            got.iter().map(|b| (b.piece, b.block)).collect::<Vec<_>>(),
+            [(7, 2), (7, 3), (8, 0), (8, 1), (8, 2), (8, 3)]
+        );
+        assert!(ask(&mut u, 2, 1, 6, at).is_none());
+    }
+    #[test]
+    fn an_old_near_request_is_raced_only_when_nothing_is_left_to_ask_for() {
+        let t = Instant::now();
+        let mut u = book(&[7], 1, Starving, 1, 4);
+        teach(&mut u, 1, 64 * MIB, t);
+        teach(&mut u, 2, 64 * MIB, t);
+        ask(&mut u, 1, 0, 0, t).unwrap();
+        ask(&mut u, 1, 0, 1, t).unwrap();
+        let at = t + ms(400);
+        // Peer 1 is still delivering, so its two requests are old, not late.
+        u.note_arrival(peer(1), 0, 2, at - ms(10));
+        // Two blocks have not been asked for at all: those come first.
+        assert_eq!(ask(&mut u, 2, 1, 0, at), Some(BlockKey { piece: 7, block: 2 }));
+        assert_eq!(ask(&mut u, 2, 1, 1, at), Some(BlockKey { piece: 7, block: 3 }));
+        assert_eq!(u.stats().raced_blocks, 0);
+        assert_eq!(ask(&mut u, 2, 1, 2, at), Some(BlockKey { piece: 7, block: 0 }));
+        assert_eq!(u.stats().raced_blocks, 1);
     }
     #[test]
     fn a_tunnel_at_its_quarter_moves_to_the_next_piece() {

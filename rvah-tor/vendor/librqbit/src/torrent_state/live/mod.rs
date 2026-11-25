@@ -1870,23 +1870,40 @@ impl PeerHandler {
             update_interest(self, true)?;
             aframe!(self.wait_for_request_slot()).await;
 
+            // Created before asking, so that nothing that happens while the
+            // answer is worked out is missed. A peer with nothing to ask for
+            // wakes when work appears for anyone, or when one of its own
+            // requests is answered and it has room again: not on every block
+            // every other peer receives.
+            let new_piece_notify = self.state.new_pieces_notify.notified();
+            let own_slots = self.request_slots_changed();
+            let own_slot_freed = async {
+                match own_slots.as_ref() {
+                    Some(slots) => slots.notified().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(own_slot_freed);
+            // Polled once so that it is registered before the request below.
+            let _ = futures::poll!(own_slot_freed.as_mut());
+
             if self.request_urgent_block().await? { continue; }
 
             // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
-            let new_piece_notify = self.state.new_pieces_notify.notified();
             let next = match self.acquire_next_piece()? {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");
-                    match aframe!(tokio::time::timeout(
-                        // Half of default rw timeout not to race with it.
-                        if self.state.shared.urgent.lock().ids().is_empty() {Duration::from_secs(5)} else {self.state.shared.urgent.lock().timeout().min(Duration::from_millis(100))},
-                        new_piece_notify
-                    ))
-                    .await
-                    {
-                        Ok(()) => debug!("woken up, new pieces might be available"),
-                        Err(_) => debug!("woken up by sleep timer"),
+                    // Half of default rw timeout not to race with it; with a
+                    // schedule, often enough to notice a request turning late.
+                    let wait = {
+                        let urgent = self.state.shared.urgent.lock();
+                        if urgent.is_empty() {Duration::from_secs(5)} else {urgent.timeout().min(Duration::from_millis(100))}
+                    };
+                    tokio::select! {
+                        _ = new_piece_notify => debug!("woken up, new pieces might be available"),
+                        _ = &mut own_slot_freed => debug!("woken up, one of our requests was answered"),
+                        _ = tokio::time::sleep(wait) => debug!("woken up by sleep timer"),
                     }
                     continue;
                 }
@@ -1964,7 +1981,7 @@ impl PeerHandler {
     async fn request_urgent_block(&self) -> crate::Result<bool> {
         if self.is_choked() { return Ok(false); }
         let Some(tunnel) = self.tunnel.as_ref().map(|t|t.lock().id) else {return Ok(false);};
-        let available = self.state.shared.tunnels.stats().iter().filter(|t|t.live_peers>0).count();
+        let available = self.state.shared.tunnels.live_count();
         let candidate = self.state.peers.with_live_mut(self.addr,"acquire_urgent",|live| {
             // Everything this peer has been asked for and not yet sent: the
             // scheduler gives it only what it can deliver soon.
@@ -2065,7 +2082,9 @@ impl PeerHandler {
             }
         };
         for peer in cancel {self.state.cancel_urgent_request(peer,key);}
-        self.state.new_pieces_notify.notify_waiters();
+        // No general wake-up here: a block arriving gives the other peers
+        // nothing new to ask for. This peer is woken by its own freed slot,
+        // and everyone when a piece completes.
         if drop_block {return Ok(());}
 
         // This one is used to calculate download speed.
@@ -2241,6 +2260,8 @@ impl PeerHandler {
                     state.on_piece_completed(chunk_info.piece_index)?;
 
                     state.transmit_haves(chunk_info.piece_index);
+                    // The piece the player waits for is now the next one.
+                    state.new_pieces_notify.notify_waiters();
                 }
                 false => {
                     warn!(
