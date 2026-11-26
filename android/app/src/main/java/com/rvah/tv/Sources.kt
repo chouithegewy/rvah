@@ -251,9 +251,12 @@ internal class SourcesState(val target: SourcesTarget) {
                 // Null for a source the companion does not stream: nothing is held for it.
                 begun.stream = prepared.companionStream
             } catch (e: AndroidCoreException.Unavailable) {
-                // The add-on's verdict on the release, as a try would have heard it;
+                // The add-on's verdict on the release, as a try would have heard it,
+                // unless the companion would not take the job for its own reasons;
                 // the remote stays where the person has it.
-                Snapshot.withMutableSnapshot { tried[begun.release.infoHash] = e.reason }
+                if (companion.takeTrouble() == null) {
+                    Snapshot.withMutableSnapshot { tried[begun.release.infoHash] = e.reason }
+                }
             } catch (_: Exception) {
                 // A busy service, or a fault: nothing is known about the release, and Play asks again.
             }
@@ -273,13 +276,14 @@ internal class SourcesState(val target: SourcesTarget) {
 
     /**
      * [release] is about to be prepared for the player. A stream begun ahead
-     * for it is left running, for the add-on's own call to find; one begun
-     * for another release is stopped first, and so is one the companion has
-     * given up meanwhile, which would be found dead. Returns when whatever
-     * was asked ahead, by this list or one left before it, is over. Call off
-     * the main thread.
+     * for it is left running, for the add-on's own call to find, and its id
+     * is returned: it is the caller's from here on, to stop unless a
+     * playback takes it. One begun for another release is stopped first, and
+     * so is one the companion has given up meanwhile, which would be found
+     * dead. Returns when whatever was asked ahead, by this list or one left
+     * before it, is over. Call off the main thread.
      */
-    fun playedFrom(release: ReleaseRecord, companion: CompanionChannel, queue: AheadQueue = RealAheadQueue) {
+    fun playedFrom(release: ReleaseRecord, companion: CompanionChannel, queue: AheadQueue = RealAheadQueue): String? {
         val begun = synchronized(aheadLock) {
             aheadDecided = true
             ahead.also { ahead = null }
@@ -287,8 +291,10 @@ internal class SourcesState(val target: SourcesTarget) {
         val same = begun?.release?.infoHash == release.infoHash
         if (!same) begun?.wanted = false
         queue.settle()
-        val stream = begun?.stream ?: return
-        if (!same || !companionStreamLives(companion, stream)) companion.call("stop", stream)
+        val stream = begun?.stream ?: return null
+        if (same && companionStreamLives(companion, stream)) return stream
+        companion.call("stop", stream)
+        return null
     }
 }
 
@@ -308,8 +314,17 @@ internal class SourcesState(val target: SourcesTarget) {
  * known. One that dies or does not start is a failed release like any
  * other, except that nothing remembers it as refused.
  *
- * Before the first try, whatever was begun before Play was pressed is
- * settled on [ahead]: see [SourcesState.playedFrom].
+ * What the companion cannot do for its own reasons ends the tries with
+ * [CompanionDown], whatever the add-on answered: it is missing, has no Tor,
+ * is out of storage or busy. No release is marked for it.
+ *
+ * RVAH is the companion's only host, and this keeps its streams accounted
+ * for. Before the first try, whatever was begun before Play was pressed is
+ * settled on [ahead] (see [SourcesState.playedFrom]); a stream kept from
+ * that is stopped unless the first try ends with a playback of it. Before
+ * each try through an add-on that may use the companion, every other stream
+ * running there is stopped, except the one the player holds ([held]); and
+ * when no playback comes of the tries, nothing is left running.
  */
 internal fun prepareFirstPlayable(
     core: AndroidCoreInterface,
@@ -321,62 +336,138 @@ internal fun prepareFirstPlayable(
     pacing: Pacing = RealPacing,
     companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
     ahead: AheadQueue = RealAheadQueue,
+    held: () -> String? = { null },
 ): NativePreparedPlayback {
-    if (state != null) state.playedFrom(pick.release, companion, ahead) else ahead.settle()
-    val candidates = state?.candidates(pick.release) ?: listOf(pick.release)
-    var last: AndroidCoreException.Unavailable? = null
-    var lastStart: Long? = null
-    for ((index, release) in candidates.withIndex()) {
-        if (index > 0) progress("That release can't play; trying another (${index + 1} of ${candidates.size})…")
-        val busyWaits = BUSY_WAITS_MS.iterator()
-        while (true) {
-            if (!wanted()) throw CancellationException("the player was left")
-            lastStart?.let { start ->
-                val since = pacing.now() - start
-                if (since < TRY_SPACING_MS) pacing.pause(TRY_SPACING_MS - since)
+    // The stream begun before Play for this release, until a playback has it.
+    var owed = if (state != null) state.playedFrom(pick.release, companion, ahead) else ahead.settle().let { null }
+    val usesCompanion = core.addonDeclaresCompanion(pick.debridId)
+    try {
+        val candidates = state?.candidates(pick.release) ?: listOf(pick.release)
+        var last: AndroidCoreException.Unavailable? = null
+        var lastStart: Long? = null
+        for ((index, release) in candidates.withIndex()) {
+            if (index > 0) {
+                progress("That release can't play; trying another (${index + 1} of ${candidates.size})…")
+                // The companion runs one stream: the one begun for the release chosen is over.
+                owed?.let { companion.call("stop", it) }
+                owed = null
             }
-            lastStart = pacing.now()
-            try {
-                val prepared = core.prepareRelease(
-                    pick.debridId,
-                    release,
-                    pick.target.query.season,
-                    pick.target.query.episode,
-                    pick.target.titleAddonId,
-                    pick.target.titleItemId,
-                    title,
-                )
-                val stream = prepared.companionStream
-                if (stream != null) {
-                    try {
-                        awaitCompanionStream(companion, stream, progress, wanted, pacing)
-                    } catch (e: CompanionFailed) {
-                        runCatching { core.stopPlayback(prepared.sessionId) }
-                        state?.failed(release, e.reason)
-                        last = AndroidCoreException.Unavailable(e.reason, false)
-                        break
-                    } catch (e: CancellationException) {
-                        runCatching { core.stopPlayback(prepared.sessionId) }
-                        throw e
-                    }
+            val busyWaits = BUSY_WAITS_MS.iterator()
+            while (true) {
+                if (!wanted()) throw CancellationException("the player was left")
+                lastStart?.let { start ->
+                    val since = pacing.now() - start
+                    if (since < TRY_SPACING_MS) pacing.pause(TRY_SPACING_MS - since)
                 }
-                state?.playing = release
-                state?.let { Snapshot.withMutableSnapshot { it.focusAt(release) } }
-                return prepared
-            } catch (e: AndroidCoreException.Busy) {
-                // Not a verdict on the release: ask again, a little later.
-                if (!busyWaits.hasNext()) throw e
-                val wait = busyWaits.next()
-                progress("The service is busy; trying again in ${wait / 1_000} s…")
-                pacing.pause(wait)
-            } catch (e: AndroidCoreException.Unavailable) {
-                state?.failed(release, e.reason)
-                last = e
-                break
+                lastStart = pacing.now()
+                try {
+                    if (usesCompanion) stopOtherStreams(companion, setOfNotNull(owed, held()))
+                    val prepared = askedOfTheCompanion(companion) {
+                        core.prepareRelease(
+                            pick.debridId,
+                            release,
+                            pick.target.query.season,
+                            pick.target.query.episode,
+                            pick.target.titleAddonId,
+                            pick.target.titleItemId,
+                            title,
+                        )
+                    }
+                    val stream = prepared.companionStream
+                    // The playback has the stream begun ahead now; or the add-on answered with something else.
+                    owed?.takeIf { it != stream }?.let { companion.call("stop", it) }
+                    owed = null
+                    if (stream != null) {
+                        try {
+                            awaitCompanionStream(companion, stream, progress, wanted, pacing)
+                        } catch (e: CompanionFailed) {
+                            runCatching { core.stopPlayback(prepared.sessionId) }
+                            state?.failed(release, e.reason)
+                            last = AndroidCoreException.Unavailable(e.reason, false)
+                            break
+                        } catch (e: Exception) {
+                            // Left, or the companion is down: the try is over, and so is its session.
+                            runCatching { core.stopPlayback(prepared.sessionId) }
+                            throw e
+                        }
+                    }
+                    state?.playing = release
+                    state?.let { Snapshot.withMutableSnapshot { it.focusAt(release) } }
+                    return prepared
+                } catch (e: AndroidCoreException.Busy) {
+                    // Not a verdict on the release: ask again, a little later.
+                    if (!busyWaits.hasNext()) throw e
+                    val wait = busyWaits.next()
+                    progress("The service is busy; trying again in ${wait / 1_000} s…")
+                    pacing.pause(wait)
+                } catch (e: AndroidCoreException.Unavailable) {
+                    state?.failed(release, e.reason)
+                    last = e
+                    break
+                }
             }
         }
+        throw last ?: IllegalStateException("no release to try")
+    } catch (e: Throwable) {
+        // No playback came of it: what still runs at the companion has nobody to watch it.
+        owed?.let { runCatching { companion.call("stop", it) } }
+        if (usesCompanion) runCatching { stopOtherStreams(companion, setOfNotNull(held())) }
+        throw e
     }
-    throw last ?: IllegalStateException("no release to try")
+}
+
+/**
+ * Run [ask], an add-on's call that may have the companion prepare a stream.
+ * When it brings no playback and the companion would not take the job for
+ * its own reasons, that reason is thrown as [CompanionDown] in place of
+ * whatever the add-on made of it.
+ */
+private fun <T> askedOfTheCompanion(companion: CompanionChannel, ask: () -> T): T {
+    companion.takeTrouble()
+    try {
+        return ask().also { companion.takeTrouble() }
+    } catch (e: AndroidCoreException) {
+        throw companion.takeTrouble()?.let { CompanionDown(it) } ?: e
+    }
+}
+
+/**
+ * Prepare a title its add-on resolves by itself, with the same care for the
+ * companion as [prepareFirstPlayable] takes for a release: whatever was
+ * begun before Play elsewhere is settled, other streams are stopped, and a
+ * playback the companion streams is waited for until its file is known. A
+ * stream that fails ends the playback's session and is thrown as
+ * [CompanionFailed] or [CompanionDown]. Call off the main thread.
+ */
+internal fun prepareTitle(
+    core: AndroidCoreInterface,
+    addonId: String,
+    itemId: String,
+    title: String,
+    progress: (String) -> Unit,
+    wanted: () -> Boolean = { true },
+    pacing: Pacing = RealPacing,
+    companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
+    ahead: AheadQueue = RealAheadQueue,
+    held: () -> String? = { null },
+): NativePreparedPlayback {
+    ahead.settle()
+    val usesCompanion = core.addonDeclaresCompanion(addonId)
+    try {
+        if (usesCompanion) stopOtherStreams(companion, setOfNotNull(held()))
+        val prepared = askedOfTheCompanion(companion) { core.preparePlayback(addonId, itemId, title) }
+        val stream = prepared.companionStream ?: return prepared
+        try {
+            awaitCompanionStream(companion, stream, progress, wanted, pacing)
+        } catch (e: Exception) {
+            runCatching { core.stopPlayback(prepared.sessionId) }
+            throw e
+        }
+        return prepared
+    } catch (e: Throwable) {
+        if (usesCompanion) runCatching { stopOtherStreams(companion, setOfNotNull(held())) }
+        throw e
+    }
 }
 
 /** Releases of a film or episode from a sources add-on; choosing one plays it. */

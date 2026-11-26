@@ -105,9 +105,29 @@ An add-on that declared `companion = true` can answer a release with a
 stream that RVAH Tor (`rvah-tor/android`) fetches through Tor. RVAH reaches
 that app through its content provider, which is guarded by a signature
 permission: **both apps must be signed with the same key**, as two debug
-builds from one machine are. Without the companion, or with one signed
-otherwise, such a release fails with "The RVAH Tor app is not installed"
-and the next one is tried.
+builds from one machine are. RVAH checks that too: it talks only to the
+package `com.rvah.tor` signed like itself, so that no other app can stand
+in for the companion. Without it, or with one signed otherwise, the tries
+end with "The RVAH Tor app is not installed"; no other release is tried,
+and none is marked.
+
+RVAH is the companion's only host, and keeps its streams accounted for:
+
+- Before an add-on with the permission is asked for something to play,
+  every stream the companion still runs is stopped, except the one the
+  player holds. That heals what an app that was killed, or a start that
+  was abandoned, left behind.
+- What was prepared for a player that is left in that moment is stopped,
+  and so is a stream begun before Play that the try does not end up
+  playing.
+- When the companion will not take a stream for its own reasons (missing,
+  no Tor, low storage, busy), or Tor is still connecting after a minute,
+  the tries end with that reason.
+- Control calls hold the provider by an unstable reference, so RVAH is
+  not killed with a companion that dies during one. The stream itself is
+  still read through Media3's content source, which holds a stable one
+  while it is open: a companion that dies during playback can take RVAH
+  with it until RVAH has a data source of its own.
 
 - Choosing a release waits until the companion knows the stream's file,
   reading its status four times a second, for a minute at most. The player
@@ -117,16 +137,21 @@ and the next one is tried.
   something else.
 - While RVAH is in front and such an add-on is enabled, it asks the
   companion every five minutes to keep Tor running, since starting Tor
-  takes longer than a start should.
+  takes longer than a start should. The companion holds for ten minutes
+  from each call and then idles for five more before it stops Tor.
 - Settings shows "Prepare the first source before Play" while such an
   add-on is enabled; it is off until switched on. With it on, the first
   release of a sources list is begun at the companion as soon as the list
   shows it, and stopped when another is played or the list is left
   (`SourcesState.prepareAhead` in `Sources.kt`).
 
-The waiting, the progress lines, the stop rule and the setting's rules are
-JVM-tested (`CompanionTest`, `ReleaseChoiceTest`, `PrepareAheadTest`). No
-stream has been played from the companion in RVAH on a device yet.
+The waiting, the progress lines, the stop rules and the setting's rules are
+JVM-tested (`CompanionTest`, `CompanionOwnershipTest`, `ReleaseChoiceTest`,
+`PrepareAheadTest`). No stream has been played from the companion in RVAH
+on a device yet. Not built yet: a start is not supervised once the player
+has opened the stream (a stream that dies then ends in a player error, not
+in the next release), and a film paused for more than ten minutes has to
+be picked again, because the companion stops a stream nobody reads.
 
 ## Emulator
 

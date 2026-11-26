@@ -167,7 +167,7 @@ class PrepareAheadTest {
 
         play(core, state, 3, companion, queue)
         // Stopped once, and before the other release is asked for: the companion runs one stream at a time.
-        assertEquals(listOf("stop $stream", "prepare Film.3"), log)
+        assertEquals(listOf("stop $stream", "list ", "prepare Film.3"), log)
         // Back at the list, another release: there is nothing left to stop.
         play(core, state, 2, companion, queue)
         assertEquals(listOf("stop $stream"), stops)
@@ -222,7 +222,7 @@ class PrepareAheadTest {
         // Asked for, and not begun yet when another release is played: it is never begun.
         state.prepareAhead(core, "rd", companion, enabled = true, queue = queue)
         play(core, state, 2, companion, queue)
-        assertEquals(listOf("prepare Film.2"), log)
+        assertEquals(listOf("list ", "prepare Film.2"), log)
 
         // Asked for, and not begun yet when that very release is played: begun first, then played.
         log.clear()
@@ -308,7 +308,7 @@ class PrepareAheadTest {
         log.clear()
 
         val prepared = play(core, state, 1, companion, queue)
-        assertEquals(listOf("status $stream", "stop $stream", "prepare Film.1", "status $stream"), log)
+        assertEquals(listOf("status $stream", "stop $stream", "list ", "prepare Film.1", "status $stream"), log)
         assertSame(stream, prepared.companionStream)
         // The release is not marked as one that cannot play.
         assertTrue(state.tried.isEmpty())

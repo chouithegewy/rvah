@@ -40,6 +40,9 @@ class ReleaseChoiceTest {
     /** Sessions the tries ended at the core. */
     private val stopped = mutableListOf<ULong>()
 
+    /** Whether the add-on the releases play through declared the companion permission. */
+    private var declares = false
+
     /** A core whose prepareRelease answers per release; anything else fails the test. */
     private fun core(answer: (ReleaseRecord) -> NativePreparedPlayback): Pair<AndroidCoreInterface, MutableList<String>> {
         val asked = mutableListOf<String>()
@@ -47,6 +50,8 @@ class ReleaseChoiceTest {
             error("unexpected call ${method.name}")
         } as AndroidCoreInterface
         val core = object : AndroidCoreInterface by nothingElse {
+            override fun addonDeclaresCompanion(addonId: String) = declares
+
             override fun prepareRelease(
                 debridId: String,
                 release: ReleaseRecord,
@@ -232,6 +237,7 @@ class ReleaseChoiceTest {
     }
 
     @Test fun aCompanionReleaseIsWaitedForUntilItsFileIsKnown() {
+        declares = true
         val state = state()
         val (core, asked) = core { companionPlayback(4u) }
         val companion = OneStatus(
@@ -248,6 +254,7 @@ class ReleaseChoiceTest {
     }
 
     @Test fun aCompanionReleaseThatDiesGivesWayToTheNext() {
+        declares = true
         val state = state()
         val (core, asked) = core { release -> if (release.name == "Film.1") companionPlayback(4u) else playback }
         val companion = OneStatus(
@@ -258,7 +265,7 @@ class ReleaseChoiceTest {
         assertSame(playback, prepared)
         assertEquals(listOf("Film.1", "Film.2"), asked)
         // The stream was stopped at the companion, and its session at the core.
-        assertEquals(listOf("status" to stream, "stop" to stream), companion.calls)
+        assertEquals(listOf("status" to stream, "stop" to stream), companion.calls.filter { it.first != "list" })
         assertEquals(listOf<ULong>(4u), stopped)
         // It is marked as tried, with the reason, and nothing is remembered as refused.
         assertEquals(mapOf(release(1).infoHash to "No peers for this release"), state.tried.toMap())
@@ -266,13 +273,19 @@ class ReleaseChoiceTest {
         assertEquals("Film.2", state.playing?.name)
     }
 
-    @Test fun withoutTheCompanionAppACompanionReleaseFailsAndTheNextIsTried() {
+    @Test fun aCompanionThatIsGoneWhenItsStreamIsLookedAtStopsTheTries() {
+        declares = true
         val state = state()
         val (core, asked) = core { release -> if (release.name == "Film.1") companionPlayback(4u) else playback }
-        // The default channel: no companion app to ask.
-        assertSame(playback, prepare(core, state, 1))
-        assertEquals(listOf("Film.1", "Film.2"), asked)
-        assertEquals(mapOf(release(1).infoHash to "The RVAH Tor app is not installed"), state.tried.toMap())
+        // The default channel: no companion app to ask. No other release would do better.
+        try {
+            prepare(core, state, 1)
+            fail("expected the tries to stop")
+        } catch (e: CompanionDown) {
+            assertEquals("The RVAH Tor app is not installed", e.reason)
+        }
+        assertEquals(listOf("Film.1"), asked)
+        assertTrue(state.tried.isEmpty())
         assertEquals(listOf<ULong>(4u), stopped)
     }
 }

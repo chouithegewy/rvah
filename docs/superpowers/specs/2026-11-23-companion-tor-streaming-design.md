@@ -477,17 +477,53 @@ differs from the list above, or settles what it left open:
   core opened for it is ended at once. Play then asks the add-on again and
   finds the stream running, because the companion answers `prepare` for a
   hash it is already streaming with the same stream. Nothing prepared is
-  handed from the list to the player: the core keeps one playback session,
-  which a later prepare replaces, so a playback held for later could be
-  replaced under the player. The stream begun is stopped when another
+  handed from the list to the player: there is one way to the player, and
+  a playback held for minutes can have gone stale (the companion gives up
+  a stream nobody reads). What moves from the list to the try is the
+  ownership of the stream: the try stops it unless it ends up playing
+  it. The stream begun is stopped when another
   release is played, the list or the app is left, or another title's list
   is opened; all of it runs on one queue, which the player waits for
   before it prepares anything, since the companion runs one stream at a
   time. A stream the companion gave up meanwhile (ten minutes unread) is
   stopped at Play so that it starts afresh. A release the add-on cannot
   play is marked in the list as a try would mark it.
+- **RVAH keeps the companion's streams accounted for** *(after the
+  review)*. It is the companion's only host, and the companion runs one
+  stream. Before an add-on with the permission is asked for something to
+  play, RVAH has the companion list its streams and stops every one but
+  the player's own; when a try ends without a playback it does the same.
+  What was prepared for a player that was left in that very moment is
+  stopped. So a stream left by an app that was killed, by a start nobody
+  heard the end of, or by an add-on whose call failed after `prepare`,
+  is gone at the next Play at the latest, and cannot have every other
+  release refused for ten minutes.
+- **What the companion cannot do for its own reasons is no verdict on a
+  release** *(after the review)*. The app carries the add-on's call, so
+  it knows when `prepare` met no companion, no answer, or an error other
+  than `bad_request` (`tor_down`, `low_storage`, `busy`, `stopped`; `busy`
+  is new in the companion for "another stream runs" and "the cache is
+  being cleared"). Whatever the add-on then answers, the tries end with
+  the companion's sentence, and no release is marked. The same holds
+  when a wait ends with Tor still connecting, or with no answer.
+- **RVAH checks who answers.** It calls only the package `com.rvah.tor`
+  signed like itself, and holds the provider by an unstable reference
+  for control calls, so that a companion that dies during one does not
+  take RVAH with it.
 - **The install screen** names the permission: "start streams through the
   RVAH Tor app".
+- **Known and left for phase 3**, which brings the first device run:
+  1. *The stream is read through Media3's content source*, which holds a
+     stable reference to the provider while the descriptor is open. If
+     the companion's process dies during playback, Android can kill RVAH
+     with it. A data source of RVAH's own, opened through an unstable
+     client, is needed after all: for that, not for seeking.
+  2. *A start is not supervised once the player has opened the stream.*
+     The wait ends when the file is known; a stream that dies after that,
+     or never delivers, ends in a player error, not in the next release.
+  3. *A film paused for more than ten minutes cannot go on*: the
+     companion stops a stream nobody reads, and the player's reopen
+     fails. It has to be picked again; the position is kept.
 - **Not shown on a device yet.** The pieces are unit tested (the core, the
   host call, the Android boundary, the waiting, prepare before Play), and
   the companion's `warm` method with them. Nothing has played end to end:

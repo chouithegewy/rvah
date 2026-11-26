@@ -119,7 +119,7 @@ class RvahPlayerOwner(
             it.addListener(this)
         }
     private val mediaSession = MediaSession.Builder(context, player).build()
-    private var active: PlaybackSpec? = null
+    @Volatile private var active: PlaybackSpec? = null
     private var progressJob: Job? = null
     /** What scrobbling add-ons hear about, for a title they can name; else null. */
     private var scrobbleTarget: ScrobbleTarget? = null
@@ -132,6 +132,16 @@ class RvahPlayerOwner(
 
     /** The way to the companion app, which is told to stop a stream when playback leaves it. */
     @Volatile var companion: CompanionChannel? = null
+
+    /** The companion's stream this player holds, if it plays one. Readable from any thread. */
+    val companionStream: String? get() = active?.companionStream
+
+    /**
+     * Whether an enabled add-on may use the companion app, as of the last
+     * time the add-ons were listed: while it is so, the activity keeps the
+     * companion's Tor running.
+     */
+    @Volatile var companionWanted = false
 
     /** Stop the companion's stream when playback moves from [previous] to [next]; the player is left when [next] is null. */
     private fun leaveCompanionStream(previous: PlaybackSpec?, next: PlaybackSpec?) {

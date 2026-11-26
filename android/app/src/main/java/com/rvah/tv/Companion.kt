@@ -1,40 +1,124 @@
 package com.rvah.tv
 
 import android.content.Context
-import android.net.Uri
+import android.content.pm.PackageManager
 import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
 import uniffi.rvah_android.AndroidCompanion
+import uniffi.rvah_android.AndroidCoreInterface
 import uniffi.rvah_android.CompanionAnswer
+import uniffi.rvah_android.NativePreparedPlayback
 
 /** The way to the companion app's control calls: its own method and argument, its JSON back. */
 fun interface CompanionChannel {
     fun call(method: String, arg: String): CompanionAnswer
+
+    /**
+     * Why the companion would not take the last stream an add-on asked it to
+     * prepare, when the reason was its own and not the release's (see
+     * [prepareTrouble]); told once. Null when it took it, and from a channel
+     * that does not watch.
+     */
+    fun takeTrouble(): String? = null
 }
 
 /**
- * The companion app (RVAH Tor), reached through its content provider. It
- * accepts only apps signed with the key it was signed with; anything else,
- * and a device without it, answers [CompanionAnswer.Missing].
+ * The channel add-ons reach the companion through, which remembers when a
+ * `prepare` could not be taken for the companion's own reasons. The app
+ * carried the call, so it knows what the add-on can only pass on: whatever
+ * the add-on then answers, no other release would have done better.
  */
-class CompanionClient(context: Context) : CompanionChannel, AndroidCompanion {
-    private val resolver = context.applicationContext.contentResolver
+class WatchedCompanion(private val inner: CompanionChannel) : CompanionChannel, AndroidCompanion {
+    private val trouble = AtomicReference<String?>()
 
-    override fun call(method: String, arg: String): CompanionAnswer = try {
-        val json = resolver.call(PROVIDER, method, arg, null)?.getString("json")
-        if (json == null) CompanionAnswer.Missing else CompanionAnswer.Json(json)
-    } catch (_: SecurityException) {
-        // Installed, and signed with another key.
-        CompanionAnswer.Missing
-    } catch (_: IllegalArgumentException) {
-        // No such provider on this device.
-        CompanionAnswer.Missing
-    } catch (e: Exception) {
-        CompanionAnswer.Failed(e.javaClass.simpleName)
+    override fun call(method: String, arg: String): CompanionAnswer {
+        val answer = inner.call(method, arg)
+        if (method == "prepare") trouble.set(prepareTrouble(answer))
+        return answer
+    }
+
+    override fun takeTrouble(): String? = trouble.getAndSet(null)
+}
+
+internal const val COMPANION_NOT_INSTALLED = "The RVAH Tor app is not installed"
+internal const val COMPANION_SILENT = "The RVAH Tor app does not answer"
+
+/**
+ * The sentence for a `prepare` the companion would not take for its own
+ * reasons: it is missing, it did not answer, Tor is not connected, storage
+ * is low, it is busy or stopped. Null when it took the stream, and when it
+ * turned down what was asked (`bad_request`): that is for the add-on to
+ * judge.
+ */
+internal fun prepareTrouble(answer: CompanionAnswer): String? = when (answer) {
+    is CompanionAnswer.Missing -> COMPANION_NOT_INSTALLED
+    is CompanionAnswer.Failed -> COMPANION_SILENT
+    is CompanionAnswer.Json -> {
+        val read = runCatching { JSONObject(answer.json) }.getOrNull()
+        val error = read?.optJSONObject("error")
+        when {
+            read == null -> "The RVAH Tor app gave an answer RVAH cannot read"
+            error == null || error.optString("code") == "bad_request" -> null
+            else -> error.optString("message").ifEmpty { "The RVAH Tor app cannot take a stream now" }
+        }
+    }
+}
+
+/** No companion to call: no such provider, or one that is not RVAH Tor signed like this app. */
+internal class NoCompanion : Exception()
+
+/**
+ * One call to the companion's provider, read as an answer. [ask] returns
+ * the provider's JSON, null when it sent none, and throws what the platform
+ * throws. Only the kind of a failure is passed on: its text can name the
+ * provider.
+ */
+internal fun companionAnswer(ask: () -> String?): CompanionAnswer = try {
+    ask()?.let { CompanionAnswer.Json(it) } ?: CompanionAnswer.Failed("no answer")
+} catch (_: NoCompanion) {
+    CompanionAnswer.Missing
+} catch (_: SecurityException) {
+    // Installed, and it will not have this app: signed with another key.
+    CompanionAnswer.Missing
+} catch (e: Exception) {
+    // The provider died meanwhile, or is from before this method: a call
+    // that failed, which may work when asked again.
+    CompanionAnswer.Failed(e.javaClass.simpleName)
+}
+
+/**
+ * The companion app (RVAH Tor), reached through its content provider. A
+ * signature permission keeps other apps out of the companion; the check
+ * here keeps another app from standing in for it, since what is asked of
+ * it names what the person watches.
+ *
+ * The provider is held by an unstable reference: Android kills the clients
+ * of a provider whose process dies, unless their hold on it is unstable,
+ * and a companion that crashes must not take RVAH with it.
+ */
+class CompanionClient(context: Context) : CompanionChannel {
+    private val app = context.applicationContext
+
+    override fun call(method: String, arg: String): CompanionAnswer = companionAnswer {
+        val packages = app.packageManager
+        @Suppress("DEPRECATION")
+        val owner = packages.resolveContentProvider(AUTHORITY, 0)?.packageName
+        if (owner != PACKAGE || packages.checkSignatures(app.packageName, PACKAGE) != PackageManager.SIGNATURE_MATCH) {
+            throw NoCompanion()
+        }
+        val client = app.contentResolver.acquireUnstableContentProviderClient(AUTHORITY) ?: throw NoCompanion()
+        try {
+            client.call(method, arg, null)?.getString("json")
+        } finally {
+            @Suppress("DEPRECATION")
+            client.release()
+        }
     }
 
     private companion object {
-        val PROVIDER: Uri = Uri.parse("content://com.rvah.tor.stream")
+        const val AUTHORITY = "com.rvah.tor.stream"
+        const val PACKAGE = "com.rvah.tor"
     }
 }
 
@@ -87,6 +171,14 @@ internal fun companionProgress(status: CompanionStatus): String = when {
 /** A companion stream that will not play, with the sentence to show for it. */
 internal class CompanionFailed(val reason: String) : Exception(reason)
 
+/**
+ * The companion cannot stream anything now, with the sentence to show for
+ * it: it is missing, does not answer, or has no Tor. Unlike
+ * [CompanionFailed] it is no verdict on a release, and no other release is
+ * tried.
+ */
+internal class CompanionDown(val reason: String) : Exception(reason)
+
 /** A stream with no file after this long is a failed release: the next one is tried. */
 internal const val COMPANION_START_LIMIT_MS = 60_000L
 
@@ -102,8 +194,11 @@ internal const val COMPANION_POLL_MS = 250L
  * A stream that is dead, unknown to the companion, or without a file after
  * [limitMs] fails with [CompanionFailed] and is stopped first; so is one
  * nobody is waiting for any more ([wanted] turned false), which ends with a
- * [CancellationException]. One call that fails is asked again. Call off the
- * main thread.
+ * [CancellationException]. One call that fails is asked again.
+ *
+ * When the wait ends for the companion's own reasons it fails with
+ * [CompanionDown]: the companion is gone, it has not answered at the limit,
+ * or Tor is still connecting then. Call off the main thread.
  */
 internal fun awaitCompanionStream(
     channel: CompanionChannel,
@@ -118,20 +213,25 @@ internal fun awaitCompanionStream(
     fun stop() {
         channel.call("stop", streamId)
     }
+    // Of the last look: whether the companion answered, and how far the start was.
+    var silent = false
+    var stage: String? = null
     while (true) {
         if (!wanted()) {
             stop()
             throw CancellationException("the player was left")
         }
+        silent = false
         when (val answer = channel.call("status", streamId)) {
-            is CompanionAnswer.Missing -> throw CompanionFailed("The RVAH Tor app is not installed")
-            is CompanionAnswer.Failed -> Unit
+            is CompanionAnswer.Missing -> throw CompanionDown(COMPANION_NOT_INSTALLED)
+            is CompanionAnswer.Failed -> silent = true
             is CompanionAnswer.Json -> {
                 val status = CompanionStatus.parse(answer.json)
                 if (status == null) {
                     stop()
                     throw CompanionFailed("The stream stopped")
                 }
+                stage = status.stage
                 progress(companionProgress(status))
                 if (status.state == "dead") {
                     stop()
@@ -149,10 +249,48 @@ internal fun awaitCompanionStream(
         }
         if (pacing.now() - began >= limitMs) {
             stop()
-            throw CompanionFailed("This release did not start within a minute")
+            when {
+                silent -> throw CompanionDown(COMPANION_SILENT)
+                // The next release would wait for the same Tor.
+                stage == "tor" -> throw CompanionDown("Tor did not connect within a minute")
+                else -> throw CompanionFailed("This release did not start within a minute")
+            }
         }
         pacing.pause(everyMs)
     }
+}
+
+/**
+ * Stop every stream the companion runs, except those in [keep] that are
+ * alive. RVAH is the companion's only host, and the companion runs one
+ * stream at a time: anything else running there has nobody watching it and
+ * would have the next `prepare` refused. Such a stream is left by an app
+ * that was killed, by a start that was abandoned, or by an add-on whose call
+ * failed after the companion had begun. A dead stream is stopped even when
+ * kept: asked for again, it would only be found dead.
+ *
+ * Does nothing when the companion cannot list its streams. Call off the
+ * main thread.
+ */
+internal fun stopOtherStreams(channel: CompanionChannel, keep: Set<String>) {
+    val answer = channel.call("list", "") as? CompanionAnswer.Json ?: return
+    val streams = runCatching { JSONObject(answer.json).optJSONArray("streams") }.getOrNull() ?: return
+    for (index in 0 until streams.length()) {
+        val stream = streams.optJSONObject(index) ?: continue
+        val id = stream.optString("stream_id")
+        if (id.isEmpty()) continue
+        if (id !in keep || stream.optString("state") == "dead") channel.call("stop", id)
+    }
+}
+
+/**
+ * A playback that was prepared and that nobody will play: its stream is
+ * stopped at the companion, and its session ended at the core. Call off the
+ * main thread.
+ */
+internal fun abandonPrepared(prepared: NativePreparedPlayback, core: AndroidCoreInterface, companion: CompanionChannel) {
+    prepared.companionStream?.let { runCatching { companion.call("stop", it) } }
+    runCatching { core.stopPlayback(prepared.sessionId) }
 }
 
 /** Whether the companion still runs the stream it called [streamId]: it knows it, and it is not dead. */

@@ -154,7 +154,13 @@ class CompanionTest {
 
     @Test fun aMissingCompanionSaysSo() {
         val companion = Scripted(CompanionAnswer.Missing)
-        assertEquals("The RVAH Tor app is not installed", failure(companion))
+        try {
+            awaitCompanionStream(companion, id, {}, { true }, FakePacing())
+            fail("expected the wait to end")
+        } catch (e: CompanionDown) {
+            // Not a failed release: no other release would do better.
+            assertEquals("The RVAH Tor app is not installed", e.reason)
+        }
         assertTrue(companion.stops.isEmpty())
     }
 
@@ -166,7 +172,12 @@ class CompanionTest {
         )
         assertEquals(5L, awaitCompanionStream(recovering, id, {}, { true }, FakePacing()).fileBytes)
         val broken = Scripted(CompanionAnswer.Failed("the provider threw"))
-        assertEquals("This release did not start within a minute", failure(broken))
+        try {
+            awaitCompanionStream(broken, id, {}, { true }, FakePacing())
+            fail("expected the wait to end")
+        } catch (e: CompanionDown) {
+            assertEquals("The RVAH Tor app does not answer", e.reason)
+        }
     }
 
     @Test fun torIsKeptWarmOnlyWhenAnAddOnWantsTheCompanion() {

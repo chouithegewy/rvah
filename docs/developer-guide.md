@@ -96,8 +96,9 @@ permission set it had before these existed.
 
 RVAH Tor (`rvah-tor/` in this repository) is a companion app that streams a
 torrent to the player through Tor. A `debrid` add-on can have it play a
-release where another would ask a debrid service. The add-on hands over an
-info hash and gets a stream id back. It never gets an address: not the
+release where another would ask a debrid service; an add-on can also
+answer a plain `resolve` with such a stream. The add-on hands over an info
+hash and gets a stream id back. It never gets an address: not the
 companion's, not a peer's, not a tracker's beyond the ones it sends.
 
 ```toml
@@ -112,26 +113,50 @@ the companion and returns its JSON answer. An add-on may use two methods:
 
 | Method | `arg` | Answer |
 |---|---|---|
-| `prepare` | JSON: `info_hash` (40 hex digits), `name`, `season`, `episode`, `runtime_s`, `trackers`; every key written, the unknown ones `null` | `{"stream_id": "<16 hex digits>"}` at once, or `{"error": {"code", "message"}}` |
+| `prepare` | JSON: `info_hash` (40 hex digits), `name`, `season`, `episode`, `runtime_s`, `trackers`; every key written, the unknown ones `null` | `{"stream_id": "<16 hex digits>"}`, or `{"error": {"code", "message"}}` |
 | `status` | the stream id | the stream's status: `state` is `starting`, `ready` or `dead`, with `stage`, `peers_found`, `buffered_s`, `needed_s`, `file_name`, `file_bytes`, `dead_reason` |
 
 Any other method is refused. Without the permission the call fails with
 `PermissionDenied`, and on a host without the companion app (the desktop
-app, or a TV where it is not installed) with `NotFound`; answer
-`Unavailable` with a reason the person can read.
+app, or a TV where it is not installed) with `NotFound`.
+
+`prepare` answers as soon as Tor has begun to connect, long before a peer
+is found; when Tor was not running that can take five seconds. Its error
+codes:
+
+| `code` | Meaning |
+|---|---|
+| `bad_request` | what was asked cannot be prepared: the info hash is not 40 hex digits |
+| `tor_down` | Tor has not begun to connect |
+| `low_storage` | too little free storage for a cache |
+| `busy` | another stream is still running, or the cache is being cleared |
+| `stopped` | the companion is shutting down |
+
+**When the companion will not take the stream, answer `Unavailable`** with
+its message, or with the host's when the call itself failed. Do not fail
+the call: an error counts toward quarantine, and none of this is the
+add-on's fault. The host carried the call and knows which it was. For
+every case but `bad_request` it ends the tries there and shows the
+companion's reason once, since no other release would do better; for
+`bad_request` the add-on's answer stands and the next release is tried.
 
 In a wasm add-on, `rvah_addon_sdk::guest::companion_prepare` writes the
 request and reads the id, and `guest::companion_status` reads a status:
 
 ```rust
-let stream = guest::companion_prepare(host, &CompanionPrepare {
+let request = CompanionPrepare {
     info_hash: release.info_hash.clone(),
     name: release.name.clone(),
     season,
     episode,
     runtime_s: None,
     trackers: release.trackers.clone(),
-})?;
+};
+let stream = match guest::companion_prepare(host, &request) {
+    Ok(stream) => stream,
+    // Missing, or it will not take the stream: not this add-on's failure.
+    Err(e) => return Ok(ResolveResult::unavailable(e.message)),
+};
 let url = Protocol::companion_reference(&stream).ok_or_else(|| /* malformed */)?;
 // A source with `protocol: Protocol::Companion` and that url.
 ```
@@ -160,7 +185,10 @@ Answer `resolve_release` with that source and nothing else to wait for:
   the `prepare` request. An empty list is left out on the wire, so
   releases from older add-ons read as before.
 - **One stream at a time.** The companion refuses `prepare` for a second
-  hash while a stream runs. The host stops the old one first.
+  hash while a stream runs (`busy`). Before the host asks an add-on with
+  the permission for something to play, it stops whatever else runs at the
+  companion; a stream an add-on began and did not answer with is stopped
+  the same way.
 
 ## Build, sign, package
 
@@ -192,7 +220,7 @@ end-to-end.
 `rvah-app` executes installed **wasm** add-ons in the Wasmtime sandbox
 (ABI v0.1: `rvah_alloc`/`rvah_invoke` exports, JSON-serialized ops; the
 `env.rvah_host_call` import dispatches the full `HostApi` — `http_fetch`,
-`setting_get`, `secret_get`, `storage_*`, `log`). The bridge enforces the
+`setting_get`, `secret_get`, `storage_*`, `log`, `companion_call`). The bridge enforces the
 manifest's allowlist (with DNS pinning), storage quota, declared secrets,
 and capability gating; memory, fuel, and wall-clock limits contain the
 guest. Each call gets 50 M fuel (`DEFAULT_FUEL`), and a `sources` call

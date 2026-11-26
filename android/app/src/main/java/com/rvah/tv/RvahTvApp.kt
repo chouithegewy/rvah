@@ -260,6 +260,7 @@ private fun AppNavigation(
             .onSuccess { (listed, wanted) ->
                 addons = listed
                 companionWanted = wanted
+                owner.companionWanted = wanted
                 addonsError = null
             }
             .onFailure { addonsError = it.userMessage() }
@@ -458,16 +459,17 @@ private fun AppNavigation(
             target = current,
             prepare = { progress, wanted ->
                 val pick = current.release
+                val held = { owner.companionStream }
                 if (pick == null) {
-                    // A list left a moment ago may still be stopping what it began before Play.
-                    RealAheadQueue.settle()
-                    core.preparePlayback(current.addonId, current.itemId, current.title)
+                    prepareTitle(core, current.addonId, current.itemId, current.title, progress, wanted, companion = companion, held = held)
                 } else {
                     // A release that cannot play hands over to the next one listed.
-                    prepareFirstPlayable(core, pick, sources, current.title, progress, wanted, companion = companion)
+                    prepareFirstPlayable(core, pick, sources, current.title, progress, wanted, companion = companion, held = held)
                 }
             },
             companion = companion,
+            // On the queue the next Play waits for: its stream is stopped before another is begun.
+            abandon = { prepared -> RealAheadQueue.run { abandonPrepared(prepared, core, companion) } },
             // When no release plays, back to the list, each one tried marked.
             onPrepareFailed = current.release?.let { pick ->
                 { message: String ->
@@ -795,6 +797,8 @@ private fun PlayerScreen(
     onExit: () -> Unit,
     /** Asked where a companion stream's start stands, until its first picture. */
     companion: CompanionChannel,
+    /** Ends what was prepared when this screen was left before it could play it. */
+    abandon: (NativePreparedPlayback) -> Unit,
 ) {
     var started by remember(target) { mutableStateOf(false) }
     var resolving by remember(target) { mutableStateOf("Resolving video…") }
@@ -820,7 +824,7 @@ private fun PlayerScreen(
     var web by remember(target) { mutableStateOf<NativePreparedPlayback?>(null) }
     LaunchedEffect(target) {
         val job = coroutineContext.job
-        onIo { prepare({ resolving = it }, { job.isActive }) }.onSuccess {
+        onIoOwned(abandon) { prepare({ resolving = it }, { job.isActive }) }.onSuccess {
             started = true
             if (it.isWeb) {
                 web = it
@@ -1409,6 +1413,20 @@ internal suspend fun <T> onIo(block: () -> T): Result<T> = try {
     throw cancelled
 } catch (error: Throwable) {
     Result.failure(error)
+}
+
+/**
+ * [onIo] for a block that makes something somebody must end. When the
+ * caller is cancelled in the moment the block finishes, its result is
+ * discarded and the caller never sees it: [abandon] gets it then.
+ */
+internal suspend fun <T : Any> onIoOwned(abandon: (T) -> Unit, block: () -> T): Result<T> {
+    val made = java.util.concurrent.atomic.AtomicReference<T?>()
+    try {
+        return onIo { block().also(made::set) }.also { made.set(null) }
+    } finally {
+        made.getAndSet(null)?.let(abandon)
+    }
 }
 
 @Composable

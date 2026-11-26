@@ -23,7 +23,7 @@ class MainActivity : ComponentActivity() {
         silenceFrom(intent)
         // The companion app (RVAH Tor), when it is installed: add-ons with the
         // permission have it stream releases, and the player reads them from it.
-        val companion = CompanionClient(applicationContext)
+        val companion = WatchedCompanion(CompanionClient(applicationContext))
         owner = RvahPlayerOwner(this, lifecycleScope).also { it.companion = companion }
         // While RVAH is in front and an add-on may use the companion, its Tor is
         // kept running: starting it takes seconds a start has not got.
@@ -31,9 +31,10 @@ class MainActivity : ComponentActivity() {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 while (true) {
                     val asked = withContext(Dispatchers.IO) {
-                        runCatching { keepWarm(companion) { owner.core?.wantsCompanion() == true } }.getOrDefault(false)
+                        runCatching { keepWarm(companion) { owner.companionWanted } }.getOrDefault(false)
                     }
-                    // Until the core is open and says an add-on wants it, look again soon.
+                    // Until the add-ons are listed and one of them wants it, look again soon:
+                    // a flag the screens keep, so nothing is asked of the core for it.
                     delay(if (asked) WARM_EVERY_MS else 5_000)
                 }
             }
