@@ -1587,3 +1587,109 @@ fn a_sources_search_gets_more_fuel_than_other_calls() {
         ]
     );
 }
+
+fn companion_source(stream_id: &str) -> rvah_addon_sdk::PlayableSource {
+    let mut source = rvah_testkit::mp4_source(
+        &rvah_addon_sdk::Protocol::companion_reference(stream_id).unwrap(),
+    );
+    source.protocol = rvah_addon_sdk::Protocol::Companion;
+    source
+}
+
+impl World {
+    /// A debrid add-on that answers every release with a companion stream.
+    fn add_companion_addon(&mut self, id: &str, declares_companion: bool) {
+        let provider = Arc::new(rvah_testkit::DebridProvider::new(
+            rvah_addon_sdk::ResolveResult::Playables(vec![companion_source("0123456789abcdef")]),
+        ));
+        if !declares_companion {
+            self.add_addon(id, &["debrid"], provider, vec![Capability::Debrid]);
+            return;
+        }
+        let (pkg, sig, pubkey) =
+            rvah_testkit::write_companion_fixture_package(self._tmp.path(), id, &["debrid"]);
+        self.core
+            .manager
+            .install(&pkg, &sig, &pubkey, InstallDecision::Approve)
+            .unwrap();
+        self.core.register_runtime(
+            id,
+            Box::new(InProcessRuntime::new(provider, vec![Capability::Debrid])),
+            Arc::new(NoopHost::default()),
+        );
+    }
+
+    fn prepare_companion_release(
+        &mut self,
+        id: &str,
+        capabilities: rvah_core::PlaybackCapabilities,
+    ) -> Result<rvah_core::PreparedPlayback, CoreError> {
+        self.core.prepare_release(
+            id,
+            &release("A.Film.2026.1080p", &"c".repeat(40)),
+            None,
+            None,
+            ("org.themoviedb.discover", "movie:1"),
+            capabilities,
+        )
+    }
+}
+
+const COMPANION_ADDON: &str = "com.rvah.fixtures.tor";
+
+#[test]
+fn a_companion_stream_plays_from_an_add_on_that_declared_it() {
+    let mut w = World::new();
+    w.add_companion_addon(COMPANION_ADDON, true);
+    let prepared = w
+        .prepare_companion_release(
+            COMPANION_ADDON,
+            rvah_core::PlaybackCapabilities::android_tv(),
+        )
+        .unwrap();
+    assert_eq!(
+        prepared.source.protocol,
+        rvah_addon_sdk::Protocol::Companion
+    );
+    assert_eq!(
+        prepared.source.url,
+        "rvah+companion://stream/0123456789abcdef"
+    );
+}
+
+#[test]
+fn a_companion_stream_is_refused_from_an_add_on_without_the_permission() {
+    let mut w = World::new();
+    w.add_companion_addon(COMPANION_ADDON, false);
+    let error = w
+        .prepare_companion_release(
+            COMPANION_ADDON,
+            rvah_core::PlaybackCapabilities::android_tv(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CoreError::SourceRejected(rvah_player::SourceRejection::CompanionNotDeclared(ref id))
+                if id == COMPANION_ADDON
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("companion"), "{error}");
+}
+
+#[test]
+fn a_host_without_a_companion_plays_no_companion_stream() {
+    let mut w = World::new();
+    w.add_companion_addon(COMPANION_ADDON, true);
+    let error = w
+        .prepare_companion_release(COMPANION_ADDON, rvah_core::PlaybackCapabilities::media3())
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CoreError::SourceRejected(rvah_player::SourceRejection::UnsupportedProtocol(_))
+        ),
+        "{error:?}"
+    );
+}

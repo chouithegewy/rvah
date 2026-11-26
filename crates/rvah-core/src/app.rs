@@ -769,9 +769,13 @@ impl<B: PlayerBackend> AppCore<B> {
         // Only an add-on that declared it may have a page opened full screen.
         let may_open_web = sources.iter().any(|s| s.protocol == Protocol::Web)
             && self.installed_manifest(resolver)?.permissions.web;
+        // And only one that declared it may hand over a companion stream.
+        let may_use_companion = sources.iter().any(|s| s.protocol == Protocol::Companion)
+            && self.installed_manifest(resolver)?.permissions.companion;
         let policy = SourcePolicy {
             dash: capabilities.dash,
             web: capabilities.web,
+            companion: capabilities.companion,
         };
         let now = unix_now();
         let mut last_rejection: Option<SourceRejection> = None;
@@ -784,6 +788,10 @@ impl<B: PlayerBackend> AppCore<B> {
             }
             if s.protocol == Protocol::Web && !may_open_web {
                 last_rejection = Some(SourceRejection::WebNotDeclared(resolver.to_string()));
+                return false;
+            }
+            if s.protocol == Protocol::Companion && !may_use_companion {
+                last_rejection = Some(SourceRejection::CompanionNotDeclared(resolver.to_string()));
                 return false;
             }
             match validate_source_with(s, now, policy) {
