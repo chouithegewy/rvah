@@ -143,6 +143,13 @@ add-ons run through Wasmi with the same `.rvah` JSON ABI, fuel budget, memory
 ceiling, permission bridge, and signed-package policy as desktop. See
 `android/README.md` for prerequisites and build commands.
 
+An add-on that declared the `companion` permission can have a release
+streamed by a second app, RVAH Tor (`rvah-tor/`), which fetches a torrent
+through Tor and serves it to the player from a content provider. The add-on
+passes an info hash through the host and gets an opaque stream id; it never
+gets an address. `docs/developer-guide.md` has the add-on's side, and
+`rvah-tor/README.md` the companion's.
+
 ## Repositories
 
 Publish: `rvah repo-index <packages-dir> -o index.json --key signing.key`.

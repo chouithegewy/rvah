@@ -3,8 +3,10 @@
 A separate Tor streaming companion for Android TV, with a Linux test CLI.
 Given an info hash, the core selects one video, downloads a moving window into
 a bounded cache, and exposes cancellable random-access reads. The Android app
-serves those reads through a seekable content URI. The RVAH catalogue and player
-integration remain a separate phase; this does not change the main app.
+serves those reads through a seekable content URI. RVAH's side is in the main
+tree: an add-on permission and host call, and the TV app's waiting, playing and
+stopping of such a stream (`docs/developer-guide.md`, `android/README.md`). No
+add-on in this repository uses it, and nothing has played end to end yet.
 
 This directory is an independent Cargo workspace.
 

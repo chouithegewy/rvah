@@ -144,7 +144,7 @@ Stream hand-off to the player:
 |---|---|---|
 | Companion app | New APK, own process | Tor, torrent engine, cache, content provider, foreground service |
 | Companion core | Rust crate inside it | `arti` + `librqbit`, window, cache, tracker rules, tunnel rule |
-| RVAH host changes | RVAH TV app and core | A companion call for add-ons, an opaque playable reference, a seekable data source, a waiting screen |
+| RVAH host changes | RVAH TV app and core | A companion call for add-ons, an opaque playable reference, a waiting screen (the seekable data source planned here was not needed) |
 | Streaming add-on | Private add-ons repo | Debrid-style `resolve_release` that asks the companion |
 
 ### Flow
@@ -170,9 +170,10 @@ Stream hand-off to the player:
    and plays when it has enough; the waiting screen stays up until its
    first picture. *(Changed 2026-11-25; it was "on `ready` RVAH plays". A
    player that opens early reads the file's start and the index at its end
-   while the first seconds arrive. On a Fire TV the 6 Mbit/s test film
-   played 7.6 to 9.4 s after the request that way, and 8.3 to 10.8 s when
-   the player waited for `ready`; four starts each.)* `ready` stays in the
+   while the first seconds arrive. On a Fire TV with Tor running, the
+   6 Mbit/s test film played 6.3 to 9.9 s after the request that way, in
+   six starts; when the player waited for `ready`, after 8.2 to 9.3 s in
+   five starts and 12.8 s in a sixth.)* `ready` stays in the
    status for hosts and players that want it: ten seconds buffered, or
    five when the stream fills fast. On `dead`, or after the start limit,
    RVAH treats the release as failed and moves to the next one, as its
@@ -182,7 +183,9 @@ Stream hand-off to the player:
    the window: the companion fetches what the player asks for next.
 7. When playback ends or the player is released, RVAH tells the companion to
    stop the stream. A stream with no reads for 10 minutes is stopped by the
-   companion itself.
+   companion itself. *(As built: RVAH stops the stream when the player is
+   left, plays something else, or is released; not at the film's last
+   frame, from which a person can still seek back.)*
 
 ### Companion app (Android)
 
@@ -437,6 +440,60 @@ than the video plays, more of the window is.
 - The check that add-ons cannot reach local or private addresses stays
   untouched.
 
+#### As built (phase 2, 2026-11-25)
+
+The plan is `docs/superpowers/plans/2026-11-25-rvah-host-companion.md`; what
+an add-on author needs is in `docs/developer-guide.md`. Where the result
+differs from the list above, or settles what it left open:
+
+- **The reference** an add-on returns is `rvah+companion://stream/<id>`,
+  the id being the 16 lowercase hex digits the companion answered. The
+  core accepts exactly that form, and only from an add-on that declared
+  the permission, on a platform that has a companion (Android TV). The
+  Android layer hands the player `content://com.rvah.tor.stream/stream/<id>`.
+- **No data source of RVAH's own.** The companion's provider hands out a
+  seekable descriptor, and Media3's content source seeks in it, which is
+  how the companion's test player has played and seeked from the start.
+  The container is found by reading it; the file name is not needed.
+- **The companion call** carries a method name and a text argument and
+  returns the companion's JSON. On Android the Rust host calls back into
+  the app, which makes one `ContentResolver.call` on the provider. A
+  companion that is missing, or signed with another key, is "not
+  installed" to the add-on and to the person.
+- **The waiting** has two halves. Choosing a release waits, four times a
+  second, until the stream's status names its file, for at most 60 s; a
+  stream that is dead, unknown, or late is stopped and the next release
+  tried, with its reason shown in the list and nothing remembered as
+  refused. The player screen then shows the companion's line ("Finding
+  peers · 14 found", "Buffering 3 s of 5 s") until the first picture.
+- **Tor is kept up** by a `warm` call at once and every five minutes while
+  RVAH is in front and an enabled add-on declared the permission; the
+  companion holds for ten minutes from each call.
+- **Prepare before Play** is a setting of the app's own ("Prepare the first
+  source before Play"), off until switched on and shown only while an
+  add-on may use the companion. It does less than "has it prepared"
+  suggests: the add-on is asked for the first release as soon as the list
+  shows one, which begins the stream at the companion, and the session the
+  core opened for it is ended at once. Play then asks the add-on again and
+  finds the stream running, because the companion answers `prepare` for a
+  hash it is already streaming with the same stream. Nothing prepared is
+  handed from the list to the player: the core keeps one playback session,
+  which a later prepare replaces, so a playback held for later could be
+  replaced under the player. The stream begun is stopped when another
+  release is played, the list or the app is left, or another title's list
+  is opened; all of it runs on one queue, which the player waits for
+  before it prepares anything, since the companion runs one stream at a
+  time. A stream the companion gave up meanwhile (ten minutes unread) is
+  stopped at Play so that it starts afresh. A release the add-on cannot
+  play is marked in the list as a try would mark it.
+- **The install screen** names the permission: "start streams through the
+  RVAH Tor app".
+- **Not shown on a device yet.** The pieces are unit tested (the core, the
+  host call, the Android boundary, the waiting, prepare before Play), and
+  the companion's `warm` method with them. Nothing has played end to end:
+  that needs an add-on that returns a companion source, which is phase 3,
+  and RVAH and the companion installed side by side under one signing key.
+
 ### Streaming add-on (private repo)
 
 - Capability `debrid`: `resolve_release(release, season, episode)`.
@@ -505,8 +562,8 @@ player's normal buffering state.
   goal. Sixty seconds, the limit this design started with, is too long
   (2026-11-25). Measured that morning on a Fire TV: 15 to 26 s to "ready"
   with a warm or fresh Tor state, and 1.4 s more to the first picture. By
-  the evening, with Tor already running: 6 to 8 s to playback for a
-  1.2 Mbit/s film and 7.6 to 9.4 s for a 6 Mbit/s one when the player
+  the evening, with Tor already running: 5.5 to 6.9 s to playback for a
+  1.2 Mbit/s film and 6.3 to 9.9 s for a 6 Mbit/s one when the player
   opens as soon as the file is known; 4 to 6 s more when Tor has to start
   first. See `rvah-tor/docs/measurements/2026-11-firetv.md`.
 - When a stream is too slow for its bitrate: point many tunnels at the same

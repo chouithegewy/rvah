@@ -99,6 +99,35 @@ non-square pixels. Media3 text cues are drawn in a separate Compose overlay;
 choosing an online subtitle explicitly enables text, marks that external track
 as preferred, and resumes the same playback position.
 
+## Streams from the companion app
+
+An add-on that declared `companion = true` can answer a release with a
+stream that RVAH Tor (`rvah-tor/android`) fetches through Tor. RVAH reaches
+that app through its content provider, which is guarded by a signature
+permission: **both apps must be signed with the same key**, as two debug
+builds from one machine are. Without the companion, or with one signed
+otherwise, such a release fails with "The RVAH Tor app is not installed"
+and the next one is tried.
+
+- Choosing a release waits until the companion knows the stream's file,
+  reading its status four times a second, for a minute at most. The player
+  then opens the stream and shows the companion's progress ("Finding peers
+  · 14 found", "Buffering 3 s of 5 s") until the first picture.
+- The stream is stopped at the companion when the player is left or plays
+  something else.
+- While RVAH is in front and such an add-on is enabled, it asks the
+  companion every five minutes to keep Tor running, since starting Tor
+  takes longer than a start should.
+- Settings shows "Prepare the first source before Play" while such an
+  add-on is enabled; it is off until switched on. With it on, the first
+  release of a sources list is begun at the companion as soon as the list
+  shows it, and stopped when another is played or the list is left
+  (`SourcesState.prepareAhead` in `Sources.kt`).
+
+The waiting, the progress lines, the stop rule and the setting's rules are
+JVM-tested (`CompanionTest`, `ReleaseChoiceTest`, `PrepareAheadTest`). No
+stream has been played from the companion in RVAH on a device yet.
+
 ## Emulator
 
 `android/tv-emulator.sh` runs the app on an Android TV emulator (API 36,

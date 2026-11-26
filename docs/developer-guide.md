@@ -37,7 +37,8 @@ toward quarantine, and the TV waits and asks again for the same release.
 Host services come through the `HostApi` context handed to every call:
 `http_fetch` (allowlisted domains only), `setting_get`, `secret_get`
 (declared secrets only), `storage_get/set/delete` (quota'd), `log`
-(redacted). There is no other I/O: no sockets, no filesystem, no processes.
+(redacted), and `companion_call` for add-ons that declared `companion`
+(below). There is no other I/O: no sockets, no filesystem, no processes.
 
 ## Signing in (`auth`)
 
@@ -84,6 +85,82 @@ compatible with the host, bare-domain network entries (no schemes/paths;
 `*.` wildcards match subdomains only), and explicit user approval of the
 permission block. Updates that change the permission set require
 re-approval.
+
+Two more permissions are off unless declared, and the install screen names
+each: `web = true` (the add-on may have a page opened full screen in the web
+player) and `companion = true` (it may have the companion app start
+streams; next section). An add-on that declares neither keeps the
+permission set it had before these existed.
+
+## Streaming through the companion app (`companion`)
+
+RVAH Tor (`rvah-tor/` in this repository) is a companion app that streams a
+torrent to the player through Tor. A `debrid` add-on can have it play a
+release where another would ask a debrid service. The add-on hands over an
+info hash and gets a stream id back. It never gets an address: not the
+companion's, not a peer's, not a tracker's beyond the ones it sends.
+
+```toml
+[permissions]
+companion = true
+```
+
+At install the person reads "start streams through the RVAH Tor app".
+
+The host function is `companion_call(method, arg)`, which passes text to
+the companion and returns its JSON answer. An add-on may use two methods:
+
+| Method | `arg` | Answer |
+|---|---|---|
+| `prepare` | JSON: `info_hash` (40 hex digits), `name`, `season`, `episode`, `runtime_s`, `trackers`; every key written, the unknown ones `null` | `{"stream_id": "<16 hex digits>"}` at once, or `{"error": {"code", "message"}}` |
+| `status` | the stream id | the stream's status: `state` is `starting`, `ready` or `dead`, with `stage`, `peers_found`, `buffered_s`, `needed_s`, `file_name`, `file_bytes`, `dead_reason` |
+
+Any other method is refused. Without the permission the call fails with
+`PermissionDenied`, and on a host without the companion app (the desktop
+app, or a TV where it is not installed) with `NotFound`; answer
+`Unavailable` with a reason the person can read.
+
+In a wasm add-on, `rvah_addon_sdk::guest::companion_prepare` writes the
+request and reads the id, and `guest::companion_status` reads a status:
+
+```rust
+let stream = guest::companion_prepare(host, &CompanionPrepare {
+    info_hash: release.info_hash.clone(),
+    name: release.name.clone(),
+    season,
+    episode,
+    runtime_s: None,
+    trackers: release.trackers.clone(),
+})?;
+let url = Protocol::companion_reference(&stream).ok_or_else(|| /* malformed */)?;
+// A source with `protocol: Protocol::Companion` and that url.
+```
+
+Answer `resolve_release` with that source and nothing else to wait for:
+
+- **Do not wait for the stream.** `prepare` returns before Tor has found a
+  peer. The host reads the status itself, shows the person how far the
+  start is, opens the stream as soon as its file is known, and tells the
+  companion to stop it when playback is left. A stream that dies, or has no
+  file after a minute, is a failed release: the host tries the next one,
+  and does not remember this one as refused.
+- **The reference is exactly** `rvah+companion://stream/<id>`, the id being
+  the 16 lowercase hex digits `prepare` returned. Anything else is
+  rejected, and so is a companion source from an add-on that did not
+  declare the permission. The host turns the reference into the address
+  the player reads; the add-on does not see it.
+- **`resolve_release` may be called twice for one release.** With the
+  setting "Prepare the first source before Play" on, the TV asks for the
+  first release of a list as soon as it is shown, and again when it is
+  played. `prepare` answers both with the same stream while it runs, so an
+  add-on that only passes the release on needs nothing for this. The
+  release asked for early may never be played; the host stops its stream.
+- **Trackers.** `Release` has an optional `trackers` list, which a
+  `sources` add-on fills when the site names them, and which belongs in
+  the `prepare` request. An empty list is left out on the wire, so
+  releases from older add-ons read as before.
+- **One stream at a time.** The companion refuses `prepare` for a second
+  hash while a stream runs. The host stops the old one first.
 
 ## Build, sign, package
 
