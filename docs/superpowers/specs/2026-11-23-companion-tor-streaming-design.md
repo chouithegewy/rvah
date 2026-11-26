@@ -512,18 +512,49 @@ differs from the list above, or settles what it left open:
   take RVAH with it.
 - **The install screen** names the permission: "start streams through the
   RVAH Tor app".
-- **Known and left for phase 3**, which brings the first device run:
-  1. *The stream is read through Media3's content source*, which holds a
-     stable reference to the provider while the descriptor is open. If
-     the companion's process dies during playback, Android can kill RVAH
-     with it. A data source of RVAH's own, opened through an unstable
-     client, is needed after all: for that, not for seeking.
-  2. *A start is not supervised once the player has opened the stream.*
-     The wait ends when the file is known; a stream that dies after that,
-     or never delivers, ends in a player error, not in the next release.
-  3. *A film paused for more than ten minutes cannot go on*: the
+- **Known after phase 2 and built in phase 3** (below):
+  1. *The stream was read through Media3's content source*, which holds a
+     stable reference to the provider while the descriptor is open. When
+     the companion's process dies during playback, Android kills RVAH
+     with it; seen on the first device run.
+  2. *A start was not supervised once the player had opened the stream.*
+     The wait ended when the file was known; a stream that died after
+     that ended in a player error, not in the next release.
+  3. *A film paused for more than ten minutes could not go on*: the
      companion stops a stream nobody reads, and the player's reopen
-     fails. It has to be picked again; the position is kept.
+     failed.
+
+#### As built (phase 3, 2026-11-25)
+
+The plan is `docs/superpowers/plans/2026-11-25-rvah-companion-end-to-end.md`;
+the first run on a device is in
+`rvah-tor/docs/measurements/2026-11-rvah-end-to-end.md`.
+
+- **The title's runtime reaches the add-on.** `resolve_release` carries
+  `runtime_secs` when the details gave one, and the add-on passes it to
+  `prepare`: the companion sizes a stream by it, and an add-on can tell
+  what a release's size means.
+- **A data source of RVAH's own** reads a companion stream through an
+  unstable provider client, after checking that the provider is the
+  companion signed like RVAH. A companion that dies is then a read that
+  fails. This is the data source the design listed at first, for a reason
+  it did not name: seeking never needed it.
+- **A start is watched to its first picture**, four times a second, as
+  part of the release tries. A dead or unknown stream, a player that
+  gives up, or a minute from Play without a picture fails the release:
+  it is marked and the next one tried. The companion's own trouble ends
+  the tries.
+- **A stream the companion gave up during the film is prepared again.**
+  When the player fails and the stream is gone, RVAH asks the add-on for
+  the same release once more and plays on from where the film was; not
+  twice within a minute. This is what a pause of more than ten minutes
+  comes to, and a crash of the companion.
+- **The player keeps the screen on** while a film starts or plays. It had
+  not, for any source; a device that dreams on a timer put its
+  screensaver over the film.
+- **A debug build can be told to play a release** by an intent, through
+  the first enabled `debrid` add-on, and logs each step of a start with
+  the milliseconds since Play. That is how the device run was timed.
 - **Not shown on a device yet.** The pieces are unit tested (the core, the
   host call, the Android boundary, the waiting, prepare before Play), and
   the companion's `warm` method with them. Nothing has played end to end:
@@ -540,6 +571,15 @@ differs from the list above, or settles what it left open:
 - `account_status`: whether the companion is installed and Tor is up.
 - Settings: a size limit per hour of video *(call: default about 4 GiB per
   hour, roughly 9 Mbit/s)*, since a single tunnel carries 4–13 Mbit/s.
+
+*As built (2026-11-25):* the add-on does the first, second and fourth of
+these, with no network permission at all. A release over the limit, or
+with an info hash that is neither 40 hex digits nor the base32 form, is
+`Unavailable` before the companion is asked; a season pack is let through,
+since its size is the season's. It has no `account_status`: whether Tor is
+up cannot be asked through the two methods an add-on may use, and the TV
+words the answer as a sign-in. A call needs 0.2 M of the 50 M fuel it
+gets.
 
 ### What the person sees
 
@@ -567,6 +607,8 @@ player's normal buffering state.
 2. **RVAH host changes**: companion call, opaque reference, data source,
    waiting state, and the three things for a start under ten seconds.
 3. **Streaming add-on** in the private repo, and the Shield end to end.
+   *(Done on 2026-11-25 on a Fire TV stick, not on the Shield, which is
+   never woken for a test.)*
 4. **Hardening**: sleep and wake behaviour, low storage, Tor unreachable,
    dead swarms, the Chromecast.
 

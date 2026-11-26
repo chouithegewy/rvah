@@ -34,6 +34,15 @@ adb push real-debrid.rvah real-debrid.rvah.sig \
   /sdcard/Android/data/com.rvah.tv.debug/files/addons/
 ```
 
+Some devices keep the shell out of that folder (a Fire TV stick does). A
+debug build also looks in its own files folder, which `run-as` can fill:
+
+```sh
+adb push real-debrid.rvah real-debrid.rvah.sig /data/local/tmp/
+adb shell run-as com.rvah.tv.debug sh -c \
+  'mkdir -p files/addons && cp /data/local/tmp/real-debrid.rvah* files/addons/'
+```
+
 Install add-on → pick the package → review the consent screen (signer
 fingerprint, capabilities, network hosts, storage, secrets) → Approve. The
 core re-verifies the signature on approval and refuses the install if the
@@ -123,16 +132,26 @@ RVAH is the companion's only host, and keeps its streams accounted for:
 - When the companion will not take a stream for its own reasons (missing,
   no Tor, low storage, busy), or Tor is still connecting after a minute,
   the tries end with that reason.
-- Control calls hold the provider by an unstable reference, so RVAH is
-  not killed with a companion that dies during one. The stream itself is
-  still read through Media3's content source, which holds a stable one
-  while it is open: a companion that dies during playback can take RVAH
-  with it until RVAH has a data source of its own.
+- RVAH holds the companion's provider by unstable references only, for
+  control calls and for the stream itself (`CompanionDataSource`).
+  Android kills every process that holds a stable reference to a
+  provider whose process dies, and Media3's own source for `content://`
+  addresses holds one while a file is open: on a Fire TV stick, stopping
+  the companion during a film killed RVAH with it. With the source of
+  its own, RVAH plays out its buffer and carries on as below.
 
 - Choosing a release waits until the companion knows the stream's file,
-  reading its status four times a second, for a minute at most. The player
-  then opens the stream and shows the companion's progress ("Finding peers
-  · 14 found", "Buffering 3 s of 5 s") until the first picture.
+  reading its status four times a second. The player then opens the
+  stream and shows the companion's progress ("Finding peers · 14 found",
+  "Buffering 3 s of 5 s") until the first picture. The start is watched
+  to that picture (`startVerdict`): a stream that dies or is gone, a
+  player that gives up, or a minute from Play without a picture fails
+  the release, which is marked, and the next one is tried.
+- When the player fails during the film and the stream is gone, the
+  companion gave it up: it stops what nobody has read for ten minutes,
+  which a long pause is, and it can crash. RVAH says "The stream was
+  stopped; starting it again…", has the same release prepared again and
+  goes on from where the film was; not twice within a minute.
 - The stream is stopped at the companion when the player is left or plays
   something else.
 - While RVAH is in front and such an add-on is enabled, it asks the
@@ -145,13 +164,35 @@ RVAH is the companion's only host, and keeps its streams accounted for:
   shows it, and stopped when another is played or the list is left
   (`SourcesState.prepareAhead` in `Sources.kt`).
 
-The waiting, the progress lines, the stop rules and the setting's rules are
-JVM-tested (`CompanionTest`, `CompanionOwnershipTest`, `ReleaseChoiceTest`,
-`PrepareAheadTest`). No stream has been played from the companion in RVAH
-on a device yet. Not built yet: a start is not supervised once the player
-has opened the stream (a stream that dies then ends in a player error, not
-in the next release), and a film paused for more than ten minutes has to
-be picked again, because the companion stops a stream nobody reads.
+The waiting, the progress lines, the stop rules, the verdict on a start
+and the setting's rules are JVM-tested (`CompanionTest`,
+`CompanionOwnershipTest`, `StartSupervisionTest`, `ReleaseChoiceTest`,
+`PrepareAheadTest`, `CompanionDataSourceTest`). The whole was run on a
+Fire TV stick with an add-on that answers with companion streams: starts,
+seeks, leaving the player, a failed start, and the companion stopped
+during a film; see `rvah-tor/docs/measurements/2026-11-rvah-end-to-end.md`.
+
+### Playing a release from the command line (debug builds)
+
+A debug build plays a release when its activity is started, or reached,
+with the release's info hash, through the first enabled `debrid` add-on
+and with no list behind it:
+
+```sh
+adb shell am start -n com.rvah.tv.debug/com.rvah.tv.MainActivity --activity-single-top \
+  --es rvah.play_hash <40 hex digits> --es rvah.play_name <name> --es rvah.play_runtime_s <seconds>
+```
+
+`rvah.play_season` and `rvah.play_episode` pick an episode from a pack;
+`--ez rvah.silent true` plays without sound. Every playback in a debug
+build logs its start under the tag `rvah`, with the milliseconds since
+Play: `play: requested`, `play: waiting "…"`, `play: prepared after …`,
+`play: stream "…"`, `play: first picture after …`, `play: start failed
+"…"`, `play: stream gone; preparing it again at …`, `play: failed "…"`.
+They are info lines: some devices keep no debug lines.
+
+Each such request is a title of its own, so none resumes where another
+stopped. A release build reads none of these extras.
 
 ## Emulator
 

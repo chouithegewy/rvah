@@ -6,7 +6,9 @@ a bounded cache, and exposes cancellable random-access reads. The Android app
 serves those reads through a seekable content URI. RVAH's side is in the main
 tree: an add-on permission and host call, and the TV app's waiting, playing and
 stopping of such a stream (`docs/developer-guide.md`, `android/README.md`). No
-add-on in this repository uses it, and nothing has played end to end yet.
+add-on in this repository uses it; with one that does, RVAH has played through
+the companion on a Fire TV stick
+([measurements](docs/measurements/2026-11-rvah-end-to-end.md)).
 
 This directory is an independent Cargo workspace.
 

@@ -21,6 +21,13 @@ An add-on implements up to seven operations (`rvah-addon-sdk::AddonProvider`):
 Pages contain `DirectoryItem`s (navigation) and `MediaItem`s (playable).
 Pagination is cursor-based: return `cursor_next` until the last page.
 
+`resolve_release(release, season, episode)` plays a release another add-on
+found (capability `debrid`). The operation also carries `runtime_secs`, the
+title's running time, when the host knows it: a release's size means
+little without it. A wasm add-on reads it from `Op::ResolveRelease`; a
+native provider overrides `resolve_release_timed`. It is left out when not
+known, and add-ons built before it existed are unaffected.
+
 `Unavailable` carries a `reason` written for the user. Answer
 `ResolveResult::unavailable(reason)` when the item may play later (a
 release not cached yet), and `ResolveResult::refused(reason)` when the
@@ -149,7 +156,8 @@ let request = CompanionPrepare {
     name: release.name.clone(),
     season,
     episode,
-    runtime_s: None,
+    // From the operation; the companion sizes the stream by it.
+    runtime_s: runtime_secs,
     trackers: release.trackers.clone(),
 };
 let stream = match guest::companion_prepare(host, &request) {
@@ -166,9 +174,14 @@ Answer `resolve_release` with that source and nothing else to wait for:
 - **Do not wait for the stream.** `prepare` returns before Tor has found a
   peer. The host reads the status itself, shows the person how far the
   start is, opens the stream as soon as its file is known, and tells the
-  companion to stop it when playback is left. A stream that dies, or has no
-  file after a minute, is a failed release: the host tries the next one,
-  and does not remember this one as refused.
+  companion to stop it when playback is left. A stream that dies, or shows
+  no picture within a minute of Play, is a failed release: the host tries
+  the next one, and does not remember this one as refused. A stream the
+  companion gives up during the film (it stops what nobody has read for
+  ten minutes) is prepared again by the host, which asks the add-on for
+  the same release once more and goes on from where the film was.
+- **The info hash must be 40 hex digits.** A `Release` may carry the
+  32-character base32 form; the companion takes only hex.
 - **The reference is exactly** `rvah+companion://stream/<id>`, the id being
   the 16 lowercase hex digits `prepare` returned. Anything else is
   rejected, and so is a companion source from an add-on that did not
