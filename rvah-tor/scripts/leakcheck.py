@@ -177,7 +177,7 @@ class Trap:
     whatever arrives here was sent around it."""
     def __init__(self,hosts):
         self._selector=selectors.DefaultSelector();self._sockets=[];self._addresses=[]
-        self._hits=0;self._lock=threading.Lock();self._closed=False
+        self._hits={};self._lock=threading.Lock();self._closed=False
         for host in hosts:
             family=socket.AF_INET6 if ':' in host else socket.AF_INET
             tcp=socket.socket(family,socket.SOCK_STREAM)
@@ -197,10 +197,15 @@ class Trap:
                         connection,_=key.fileobj.accept();connection.close()
                     else: key.fileobj.recvfrom(64)
                 except OSError: continue
-                with self._lock: self._hits+=1
+                name=key.fileobj.getsockname();address=(normalized_ip(name[0]),name[1])
+                with self._lock:
+                    kinds=self._hits.setdefault(address,{});kinds[key.data]=kinds.get(key.data,0)+1
     def addresses(self): return list(self._addresses)
     def hits(self):
-        with self._lock: return self._hits
+        with self._lock: return sum(count for kinds in self._hits.values() for count in kinds.values())
+    def hits_by(self):
+        """What arrived, by trap address and by kind ('tcp', 'udp')."""
+        with self._lock: return {address:dict(kinds) for address,kinds in self._hits.items()}
     def self_test(self):
         """A direct connection and a datagram to each address must be seen."""
         for host,port in self._addresses:
@@ -210,7 +215,7 @@ class Trap:
         until=time.monotonic()+2
         while self.hits()<2*len(self._addresses) and time.monotonic()<until: time.sleep(.02)
         if self.hits()!=2*len(self._addresses): raise RuntimeError('the trap does not see a direct connection')
-        with self._lock: self._hits=0
+        with self._lock: self._hits={}
     def close(self):
         self._closed=True;self._thread.join(timeout=2)
         for item in self._sockets:
@@ -535,12 +540,34 @@ def device_trap_hosts(listing):
     return hosts
 
 
-def device_trap_verdict(control_hits,trap_addresses,dialled,hits):
+def hits_since(now,before):
+    """What arrived at the traps between two readings of `Trap.hits_by`."""
+    later={}
+    for address,kinds in now.items():
+        more={kind:count-before.get(address,{}).get(kind,0) for kind,count in kinds.items()}
+        more={kind:count for kind,count in more.items() if count>0}
+        if more: later[address]=more
+    return later
+
+
+def reachable_traps(control,trap_addresses):
+    """The traps the device itself reached in the control, by a connection
+    and by a datagram. Only those can show anything: a trap the device
+    cannot reach stays empty whatever the companion does."""
+    return [address for address in trap_addresses if control.get(address,{}).get('tcp') and control.get(address,{}).get('udp')]
+
+
+def device_trap_verdict(control,trap_addresses,dialled,after):
     """A trap on the network this machine shares with a device shows
     something only if the device could reach it directly (the control), the
-    companion was given it as a peer and tried it, and nothing arrived."""
-    if not control_hits: raise RuntimeError('the device cannot reach the trap directly: it would stay empty whatever the companion did')
-    trap_check(trap_addresses,dialled,hits)
+    companion was given it as a peer and tried it, and nothing arrived.
+    Returns the traps that count: those the device reached in the control."""
+    reached=reachable_traps(control,trap_addresses)
+    if not reached: raise RuntimeError('the device cannot reach a trap directly, by a connection and by a datagram: it would stay empty whatever the companion did')
+    # Anything at any trap after the control is a leak, also at one that
+    # did not count.
+    trap_check(reached,dialled,sum(count for kinds in after.values() for count in kinds.values()))
+    return reached
 
 
 DEVICE_DIR='/data/local/tmp/rvah-tor-audit'
@@ -561,10 +588,12 @@ def device_trap(args,allowed):
         tmp=Path(tmp); os.chmod(tmp,0o700)
         try:
             trap.self_test()
-            # The control: the device itself connects straight to each trap.
+            # The control: the device itself connects straight to each trap,
+            # and sends it a datagram.
             for host_,port_ in trap.addresses():
                 subprocess.run(['adb','-s',serial,'shell',f'toybox nc -w 3 {host_} {port_} </dev/null'],timeout=30,**quiet)
-            time.sleep(.5);control=trap.hits()
+                subprocess.run(['adb','-s',serial,'shell',f'echo trap | toybox nc -u -w 1 {host_} {port_}'],timeout=30,**quiet)
+            time.sleep(.5);control=trap.hits_by()
             adb_shell(serial,f'umask 077; rm -rf {DEVICE_DIR}; mkdir -p {DEVICE_DIR}')
             if subprocess.run(['adb','-s',serial,'push',str(binary),f'{DEVICE_DIR}/rvah-tor-cli'],timeout=600,**quiet).returncode:
                 raise RuntimeError('the companion CLI could not be put on the device')
@@ -597,15 +626,16 @@ def device_trap(args,allowed):
             delta=udp_count(serial)-before
             (tmp/'peers').write_text(adb_shell(serial,f'cat {DEVICE_DIR}/peers'))
             peers=read_peers(tmp/'peers')
-            device_trap_verdict(control,trap.addresses(),peers,trap.hits()-control)
+            reached=device_trap_verdict(control,trap.addresses(),peers,hits_since(trap.hits_by(),control))
             swarm=peers-set(trap.addresses())
             if len(swarm)<5: raise RuntimeError('too few swarm peers were dialled for the audit to mean anything')
             if not seen or not samples: raise RuntimeError('no companion relay connection observed')
-            print(json.dumps({'result':'PASS','scope':'device trap, sockets by '+scope,'trap_peers':len(trap.addresses()),'trap_hits':0,
-                'device_reached_the_trap_directly':True,'peers_dialled':len(swarm),'socket_samples':samples,
+            print(json.dumps({'result':'PASS','scope':'device trap, sockets by '+scope,'trap_peers':len(reached),'trap_hits':0,
+                'device_reached_each_trap_directly':True,'traps_the_device_cannot_reach':len(trap.addresses())-len(reached),
+                'peers_dialled':len(swarm),'socket_samples':samples,
                 'relay_endpoints':len(seen),'bootstrap_fallback_endpoints':len(seen & getattr(args,'fallbacks',set())),'udp_sockets':0,
                 'device_udp_out_delta':delta,'ready_observed':ready,'last_result':last_result,'tunnels_ejected':ejected,'addresses':'masked',
-                'limitation':'no packet capture on the device: its sockets are sampled twice a second, and only the trap sees every packet sent to it'}))
+                'limitation':'no packet capture on the device: its sockets are sampled about once a second, and only the trap sees every packet sent to it'}))
         finally:
             if process is not None and process.poll() is None: process.kill()
             subprocess.run(['adb','-s',serial,'shell',f'pkill rvah-tor-cli; rm -rf {DEVICE_DIR}'],timeout=60,**quiet)

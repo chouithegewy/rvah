@@ -182,15 +182,44 @@ class AuditTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'never tried'):check.trap_check(trap,{self.PEER},0)
         with self.assertRaisesRegex(RuntimeError,'outside Tor'):check.trap_check(trap,{('127.0.0.1',5000)},1)
         check.trap_check(trap,{('127.0.0.1',5000),self.PEER},0)
-    def test_a_device_trap_shows_something_only_if_the_device_could_reach_it(self):
-        trap=[('192.168.7.2',5000)]
-        tried={('192.168.7.2',5000),self.PEER}
-        # The device's own direct connection did not arrive: a firewall, or
-        # another network. The trap would stay empty whatever the companion did.
-        with self.assertRaisesRegex(RuntimeError,'cannot reach the trap'):check.device_trap_verdict(0,trap,tried,0)
-        with self.assertRaisesRegex(RuntimeError,'outside Tor'):check.device_trap_verdict(1,trap,tried,1)
-        with self.assertRaisesRegex(RuntimeError,'never tried'):check.device_trap_verdict(1,trap,{self.PEER},0)
-        check.device_trap_verdict(1,trap,tried,0)
+    def test_a_device_trap_counts_only_the_traps_the_device_reached(self):
+        a=('192.168.7.2',5000);b=('fd00::2',5001)
+        both={'tcp':1,'udp':1}
+        # The device reached the first by a connection and by a datagram,
+        # and the second not at all: it has no IPv6. That trap would stay
+        # empty whatever the companion did, and is not counted.
+        self.assertEqual(check.reachable_traps({a:both},[a,b]),[a])
+        self.assertEqual(check.reachable_traps({a:both,b:both},[a,b]),[a,b])
+        # A connection alone does not show that a datagram could arrive.
+        self.assertEqual(check.reachable_traps({a:{'tcp':1},b:{'udp':2}},[a,b]),[])
+        tried={a,self.PEER}
+        self.assertEqual(check.device_trap_verdict({a:both},[a,b],tried,{}),[a])
+        # No trap the device can reach: a firewall, or another network.
+        for control in ({}, {a:{'tcp':1}}):
+            with self.assertRaisesRegex(RuntimeError,'cannot reach'):check.device_trap_verdict(control,[a,b],tried,{})
+        # The trap that counts has to have been tried by the companion...
+        with self.assertRaisesRegex(RuntimeError,'never tried'):check.device_trap_verdict({a:both},[a,b],{self.PEER},{})
+        with self.assertRaisesRegex(RuntimeError,'never tried'):check.device_trap_verdict({a:both,b:both},[a,b],tried,{})
+        # ...and whatever arrives at any trap after the control is a leak.
+        with self.assertRaisesRegex(RuntimeError,'outside Tor'):check.device_trap_verdict({a:both},[a,b],tried,{a:{'tcp':1}})
+        with self.assertRaisesRegex(RuntimeError,'outside Tor'):check.device_trap_verdict({a:both},[a,b],tried,{b:{'udp':1}})
+    def test_the_trap_says_which_address_was_reached_and_how(self):
+        import socket,time
+        trap=check.Trap(['127.0.0.1'])
+        try:
+            address=trap.addresses()[0]
+            self.assertEqual(trap.hits_by(),{})
+            socket.create_connection(address,timeout=2).close()
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as datagram:
+                datagram.sendto(b'x',address);datagram.sendto(b'y',address)
+            until=time.monotonic()+2
+            while trap.hits()<3 and time.monotonic()<until: time.sleep(.02)
+            self.assertEqual(trap.hits_by(),{address:{'tcp':1,'udp':2}})
+            self.assertEqual(trap.hits(),3)
+            # What arrived since an earlier reading.
+            self.assertEqual(check.hits_since(trap.hits_by(),{address:{'tcp':1,'udp':1}}),{address:{'udp':1}})
+            self.assertEqual(check.hits_since(trap.hits_by(),trap.hits_by()),{})
+        finally: trap.close()
     def test_a_device_trap_needs_an_address_tor_cannot_reach(self):
         public=json.dumps([{'addr_info':[{'local':'203.0.113.9'},{'local':'2001:db8::9'}]}])
         with self.assertRaisesRegex(RuntimeError,'no trap can be set'):check.device_trap_hosts(public)

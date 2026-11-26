@@ -35,7 +35,15 @@ within a few seconds at its measured speed; a block is asked for again, on
 another tunnel, only when its request is late, and within a budget. How short
 the stream is (calm, short, starving) is judged from the player's side: what
 is ready behind its read position plus what it has already taken beyond real
-time. The design and its numbers are in
+time.
+
+A stream is `ready` with ten seconds buffered, or with five when it took in
+at least twice its bitrate over the last two seconds; the status says which
+(`needed_s`). A host does not have to wait for that: the stream can be
+opened as soon as its status names the file, and reads wait for what is not
+there yet. A player that reads the index at the end of the file when it
+opens it does not move the stream: what it looks at there comes first, and
+the read-ahead stays where playback is. The design and its numbers are in
 `docs/superpowers/specs/2026-11-24-rvah-tor-high-bitrate-design.md` at the
 top of the repository; measurements are in
 [docs/measurements](docs/measurements).
@@ -183,9 +191,11 @@ Unknown endpoints, UDP sockets and listening sockets still fail.
 one check there that sees every packet. `--device-trap` puts the CLI built
 for the device on it, plays the film there, and names this machine's own
 addresses on the network both share (`$IFACE`) as peers. Before the run the
-device connects to each trap directly, to show that it could; after that
-nothing may arrive, and the companion must have tried the traps through its
-transport. The CLI's sockets are sampled as in the other device audit, and
+device connects to each trap directly and sends it a datagram, to show that
+it could. A trap it cannot reach that way would stay empty whatever the
+companion did: it is not counted, and with none left the audit fails. After
+that nothing may arrive at any trap, and the companion must have tried the
+traps that count through its transport. The CLI's sockets are sampled as in the other device audit, and
 the CLI and its files are removed from the device afterwards.
 
 Device audits use process file descriptors when permitted, otherwise the app's
