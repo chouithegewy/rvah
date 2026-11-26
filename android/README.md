@@ -80,6 +80,9 @@ video, filling the screen with the sound on, in nested embed frames too. OK
 or Play/Pause pauses and resumes; Back leaves. A player that waits for a
 click on its own poster or play button is started for you. The page may come
 with a cookie from its add-on, set for that page's address before it loads.
+Amazon's WebView (Fire OS) shows a page's video only in the page's own
+fullscreen mode: there the player sends itself F12 until the video is in it
+(web-player.js answers the key), and keeps nothing opaque behind the WebView.
 
 Home keeps discovery lightweight: search is at the top, then two columns of
 Trending & popular, Recently added, Genres, Trakt, Downloads, and any remaining

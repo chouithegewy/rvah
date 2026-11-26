@@ -35,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -91,6 +92,12 @@ import uniffi.rvah_android.SignInPrompt
 import uniffi.rvah_android.SignInState
 
 internal val Background = Color(0xFF0B0F14)
+
+/**
+ * Whether the app's root paints nothing, so that a video some WebViews put
+ * on a surface behind the window shows through (see `WebPlayerScreen`).
+ */
+internal val LocalClearRoot = staticCompositionLocalOf { mutableStateOf(false) }
 internal val Primary = Color.White
 internal val Secondary = Color.LightGray
 internal val ErrorText = Color(0xFFFF8A80)
@@ -187,11 +194,12 @@ fun RvahTvApp(
 ) {
     ArtworkLoader()
     val preview = remember { TrailerPreview() }
+    val clearRoot = remember { mutableStateOf(false) }
     RvahTheme {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Background)
+                .background(if (clearRoot.value) Color.Transparent else Background)
                 // A trailer playing over the screen takes the next key press.
                 .onPreviewKeyEvent { preview.onKey(it) },
         ) {
@@ -207,7 +215,7 @@ fun RvahTvApp(
             }
             val ready = core
             val failed = startupError
-            CompositionLocalProvider(LocalTrailerPreview provides preview) {
+            CompositionLocalProvider(LocalTrailerPreview provides preview, LocalClearRoot provides clearRoot) {
                 when {
                     ready != null -> AppNavigation(
                         ready, owner, packagesDir, debugPackagesDir, trustedKeys, companion, debugPlay, onDebugPlayTaken,
