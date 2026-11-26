@@ -36,11 +36,16 @@ impl fmt::Display for StreamId {
 
 /// Why `prepare` refused.
 ///
-/// JSON: `{"error":{"code":"tor_down"|"low_storage"|"bad_request","message":"…"}}`.
+/// JSON: `{"error":{"code":"tor_down"|"low_storage"|"busy"|"bad_request","message":"…"}}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareError {
     TorDown,
     LowStorage,
+    /// The request is sound, and cannot be taken now: another stream runs,
+    /// or the cache is being cleared. A host tells this from a verdict on
+    /// what was asked.
+    Busy(String),
+    /// What was asked for cannot be prepared, now or later.
     BadRequest(String),
 }
 
@@ -50,6 +55,7 @@ impl PrepareError {
         match self {
             PrepareError::TorDown => "tor_down",
             PrepareError::LowStorage => "low_storage",
+            PrepareError::Busy(_) => "busy",
             PrepareError::BadRequest(_) => "bad_request",
         }
     }
@@ -59,7 +65,7 @@ impl PrepareError {
         match self {
             PrepareError::TorDown => "Tor is not connected".to_owned(),
             PrepareError::LowStorage => "not enough free storage".to_owned(),
-            PrepareError::BadRequest(message) => message.clone(),
+            PrepareError::Busy(message) | PrepareError::BadRequest(message) => message.clone(),
         }
     }
 }
@@ -101,10 +107,11 @@ impl<'de> Deserialize<'de> for PrepareError {
         match error.code.as_str() {
             "tor_down" => Ok(PrepareError::TorDown),
             "low_storage" => Ok(PrepareError::LowStorage),
+            "busy" => Ok(PrepareError::Busy(error.message)),
             "bad_request" => Ok(PrepareError::BadRequest(error.message)),
             other => Err(serde::de::Error::unknown_variant(
                 other,
-                &["tor_down", "low_storage", "bad_request"],
+                &["tor_down", "low_storage", "busy", "bad_request"],
             )),
         }
     }
@@ -344,6 +351,10 @@ mod tests {
                 PrepareError::BadRequest("the info hash must be 40 hexadecimal characters".into()),
                 json!({"error": {"code": "bad_request",
                                   "message": "the info hash must be 40 hexadecimal characters"}}),
+            ),
+            (
+                PrepareError::Busy("only one stream may be active".into()),
+                json!({"error": {"code": "busy", "message": "only one stream may be active"}}),
             ),
         ] {
             assert_eq!(serde_json::to_value(&err).unwrap(), expected);

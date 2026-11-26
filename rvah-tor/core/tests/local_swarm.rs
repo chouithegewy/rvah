@@ -122,6 +122,27 @@ async fn same_hash_twice_is_one_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_second_hash_is_refused_as_busy_while_a_stream_runs() {
+    let swarm = support::Swarm::new(1 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let first = engine.prepare(swarm.request()).await.unwrap();
+    let mut other = swarm.request();
+    other.info_hash = "0123456789abcdef0123456789abcdef01234567".into();
+    // Not a fault of what was asked: the same request is taken once the
+    // first stream has been stopped.
+    match engine.prepare(other.clone()).await {
+        Err(PrepareError::Busy(message)) => assert!(message.contains("one stream"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    engine.stop(&first);
+    let second = engine.prepare(other).await.unwrap();
+    assert_ne!(first, second);
+    engine.stop(&second);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn bad_hash_is_bad_request() {
     let swarm = support::Swarm::new(1 << 20).await;
     let loopback = swarm.loopback();

@@ -374,12 +374,12 @@ impl Engine {
             .values()
             .any(|s| !matches!(*lock(&s.phase), Phase::Dead(_)))
         {
-            return Err(PrepareError::BadRequest(
+            return Err(PrepareError::Busy(
                 "only one stream may be active; stop it before preparing another".into(),
             ));
         }
         if self.clearing.load(Ordering::SeqCst) {
-            return Err(PrepareError::BadRequest("cache is being cleared".into()));
+            return Err(PrepareError::Busy("cache is being cleared".into()));
         }
         let previous_cleanup = cleanups.remove(&id);
         cleanups.retain(|_, cleanup| !cleanup.done.is_finished());

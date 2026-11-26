@@ -29,8 +29,16 @@ URI). Only exact URI read grants should be handed to external players.
 `call(prepare|status|stop|list|warm)` independently enforces the signature permission;
 a granted stream URI gives no control access. `warm` starts Tor if it is not
 running and keeps it and the service up for ten minutes from the call although
-no stream is active; its answer is Tor's status. A host repeats it while it is
-in front of the person, so that Play does not wait for Tor.
+no stream is active; its answer is Tor's status. The service's five idle
+minutes follow, so Tor stops fifteen minutes after the last call. A host
+repeats it while it is in front of the person, so that Play does not wait
+for Tor.
+
+`prepare` refuses with `{"error":{"code","message"}}`. `bad_request` is a
+verdict on what was asked (the info hash). The others are the companion's
+own state, and a host should not hold them against a release: `tor_down`,
+`low_storage`, `stopped`, and `busy` when another stream is still running
+or the cache is being cleared.
 
 The implementation deliberately uses `StorageManager.openProxyFileDescriptor`
 and `ProxyFileDescriptorCallback`, available at min SDK 30, in place of the
