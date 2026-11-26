@@ -1,7 +1,11 @@
 package com.rvah.tv
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Instrumentation
 import android.content.Context
+import android.content.ContextWrapper
+import android.graphics.drawable.ColorDrawable
 import android.os.Message
 import android.os.SystemClock
 import android.util.Log
@@ -81,6 +85,25 @@ internal fun WebPlayerScreen(url: String, neverBlock: List<String>, cookies: Lis
         view.keepScreenOn = true
         onDispose { view.keepScreenOn = false }
     }
+    // Amazon's WebView (Fire OS) puts a page's video on a surface behind
+    // the app's window, and shows it only while the video is in the page's
+    // own fullscreen mode (below, in the frame). Nothing behind the WebView
+    // is opaque then: not the app's root, not this screen, not the WebView's
+    // own background, not the window's. The page itself is black around the
+    // video (web-player.js).
+    val videoBehind = remember { videoBehindWindow(context) }
+    val clearRoot = LocalClearRoot.current
+    DisposableEffect(view) {
+        if (!videoBehind) return@DisposableEffect onDispose {}
+        val window = context.findActivity()?.window
+        val before = window?.decorView?.background
+        window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+        clearRoot.value = true
+        onDispose {
+            clearRoot.value = false
+            window?.setBackgroundDrawable(before)
+        }
+    }
     // Leaving the app (the TV's Home button, say) closes the player, which
     // ends its session and silences the page, rather than leaving it
     // playing unseen.
@@ -94,10 +117,10 @@ internal fun WebPlayerScreen(url: String, neverBlock: List<String>, cookies: Lis
         Page("This server isn't working") { Body("Try another server.", ErrorText) }
         return
     }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(if (videoBehind) Modifier.fillMaxSize() else Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { ctx ->
-                WebPlayerFrame(ctx, onExit).also { player ->
+                WebPlayerFrame(ctx, videoBehind, onExit).also { player ->
                     frame[0] = player
                     player.web.webViewClient = lockedClient(url, neverBlock, blocker) { failed = true }
                 }
@@ -126,6 +149,13 @@ internal fun WebPlayerScreen(url: String, neverBlock: List<String>, cookies: Lis
         }
     }
 }
+
+/** Whether this WebView shows a page's video on a surface behind the window: Amazon's does. */
+private fun videoBehindWindow(context: Context): Boolean =
+    WebViewCompat.getCurrentWebViewPackage(context)?.packageName?.startsWith("com.amazon.") == true
+
+private fun Context.findActivity(): Activity? =
+    generateSequence(this) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<Activity>().firstOrNull()
 
 /** Requests stay on the page's host; blocked ones get an empty answer. */
 private fun lockedClient(
@@ -166,16 +196,49 @@ private fun lockedClient(
  * Play/Pause tap the middle of the page, Back leaves fullscreen and then the
  * player, and the arrows go nowhere. A page's own fullscreen view is shown
  * over the WebView.
+ *
+ * With [videoBehind] (Amazon's WebView), the video shows only in the page's
+ * fullscreen mode, which a page may enter only on a user's action. Until it
+ * is in it, the frame sends [FULLSCREEN_KEY] once a second, and
+ * web-player.js answers it by putting its video in fullscreen. Back then
+ * leaves the player at once: out of fullscreen the video would be black.
  */
 @SuppressLint("SetJavaScriptEnabled", "ViewConstructor")
-private class WebPlayerFrame(context: Context, private val onExit: () -> Unit) : FrameLayout(context) {
+private class WebPlayerFrame(
+    context: Context,
+    private val videoBehind: Boolean,
+    private val onExit: () -> Unit,
+) : FrameLayout(context) {
     val web = WebView(context)
     private var custom: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
 
+    // The key goes through the system's input, as the remote's do: the
+    // WebView ignores one handed to it directly. An app may inject input
+    // into its own window only, and not from the main thread.
+    private val askFullscreen = object : Runnable {
+        override fun run() {
+            if (custom == null && hasWindowFocus()) {
+                Thread { runCatching { Instrumentation().sendKeyDownUpSync(FULLSCREEN_KEY) } }.start()
+            }
+            postDelayed(this, FULLSCREEN_ASK_MS)
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (videoBehind) postDelayed(askFullscreen, FULLSCREEN_ASK_MS)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(askFullscreen)
+        super.onDetachedFromWindow()
+    }
+
     init {
-        setBackgroundColor(android.graphics.Color.BLACK)
-        web.setBackgroundColor(android.graphics.Color.BLACK)
+        val behind = if (videoBehind) android.graphics.Color.TRANSPARENT else android.graphics.Color.BLACK
+        setBackgroundColor(behind)
+        web.setBackgroundColor(behind)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         web.settings.apply {
             javaScriptEnabled = true
@@ -266,7 +329,7 @@ private class WebPlayerFrame(context: Context, private val onExit: () -> Unit) :
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> if (event.action == KeyEvent.ACTION_UP) tapCentre(custom ?: web)
             KeyEvent.KEYCODE_BACK -> if (event.action == KeyEvent.ACTION_UP) {
-                if (custom != null) hideCustom() else onExit()
+                if (custom != null && !videoBehind) hideCustom() else onExit()
             }
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_DPAD_RIGHT -> Unit
@@ -275,6 +338,12 @@ private class WebPlayerFrame(context: Context, private val onExit: () -> Unit) :
         return true
     }
 }
+
+/** The key web-player.js answers by putting its video in fullscreen (DOM key "F12"). */
+private const val FULLSCREEN_KEY = KeyEvent.KEYCODE_F12
+
+/** How often a frame whose video needs fullscreen asks for it, until it is in it. */
+private const val FULLSCREEN_ASK_MS = 1_000L
 
 /** A finger tap (down, then up) at the middle of [target]: it reaches players inside cross-site iframes, which page scripts cannot. */
 private fun tapCentre(target: View) {

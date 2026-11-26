@@ -241,3 +241,20 @@ test('OK starts a player waiting behind its hidden poster, then pauses it', asyn
   await tapCentre();
   assert.equal(await cdp.evaluate('game.paused'), true);
 });
+
+// Amazon's WebView (Fire OS) shows a page's video only in the page's own
+// fullscreen mode, which needs a user's action: there the app sends F12.
+test('F12 puts the playing video in fullscreen, and the page never sees the key', async () => {
+  await navigate('/fullscreen', videoPage.replace('<script>',
+    '<script>window.pageKeys = []; addEventListener("keydown", e => pageKeys.push(e.key));'));
+  await until(() => cdp.evaluate('window.atFirstPlay'), 'Video did not start');
+  await cdp.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', {key: 'F12', bubbles: true}))`);
+  await delay(200);
+  assert.equal(await cdp.evaluate('document.fullscreenElement === null'), true, 'A key a script made is no user action');
+  for (const type of ['rawKeyDown', 'keyUp']) {
+    await cdp.send('Input.dispatchKeyEvent', { type, key: 'F12', code: 'F12', windowsVirtualKeyCode: 123 });
+  }
+  await until(() => cdp.evaluate('document.fullscreenElement === game'), 'F12 did not put the video in fullscreen');
+  assert.deepEqual(await cdp.evaluate('pageKeys'), ['F12'], 'Only the key the script made reached the page');
+  await cdp.evaluate('document.exitFullscreen()');
+});

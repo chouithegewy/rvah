@@ -176,5 +176,20 @@
     else { prepare(surface); surface.play().catch(() => {}); }
   }, true);
 
+  // Amazon's WebView (Fire OS) shows a page's video only in the page's own
+  // fullscreen mode, which a page may enter only on a user's action. On it
+  // the app sends F12 until the video is in fullscreen; the top frame
+  // answers by putting its surface (the video, or the iframe holding it) in
+  // fullscreen once it has something to show.
+  window.addEventListener('keydown', event => {
+    if (event.key !== 'F12' || !event.isTrusted) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (window.parent !== window || document.fullscreenElement) return;
+    if (!surface || !surface.isConnected) return;
+    if (surface instanceof HTMLVideoElement && surface.readyState < 2) return;
+    surface.requestFullscreen().catch(() => {});
+  }, true);
+
   scan();
 })();
