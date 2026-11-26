@@ -15,7 +15,8 @@ companion's provider.
 - **Add-on:** one that declares `companion = true` and no network, kept
   outside this repository. It was installed through RVAH's install screen,
   whose consent panel read "provide: debrid", "reach the network: no
-  hosts" and "start streams through the RVAH Tor app".
+  hosts" and "start streams through the RVAH Tor app". After the review
+  its corrected version was installed the same way, as an update.
 - **Films:** the two open test films of the other measurements, 1.2 and
   6 Mbit/s, each asked for by its info hash on the command line through
   the debug build's play intent (`android/README.md`), with its runtime.
@@ -54,6 +55,33 @@ was played.
   the play request): 15.1 s to the first picture. The first status line
   came after 5.3 s, which is RVAH starting and opening its core; Tor was
   connected by 7.4 s; the file was known at 11.4 s.
+
+### On the final build
+
+After the review's corrections, with the corrected add-on: twelve starts
+in a row, the two films in turn, RVAH at its home screen and Tor running.
+The two apps on the stick were byte for byte the ones the whole-tree
+check built from the commit.
+
+| film | the file known after s | first picture after s |
+|---|---|---|
+| 1.2 Mbit/s | 2.8, 2.8, 2.8, 2.7, 2.7, 3.7 | 6.0, 5.9, 5.7, 6.4, 5.3, 8.0 |
+| 6 Mbit/s | 3.2, 3.1, 3.0, 3.2, 3.3, 3.0 | 7.4, 6.8, 6.3, 7.8, 7.0, 6.2 |
+
+- **All twelve under ten seconds**, 5.3 to 8.0 s; the medians are 6.0 s
+  and 6.9 s. That is one to two seconds faster than the first table and
+  as fast as the companion's own test player had been. Why was not looked
+  into: the corrections were not aimed at speed, and the hour and the
+  swarms differ.
+- **Not every start makes it.** Seven more starts of that build were made
+  singly, during other checks in the same hour: 5.6, 6.0, 6.2, 7.4, 9.1,
+  10.6 and 14.4 s. For the slowest, the first start after the add-on was
+  updated and RVAH restarted, the file was known after 4.3 s and the
+  picture came ten seconds later; the lines in between were not kept, for
+  either of the two. Of nineteen starts on this build with Tor running,
+  seventeen showed a picture in under ten seconds.
+- One more was asked for while Tor was still connecting (at 92 %):
+  11.4 s.
 
 ## While it plays
 
@@ -149,6 +177,12 @@ why earlier tables here stop quoting it there.
   starts or plays.
 - **A player failure with the controls hidden was a black screen** until a
   key was pressed. The controls now come back.
+- **Back with the controls showing takes three presses to leave the
+  player.** The first only takes the highlight off the button, the second
+  hides the controls, the third leaves. The player has been so since
+  before this work. It was noticed when two presses meant to leave a film
+  left it playing; Home then paused it behind the device's own screen,
+  with its stream held, as a pause holds it.
 - **This device keeps the shell out of the shared add-on folder** and
   **keeps no debug-level log lines.** A debug build now also reads
   packages from its own files folder, and the timing lines are info
@@ -166,8 +200,9 @@ why earlier tables here stop quoting it there.
   wrong library.
 - The other install order (RVAH before the companion): it needs the
   companion uninstalled.
-- A release build, a second device, sound (the test plays silently), and
-  anything on the Shield, which is never woken for a test.
+- A release build: its code-shrinking step passes on this commit, and
+  none was installed or played. A second device, sound (the test plays
+  silently), and anything on the Shield, which is never woken for a test.
 - A leak audit of RVAH itself. The companion's is in `validation.md`; RVAH
   opens no connection of its own for a companion stream, by construction,
   and that was not put under a capture here.
