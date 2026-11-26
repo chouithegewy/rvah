@@ -333,6 +333,7 @@ impl From<ReleaseRecord> for rvah_addon_sdk::Release {
             size_bytes: r.size_bytes,
             seeders: r.seeders,
             origin: r.origin,
+            trackers: Vec::new(),
         }
     }
 }
@@ -513,8 +514,8 @@ impl From<PreparedPlayback> for NativePreparedPlayback {
             Protocol::Dash => NativeProtocol::Dash,
             Protocol::Http | Protocol::Https => NativeProtocol::Progressive,
             Protocol::Web => NativeProtocol::Web,
-            Protocol::File | Protocol::Veilid => {
-                unreachable!("file and unadapted Veilid sources are rejected by the core")
+            Protocol::File | Protocol::Veilid | Protocol::Companion => {
+                unreachable!("file, Veilid and companion sources are rejected by the core")
             }
         };
         let subtitles = value

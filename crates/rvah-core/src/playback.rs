@@ -62,7 +62,7 @@ impl PlaybackCapabilities {
             Protocol::Hls => self.hls,
             Protocol::Dash => self.dash,
             Protocol::Web => self.web,
-            Protocol::File | Protocol::Veilid => false,
+            Protocol::File | Protocol::Veilid | Protocol::Companion => false,
         }
     }
 }

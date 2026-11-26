@@ -143,6 +143,9 @@ pub fn validate_source_with(
                 "veilid requires the browser host transport".into(),
             ));
         }
+        Protocol::Companion => {
+            return Err(SourceRejection::UnsupportedProtocol("companion".into()));
+        }
     }
     if !source.never_block.is_empty() && source.protocol != Protocol::Web {
         return Err(SourceRejection::InvalidNeverBlock(

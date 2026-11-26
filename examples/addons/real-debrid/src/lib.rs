@@ -591,6 +591,7 @@ mod tests {
             size_bytes: None,
             seeders: None,
             origin: None,
+            trackers: Vec::new(),
         }
     }
 

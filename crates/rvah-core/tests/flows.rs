@@ -992,6 +992,7 @@ fn release(name: &str, info_hash: &str) -> rvah_addon_sdk::Release {
         size_bytes: Some(4 << 30),
         seeders: Some(120),
         origin: Some("Indexer".into()),
+        trackers: Vec::new(),
     }
 }
 

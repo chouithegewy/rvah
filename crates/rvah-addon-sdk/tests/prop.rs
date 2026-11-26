@@ -18,6 +18,9 @@ proptest! {
                     prop_assert!(lower.starts_with("http://") || lower.starts_with("https://"));
                 }
                 Protocol::Web => prop_assert!(false, "from_url inferred web for {url}"),
+                Protocol::Companion => {
+                    prop_assert!(false, "from_url inferred a companion stream for {url}")
+                }
             }
         }
     }

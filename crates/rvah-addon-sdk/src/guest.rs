@@ -33,6 +33,10 @@ fn internal(msg: &str) -> AddonError {
     AddonError::new(AddonErrorCode::Internal, msg)
 }
 
+fn malformed(msg: &str) -> AddonError {
+    AddonError::new(AddonErrorCode::Malformed, msg)
+}
+
 /// Decode straight into `T`, never through `serde_json::Value`: fuel per
 /// call is limited, and it bounds how much of the history one call reads.
 fn decode<T: DeserializeOwned>(payload: &[u8], what: &str) -> Result<T, AddonError> {
@@ -286,6 +290,43 @@ pub fn releases_found(host: &dyn Host, releases: &[crate::Release]) {
     let _ = host.call(json!({ "fn": "releases_found", "releases": releases }));
 }
 
+/// Ask the companion app, through the host, to do `method` with `arg`, and
+/// return its answer, which is JSON text. Needs the `companion` permission;
+/// an add-on may use `prepare` and `status`. See [`companion_prepare`] and
+/// [`companion_status`].
+pub fn companion_call(host: &dyn Host, method: &str, arg: &str) -> Result<String, AddonError> {
+    let resp = host.call(json!({ "fn": "companion_call", "method": method, "arg": arg }))?;
+    decode::<Answer<String>>(&resp, "companion answer")?
+        .value
+        .ok_or_else(|| internal("the companion answered nothing"))
+}
+
+/// Have the companion app prepare a stream, and return its id. The call
+/// returns at once: the host waits for the stream and plays it. Put the id
+/// in a source with [`Protocol::companion_reference`](crate::Protocol::companion_reference).
+pub fn companion_prepare(
+    host: &dyn Host,
+    request: &crate::CompanionPrepare,
+) -> Result<String, AddonError> {
+    let arg = serde_json::to_string(request).map_err(|e| internal(&format!("prepare: {e}")))?;
+    let answer: Value = serde_json::from_str(&companion_call(host, "prepare", &arg)?)
+        .map_err(|e| malformed(&format!("the companion's answer: {e}")))?;
+    if let Some(id) = answer["stream_id"].as_str() {
+        return Ok(id.to_string());
+    }
+    match answer["error"]["message"].as_str() {
+        Some(message) => Err(internal(message).user_visible()),
+        None => Err(malformed("the companion's answer has no stream id")),
+    }
+}
+
+/// The status of a stream the companion prepared, as the companion gives
+/// it: `state` is `starting`, `ready` or `dead`.
+pub fn companion_status(host: &dyn Host, stream_id: &str) -> Result<Value, AddonError> {
+    serde_json::from_str(&companion_call(host, "status", stream_id)?)
+        .map_err(|e| malformed(&format!("the companion's status: {e}")))
+}
+
 /// The time in Unix seconds, or `None` from a host too old to say.
 pub fn now_unix(host: &dyn Host) -> Option<u64> {
     let resp = host.call(json!({ "fn": "now" })).ok()?;
@@ -400,6 +441,9 @@ pub struct ScriptedHost {
     pub now: Option<u64>,
     requests: std::sync::Mutex<Vec<crate::HttpRequest>>,
     found: std::sync::Mutex<Vec<Vec<crate::Release>>>,
+    /// What the companion answers next, by method, in order.
+    companion: std::sync::Mutex<std::collections::VecDeque<(String, String)>>,
+    companion_calls: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl ScriptedHost {
@@ -440,6 +484,22 @@ impl ScriptedHost {
     /// Every [`releases_found`] report so far, in order.
     pub fn found(&self) -> Vec<Vec<crate::Release>> {
         self.found.lock().expect("found lock").clone()
+    }
+
+    /// A companion that answers these `(method, json)` pairs, in order. A
+    /// call that is not the next one scripted fails, as every call does on
+    /// a host without a companion.
+    pub fn with_companion(self, answers: Vec<(&str, &str)>) -> Self {
+        *self.companion.lock().expect("companion lock") = answers
+            .into_iter()
+            .map(|(method, json)| (method.to_string(), json.to_string()))
+            .collect();
+        self
+    }
+
+    /// Every companion call so far, as `(method, arg)`, in order.
+    pub fn companion_calls(&self) -> Vec<(String, String)> {
+        self.companion_calls.lock().expect("companion lock").clone()
     }
 }
 
@@ -498,6 +558,23 @@ impl Host for ScriptedHost {
                         .map_err(|e| internal(&format!("scripted host: {e}")))?;
                 self.found.lock().expect("found lock").push(releases);
                 Value::Null
+            }
+            Some("companion_call") => {
+                let method = request["method"].as_str().unwrap_or_default().to_string();
+                let arg = request["arg"].as_str().unwrap_or_default().to_string();
+                let mut scripted = self.companion.lock().expect("companion lock");
+                if scripted.front().is_none_or(|(next, _)| *next != method) {
+                    return Err(AddonError::new(
+                        AddonErrorCode::NotFound,
+                        "scripted host: no companion answer for this call",
+                    ));
+                }
+                let (_, answer) = scripted.pop_front().expect("checked above");
+                self.companion_calls
+                    .lock()
+                    .expect("companion lock")
+                    .push((method, arg));
+                json!({ "value": answer })
             }
             Some("now") => match self.now {
                 Some(now) => json!({ "value": now }),
@@ -785,5 +862,64 @@ mod tests {
             );
             http_response(other).unwrap();
         }
+    }
+
+    #[test]
+    fn an_add_on_prepares_a_stream_and_reads_its_status() {
+        let host = ScriptedHost::default().with_companion(vec![
+            ("prepare", r#"{"stream_id":"0123456789abcdef"}"#),
+            ("status", r#"{"state":"starting","stage":"peers"}"#),
+        ]);
+        let request = crate::CompanionPrepare {
+            info_hash: "a".repeat(40),
+            name: "A film".into(),
+            season: None,
+            episode: None,
+            runtime_s: Some(5400),
+            trackers: vec!["https://tracker.invalid/announce".into()],
+        };
+        assert_eq!(
+            companion_prepare(&host, &request).unwrap(),
+            "0123456789abcdef"
+        );
+        let status = companion_status(&host, "0123456789abcdef").unwrap();
+        assert_eq!(status["state"], "starting");
+        // What the host was asked: the request as JSON, then the bare id.
+        let calls = host.companion_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "prepare");
+        let sent: crate::CompanionPrepare = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(sent, request);
+        assert_eq!(
+            calls[1],
+            ("status".to_string(), "0123456789abcdef".to_string())
+        );
+        // Nothing more is scripted: the call fails as it does without a companion.
+        assert!(companion_status(&host, "0123456789abcdef").is_err());
+    }
+
+    #[test]
+    fn a_companion_error_reaches_the_add_on_with_its_message() {
+        let host = ScriptedHost::default().with_companion(vec![
+            (
+                "prepare",
+                r#"{"error":{"code":"low_storage","message":"not enough room"}}"#,
+            ),
+            ("prepare", r#"{"something":"else"}"#),
+        ]);
+        let request = crate::CompanionPrepare {
+            info_hash: "a".repeat(40),
+            name: "A film".into(),
+            season: Some(1),
+            episode: Some(2),
+            runtime_s: None,
+            trackers: Vec::new(),
+        };
+        let err = companion_prepare(&host, &request).unwrap_err();
+        assert!(err.message.contains("not enough room"), "{}", err.message);
+        assert!(err.user_visible);
+        // An answer that is neither a stream nor an error is malformed.
+        let err = companion_prepare(&host, &request).unwrap_err();
+        assert_eq!(err.code, AddonErrorCode::Malformed);
     }
 }
