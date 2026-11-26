@@ -2,7 +2,17 @@
 
 What does the pool cost and deliver above the bitrates it was validated at,
 and what does a player with its own buffer see? Measured before and after
-the scheduler change of `2026-11-24-rvah-tor-high-bitrate-design.md`.
+the scheduler change of `2026-11-24-rvah-tor-high-bitrate-design.md`, and
+again after each of the two changes that followed it the same day: the
+round trip, and start-up.
+
+| build | what it is | section |
+|---|---|---|
+| the scheduler of 2026-11-23 | before | "Before" |
+| `e671d78` | one block scheduler for the read-ahead | "After" |
+| `f960467` | the round trip in the scheduler; the pinned head and tail fetched by it | "After the round trip" |
+| `d0f94d5` | start-up: more addresses tried at once, racing by urgency, looks, ready with five seconds | "Start-up" and "The full pass after the start-up work" |
+| `9011bd8` | what a review of the start-up work found, corrected | "After the review" |
 
 ## Method
 
@@ -224,17 +234,228 @@ that falls behind does not catch up again within the run.
   the three runs of `2026-11-cache-duty.md`: the stream is ready at the
   start of the film, and the jump leaves it starving for some seconds.
 
-### Not measured
+## After the round trip (build `f960467`, 2026-11-25)
+
+What changed since `e671d78` (the design, "Changed on 2026-11-25: the round
+trip"): the scheduler measures each peer's round trip and plans with it; a
+starving stream races what is due and not everything; a block past the near
+zone is asked again only when it is far behind its turn; and the pinned
+head and tail of the file are fetched by the scheduler, right after the
+near zone, the tail from the end of the file backwards.
+
+The same method and rows, one row at a time with nothing beside it, and
+two rows more: the larger film started from its middle (`-f 367`), without
+a cache and with a folder as the cache being filled
+(`2026-11-cache-duty.md` has that method).
+
+| film, speed | reader | bitrate | runs | ready s | read MiB | stalls | waste, share of read | lost races MiB | cancelled MiB | asked again | given up | CPU s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Sintel, 1× | paced | 1.2 Mbit/s | 3 | 9.5–15.8 | 16.7 | 0 | 1–2 % | 0.2–0.3 | 0.0 | 10–13 | 5–23 | 3.7–3.9 |
+| Sintel, 1× | player | 1.2 Mbit/s | 3 | 8.5–10.9 | 23.6 | 0 | 0–1 % | 0.1–0.2 | 0.0 | 4–17 | 8–30 | 3.9–4.0 |
+| Tears of Steel, 1× | paced | 6.2 Mbit/s | 3 | 13.5–15.2 | 89.1 | 0 | 0–3 % | 0.4–2.7 | 0.0 | 23–178 | 7–30 | 7.1–7.5 |
+| Tears of Steel, 1× | player | 6.2 Mbit/s | 3 | 13.4–22.3 | 126.2 | 0 | 0–3 % | 0.6–4.1 | 0.0 | 33–310 | 10–29 | 8.5–9.4 |
+| Tears of Steel, 3× | player | 19 Mbit/s | 3 | 22.3–36.0 | 357.0–378.1 | 0 | 1–7 % | 2.7–23.8 | 0.0 | 280–2004 | 40–117 | 20.4–23.1 |
+| Tears of Steel, 6× | player | 37 Mbit/s | 5 | 20.6–37.5 | 544.9 | 0, 0, 0, 0, 13 | 4–11 % | 20.5–60.3 | 0.0 | 1451–4281 | 3–118 | 27.5–32.6 |
+| Tears of Steel, 1×, from the middle | player | 6.2 Mbit/s | 3 | 15.1–17.1 | 126.2 | 0 | 1–3 % | 1.6–2.6 | 0.0–1.6 | 135–218 | 11–66 | 9.4–9.6 |
+| the same, filling a cache | player | 6.2 Mbit/s | 3 | 12.2–24.1 | 126.2 | 0 | 3–5 % | 0.8–6.2 | 0.0–2.4 | 36–482 | 19–104 | 12.7–19.6 |
+
+- **All four gates of the design were met on this build.** All 26 runs
+  were ready within 60 s (the slowest took 37.5 s). The 12 runs at the
+  films' own bitrate had no stall and threw away 3 % at most (the gate is
+  15 %; `e671d78` missed it once with 15.5 %). The three runs at 3× had no
+  stall.
+- **Nothing is cancelled at a start any more.** In the six rows that start
+  at the beginning of the film, 0.0 MiB were thrown away as cancelled in
+  every run (`e671d78`: up to 9.2 MiB), and no request was sent outside
+  the schedule in any of the 26.
+- **At 37 Mbit/s** four of five runs played without a stall; the fifth
+  stalled 13 times, 18.2 s in all, and took 187 s to play 120 s.
+- **A jump** now costs 1.6 to 2.6 MiB of lost races and at most 1.6 MiB
+  cancelled, where it had cost 5.5 to 14.3 MiB. After the jump the first
+  bytes were read after 1.8 to 2.8 s.
+- **Filling a cache brought less in two of the three runs:** 224.0, 34.5
+  and 64.0 MiB were fetched for the cache in two minutes, where `e671d78`
+  had fetched 174 to 266 MiB. Fetching for the cache starts only while the
+  read-ahead is nine tenths full, and on this build it was that full in
+  47 % of the samples where it had been in 73 %: a hole past the near
+  zone now waits until its request is far behind its turn before it is
+  asked again, and while it waits the read-ahead counts as short of full.
+  Playback did not suffer (no stall, 3 to 5 % thrown away, nothing
+  missed). See "The full pass after the start-up work" for where this
+  stands.
+
+What the probes of this change showed, copy by copy, is in the design
+("Changed on 2026-11-25: the round trip").
+
+## Start-up (2026-11-25)
+
+The owner's goal, set that day: a start, from Play to picture, in under ten
+seconds. What changed for it is in the design ("Changed on 2026-11-25:
+start-up"). On the desktop a start is timed from the launch of the CLI with
+warm Tor state, so it includes starting Tor (a median of 1.1 s), to "ready".
+`scripts/measure-start.sh -p 8 -w 0`, the larger film (6.2 Mbit/s), builds
+taking turns run by run on one Tor state.
+
+### More addresses tried at once
+
+Six starts of each build.
+
+| build | what it is | ready s | median | file list to ready, median s |
+|---|---|---|---|---|
+| `f960467` | a tunnel's 6 places counted the addresses it was still trying | 10.5, 12.9, 20.2, 28.6, 29.9, 31.1 | 24.4 | 12.0 |
+| `0768e8f` | a tunnel tries 32 addresses beside its 6 peers | 10.7, 11.4, 12.3, 12.4, 13.2, 14.8 | 12.4 | 7.9 |
+| `52d2914` | and a request is raced only by a peer that should answer well before it | 9.0, 10.2, 12.3, 15.1, 15.7, 16.3 | 13.7 | 9.7 |
+
+The third build's rule cost a starving stream a second and a half at the
+median (2.8 s over the first five starts of each, when the change was
+decided). It was kept for a stream that is short and taken back for one
+that is starving (`f57a56f`).
+
+### Ready with five seconds when the stream fills fast
+
+Twenty starts, alternating.
+
+| build | ready s | median | under 10 s | file list to ready, median s |
+|---|---|---|---|---|
+| `ff41876`: ready with ten seconds | 7.9, 8.2, 9.2, 9.2, 9.3, 9.8, 12.0, 12.2, 13.7, 21.2 | 9.6 | 7 of 10 | 5.3 |
+| `9d0482f`: with five when it took in twice its bitrate | 7.6, 8.1, 8.1, 8.6, 8.6, 8.8, 8.9, 8.9, 9.4, 17.4 | 8.7 | 9 of 10 | 4.6 |
+
+In the one start of `9d0482f` that took 17.4 s the stream never took in
+twice its bitrate, and waited for the ten seconds: the bar is the old one
+when a swarm is slow.
+
+A three-build comparison an hour earlier is not used. From its eighteenth
+run on, every build had starts of 88 s and more, with 14 to 16 peers
+connected and nothing arriving, the unchanged `0768e8f` among them. Its
+first seventeen runs gave medians of 11.7 s (`0768e8f`, six runs), 9.5 s
+(`ff41876`, six) and 11.9 s (`eed0859`, five). What it was is not known;
+twenty minutes later the comparison above ran clean.
+
+### Where a start goes
+
+A build that prints the moment of every step, six starts. From the first
+peer address a tracker names:
+
+| step | median | middle half |
+|---|---|---|
+| until the file list is there (connect, handshakes, the list) | 1.35 s | 1.15 to 1.7 s (all six) |
+| then, for each peer connected again for the film: dialled to connected | 0.46 s | 0.36 to 0.58 s |
+| connected to handshake | 0.49 s | 0.39 to 0.63 s |
+| handshake to unchoked | 0 | 0 to 0.44 s |
+| unchoked to its first block | 0.55 s | 0.42 to 0.80 s |
+| dialled to first block | 1.77 s | 1.33 to 2.66 s |
+
+(51 to 98 peers a step.) The first block of a start arrived 0.9 to 1.7 s
+after the file list, and five peers were delivering within 2.0 to 3.3 s of
+it in the four starts that had that many.
+
+And the film's first seconds, from a build that prints every block, six
+starts on `52d2914`. Milliseconds after the first request; *held* is when
+the film was there without a gap up to that point, *arrived* when that many
+bytes had come in:
+
+| start | 3 s of film: held / arrived | 5 s | 7.4 s | 9.3 s (ready with ten) |
+|---|---|---|---|---|
+| 1 | 2691 / 2197 | 3876 / 2753 | 4223 / 3267 | 4223 / 3613 |
+| 2 | 3980 / 1762 | 5391 / 2261 | 5790 / 3381 | 6085 / 4107 |
+| 3 | 8228 / 7493 | 9419 / 8730 | 11355 / 9825 | 11355 / 10531 |
+| 4 | 3461 / 2766 | 4200 / 3328 | 4782 / 3950 | 6289 / 4336 |
+| 5 | 2671 / 1802 | 2671 / 2183 | 2736 / 2585 | 3159 / 2913 |
+| 6 | 7158 / 2144 | 7971 / 3507 | 9479 / 6341 | 9479 / 7819 |
+
+The front of the film trails what has arrived by a quarter of a second to
+five seconds. In start 2 two fast peers were given a second and a half of
+work each and then slowed to a trickle; their blocks were spread over nine
+pieces, and the copies were asked for 1.8 to 3.4 s after the requests. In
+starts 4 and 6 a slower peer held blocks of nearly every piece at the front
+for 1.1 to 1.4 s each (the others answered in half that). Both are open in
+the design.
+
+## The full pass after the start-up work (build `d0f94d5`)
+
+The same eight rows as on `f960467`, one at a time with nothing beside
+them but short test builds at low priority.
+
+| film, speed | reader | bitrate | runs | ready s | read MiB | stalls | waste, share of read | lost races MiB | cancelled MiB | asked again | given up | CPU s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Sintel, 1× | paced | 1.2 Mbit/s | 3 | 5.5–9.1 | 16.7 | 0 | 1–2 % | 0.2–0.4 | 0.0 | 5–13 | 8–16 | 4.7–5.3 |
+| Sintel, 1× | player | 1.2 Mbit/s | 3 | 5.8–12.7 | 23.6 | 0 | 1–2 % | 0.3–0.5 | 0.0 | 10–24 | 13–27 | 5.8–7.1 |
+| Tears of Steel, 1× | paced | 6.2 Mbit/s | 3 | 8.5–20.8 | 89.1 | 0 | 0–1 % | 0.3–1.0 | 0.0 | 22–82 | 11–84 | 7.6–7.8 |
+| Tears of Steel, 1× | player | 6.2 Mbit/s | 3 | 9.9–15.7 | 126.2 | 0 | 0–1 % | 0.4–1.0 | 0.0 | 43–89 | 4–27 | 9.3–10.1 |
+| Tears of Steel, 3× | player | 19 Mbit/s | 3 | 15.4–23.8 | 378.1 | 0 | 2–3 % | 7.7–10.2 | 0.0 | 655–755 | 50–83 | 23.0–29.0 |
+| Tears of Steel, 6× | player | 37 Mbit/s | 5 | 17.6–37.3 | 544.9 | 0 | 0–8 % | 0.8–42.0 | 0.0 | 115–3277 | 3–82 | 25.1–36.1 |
+| Tears of Steel, 1×, from the middle | player | 6.2 Mbit/s | 3 | 7.7–13.2 | 126.2 | 0 | 1–3 % | 1.8–2.2 | 0.0–1.5 | 122–207 | 7–13 | 9.7–10.4 |
+| the same, filling a cache | player | 6.2 Mbit/s | 3 | 6.9–10.2 | 126.2 | 0 | 3–5 % | 2.1–3.2 | 1.2–2.8 | 140–238 | 7–107 | 16.0–21.5 |
+
+In each row the first run starts Tor from fresh state, which is where the
+upper end of "ready" comes from.
+
+- **All 26 runs played their two minutes without a stall**, the five at
+  37 Mbit/s among them, and all were ready within 60 s (the slowest took
+  37.3 s). Nothing was asked for outside the schedule.
+- **The gates of the design hold with room:** at the films' own bitrate
+  1 to 2 % is thrown away where the gate is 15 %.
+- **Starts are shorter in every row that begins at the start of a film.**
+  Against `f960467`: the smaller film 5.5 to 12.7 s where it was 8.5 to
+  15.8 s; the larger 8.5 to 20.8 s where it was 13.4 to 22.3 s; at
+  19 Mbit/s 15.4 to 23.8 s where it was 22.3 to 36.0 s.
+- **Trying more addresses costs CPU while little else is going on:** the
+  smaller film took 4.7 to 7.1 CPU seconds a run where it had taken 3.7 to
+  4.0. At 6 Mbit/s and above the difference is inside the spread.
+- **A jump** was read from 1.5 to 2.2 s after it.
+- **Filling a cache** brought 267.5, 183.5 and 172.5 MiB in two minutes
+  beside playback, with 329 to 425 MiB handed to the cache in all and no
+  piece missed: where `e671d78` was, and not where `f960467` was (224,
+  35 and 64 MiB). This build still counts a read-ahead with one late
+  piece in it as not full, which is what the note on `f960467` put the
+  two thin runs down to; with three runs a build, that it was the cause
+  is not shown. The rule was changed after this pass all the same
+  (`8356621`: nine tenths of the read-ahead's pieces held, wherever the
+  missing ones are); see below for the row on it.
+
+### After the review (build `9011bd8`)
+
+A review of the start-up work was made on `d0f94d5`. What it found is in
+the design ("Changed on 2026-11-25: start-up") and changed three things a
+measurement can see: when a stream is ready with five seconds (a known
+bitrate, and measured on the pieces of the read-ahead that are held and
+not on what arrives), the rule for the cache above, and what a stream
+opened before it is ready does to its pool. The CLI opens a stream only
+once it is ready, so the pass above stands for everything but the first
+two. Those were measured again.
+
+Starts, the build before the review's corrections and the one after
+taking turns on one Tor state, ten each:
+
+| build | ready s | median | under 10 s | file list to ready, median s | ready with five seconds |
+|---|---|---|---|---|---|
+| `8356621` | 6.7, 6.7, 7.5, 7.7, 8.1, 8.3, 9.8, 10.5, 11.3, 14.1 | 8.2 | 7 of 10 | 4.4 | 10 of 10 |
+| `9011bd8` | 7.0, 7.1, 7.9, 8.0, 8.1, 8.1, 8.2, 9.4, 10.3, 12.7 | 8.1 | 8 of 10 | 4.4 | 10 of 10 |
+
+Measuring "fills fast" on the read-ahead's own pieces costs a start
+nothing here. On this build a start from a cold process, Tor's own
+second included, is ready after a median of 8.1 s.
+
+The row that fills a cache, three runs on `9011bd8`:
+
+| ready s | stalls | waste, share of read | lost races MiB | cancelled MiB | CPU s | to the cache MiB | fetched for it MiB | missed |
+|---|---|---|---|---|---|---|---|---|
+| 8.7–16.0 | 0 | 2–8 % | 1.5–6.5 | 0.8–3.8 | 16.7–18.3 | 336.5–368.0 | 178.5–211.0 | 0 |
+
+The leak audit and its negative control on this build are in
+`docs/validation.md`; the device trap is in `2026-11-firetv.md`.
+
+## Not measured
 
 - **The Shield.** It was asleep throughout this work and is never woken
-  for a test. None of the numbers above are from the device this is for.
-  CPU is its limit, and CPU per megabit about halved here; that is a reason
-  to expect more of it, not a measurement.
-- **A real player.** The player model reads the way one does; nothing was
-  decoded.
+  for a test. A Fire TV stick was measured instead, on the builds from
+  `f960467` on: see `2026-11-firetv.md`.
+- **A real player on the desktop.** The player model reads the way one
+  does; nothing was decoded here. On the Fire TV the app's own player
+  decoded both films.
 - **More than two films and one swarm each**, and more than three to five
   runs a row. The rows are ranges, not distributions.
 - **The default pool of 16** on this desktop: every row used 8, the
   Shield's size.
-- **The round trip of the circuits**, which decides how much the open
-  point about speed in the design matters.
+- **More than one afternoon.** The swarms, the relays and this
+  connection were what they were on 2026-11-25.

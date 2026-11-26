@@ -207,3 +207,138 @@ Limits and what is left open:
   test has several peers on one tunnel, a paced player with a cache slower
   than the film and fill on, or a cache that hangs, and a budget that
   shrinks with pieces staged is tested in the planner only.
+
+## The round trip and start-up, 2026-11-25 (later the same day)
+
+Built on top of the above, in two steps. First the two points the last
+section left open: the scheduler learns each peer's round trip and plans
+with it, and the pinned head and tail of a file are fetched by the
+scheduler like everything else. Then, for the owner's new goal of a start
+in under ten seconds: a tunnel tries 32 addresses at a time beside the 6
+peers it may hold, racing depends on how far behind a stream is, a
+player's look at the end of the file no longer moves the window, a stream
+that fills fast is ready with five seconds, and a stream may be opened
+before it is ready. The design is
+`2026-11-24-rvah-tor-high-bitrate-design.md` (its sections "Changed on
+2026-11-25"). The app's debug player gained options for these
+measurements; nothing else in the app changed. The debug app was
+installed on a Fire TV stick the owner named for testing, and is still
+there.
+
+Checks on the final commit of this work (`60fc91f` and the documents after
+it):
+
+| Check | Result |
+|---|---|
+| Vendored engine unit and loopback tests | 177 passed, 6 ignored |
+| Core unit tests | 153 passed |
+| Core integration: local swarm | 43 passed |
+| Core integration: cache duty | 6 passed |
+| Core integration: no sockets outside the transport | 3 passed |
+| Core integration: trap peer | 1 passed |
+| CLI tests | 23 passed |
+| UniFFI tests | 6 passed |
+| Live Tor tests in default test run | 2 ignored |
+| Clippy with warnings denied; companion rustfmt | Passed |
+| Python network-auditor tests | 33 passed |
+| Android: native CLI and library for armv7 and arm64, app unit tests, debug APK | Built; 5 unit tests passed |
+
+Changes of behaviour were made test first. Two things have no test of
+their own: the debug player's options, which are test tooling exercised on
+the device, and the audit's orchestration on a device, of which only the
+verdict and the control commands are tested. Two more reviews with fresh
+eyes were run, one after the round trip and one after the start-up work.
+What they graded Important was fixed with a failing test first each time:
+a burst that was raced although it was on time, an idle tunnel beside the
+piece playback was stopped on, a slow peer taken for a far one; and then
+a look that became a seek without a seek's bookkeeping, a device trap
+that counted a trap the device could not reach, and a pool that replaced
+a stream's idle tunnels the moment it was opened. The five-second rule
+was also narrowed after the second review (a known bitrate, and measured
+on the read-ahead itself). What the reviews graded minor and was left is
+listed in the design under "Open".
+
+Measured through Tor (see [high bitrate](measurements/2026-11-high-bitrate.md),
+[cache duty](measurements/2026-11-cache-duty.md) and
+[the Fire TV](measurements/2026-11-firetv.md)):
+
+- **Desktop, full pass, pool of 8** (build `d0f94d5`, 26 runs of two
+  minutes): no run stalled, the five at 37 Mbit/s included; all were
+  ready within 60 s; 0 to 3 % of what was read was thrown away at the
+  films' own bitrate and at three times it, 0 to 8 % at six times;
+  nothing was asked for outside the schedule.
+- **Desktop, starts** (final build, ten): ready after a median of 8.1 s
+  from a cold process, eight under ten seconds. That morning the median
+  was 24 s.
+- **Fire TV stick, the app's own player decoding, Tor already running**
+  (final build): the 1.2 Mbit/s film played 5.5 to 6.9 s after the
+  request in twelve starts. The 6 Mbit/s film played after 6.3 to 9.9 s
+  when the player opened the stream as soon as its file was known (six
+  starts), and after 8.2 to 9.3 s in five starts and 12.8 s in a sixth
+  when it waited for "ready". That morning: 15 to 26 s to "ready".
+- **Fire TV, ten minutes of the larger film** (`d0f94d5`): 14,236 frames,
+  2 dropped, no stall, 2.3 MiB thrown away.
+- **Fire TV, command line** (`8356621`): two minutes of each film and of
+  the larger at three times its bitrate, nine runs, none stalled; the
+  stick kept 0.5, 1.3 and 2.3 to 2.7 of its four cores busy.
+
+Peer audit on the final build, on this desktop, with the smaller film
+(about 1.2 Mbit/s), 90 s played through the player model, the desktop's
+default pool of 16:
+
+```
+{"result": "PASS", "scope": "host CLI", "socket_samples": 179, "relay_endpoints": 4, "bootstrap_fallback_endpoints": 2, "audited_connect_endpoints": 6, "attributed_packets": 11523, "ready_observed": true, "udp_sockets": 0, "peers_dialled": 586, "trap_peers": 4, "trap_hits": 0, "packets_checked_against_peers": 37902, "capture_drops": 0, "local_name_lookups": 0, "last_result": "played", "tunnels_ejected": 9, "addresses": "masked"}
+```
+
+Negative control, same build:
+
+```
+{"result": "PASS", "scope": "negative control", "detail": "the planted packet to a peer address was caught"}
+```
+
+586 swarm peers were dialled through Tor, a fifth more than before a
+tunnel tried 32 addresses at a time, and none of the 37,902 packets on the
+interface went to or came from any of them. The four trap peers were each
+tried through the transport and received nothing; the capture dropped no
+packet and no name was looked up locally.
+
+The control was run twice. The first attempt, started the moment the audit
+before it had ended, stopped with a permission error inside the auditor
+before anything was judged, and so failed; run again a minute later it
+caught the planted packet. The auditor reports only the kind of such an
+error (its messages may carry addresses), so what was denied is not known.
+An audit that fails on its own trouble fails the safe way, but the fault
+is not understood.
+
+The same audit's trap on the Fire TV, where there is no packet capture,
+passed on the final build with the corrected control (497 peers dialled,
+nothing at the trap; the JSON is in the Fire TV report).
+
+Limits and what is left open:
+
+- **Starting Tor is outside these start times.** It adds 3 s on the stick
+  with a warm state and 7 to 10 s with a fresh one, more on a bad day. A
+  start under ten seconds needs Tor running when Play is pressed, which
+  is the host's part (the next phase).
+- **A host that waits for "ready" is over ten seconds now and then** on
+  the stick with a 6 Mbit/s film; one that opens the stream as soon as
+  its file is known was not, in twelve starts.
+- **Nothing ran on the Shield**, which was asleep throughout and is never
+  woken for a test. The Fire TV stick stood in for a small device.
+- One afternoon, two films with one swarm each, three to twelve runs a
+  figure: ranges, not distributions. One comparison of three builds was
+  spoilt half way by something outside the companion and is not used.
+- No sound, no seeks and no external player on the stick; RVAH's own
+  player has not read a stream yet.
+- Open in the design, with what was measured about each: the connections
+  made for the file list are thrown away and made again (about a second
+  of every start); the front of the film trails what has arrived; up to
+  256 addresses are tried at once, which an exit relay may take for
+  scanning; a connection that completes when its tunnel is full is not
+  let go cleanly.
+- From the list above, now done: the round trip, the pinned pieces in the
+  scheduler, the audit's trap on a device. Still not done: a listener on
+  a public host, and the smaller things named there except
+  "`Engine::open` assumes clients open only after ready", which no longer
+  holds: a stream may be opened as soon as its file is known.
+

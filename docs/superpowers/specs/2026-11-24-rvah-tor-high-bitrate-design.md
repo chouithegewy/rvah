@@ -95,17 +95,67 @@ reading the code and the measurements:
 
 - Every piece from the read position to the end of the read-ahead is fetched
   block by block (16 KiB), earliest first. The pinned head and tail of the
-  file stay with the engine's whole-piece picker.
+  file are fetched the same way: nothing in a stream's window is fetched
+  any other way. *(Changed 2026-11-25. The pinned pieces were left to the
+  engine's whole-piece picker, in which one peer takes a piece over from
+  another, and the answers to the requests that cancels still arrive. That
+  was all of the work thrown away as cancelled at a start.)*
+- **The pinned pieces come right after the near zone**, and are fetched
+  with what peers have to spare (below), whatever the urgency. A player
+  reads the end of a file when it opens it: the index of the container is
+  at one end or the other. So the tail has to be on its way while the
+  stream is still starting, which is while it is starving. This is what
+  the engine's own picker did by accident: peers with nothing to do for
+  the near zone took the tail. The tail is fetched from the end of the
+  file backwards: the index ends where the file ends, so the last piece is
+  the one a player cannot do without. *(The pinned pieces were first put
+  after the whole read-ahead, so that a stream with little to spare would
+  build its read-ahead first. On a Fire TV the player's first read at the
+  end of the file was then a seek: the first picture came 5.6 s after the
+  player started, and 3 MiB being fetched for the read-ahead were
+  cancelled and thrown away. With the tail after the near zone it was
+  3.8 s and 0.03 MiB; fetched from the end backwards, 1.4 s and 0.09 MiB.
+  One start of each. The price is the one the first order avoided: on a
+  connection that carries a third more than the film, the read-ahead
+  starts to grow twelve seconds later.)*
+- **What a reader only looks at does not move the window.** *(Added
+  2026-11-25.)* A player reads the index at the end of a file when it opens
+  it, and comes straight back. When the window followed it there, the
+  read-ahead being fetched at the start was cancelled, its answers arrived
+  for nothing, and it was all asked for again a moment later: on a Fire TV
+  5 MiB were thrown away in the six seconds after the player opened, and
+  the stream went from calm to starving. So a jump out of the read-ahead
+  moves nothing when it lands on pieces that are held (until the reader
+  has read on for 4 MiB there, or needs a piece that is not held), and
+  nothing when it lands in the pinned tail, held or not: those pieces are
+  in the window whatever is played, and the index is there. Pieces of the
+  tail the reader is at and that are not held yet go to the head of the
+  schedule, as part of the near zone. The stream is planned from where it
+  was; only the reader's own position moved.
+- **A look that the reader does not come back from was a seek**, and is
+  treated as one from the moment that shows: what was known of the
+  player's buffer is forgotten, as at any seek. What a player reads while
+  it looks is not counted as film in its hand. A jump into the pinned
+  head gets no more than any held place does: a jump to the start of a
+  file is the start of playback. *(Corrected after a review, 2026-11-25:
+  the pinned head was first treated like the tail, with no limit; sent
+  back to the start from the middle of a film, the stream then went on
+  counting what the player had held in the middle, up to half a minute of
+  it, and stayed calm while the player had five seconds.)*
 - The pieces covering the next 10 s are the **near zone**; the rest of the
   read-ahead is the **far zone**.
 - **Focus** (owner, 2026-11-23). The near zone comes first. A stream that is
-  starving works on it alone: nothing of the far zone is asked for. A first
+  starving works on it alone: nothing of the far zone is asked for (the
+  pinned pieces are the one exception, above). A first
   trial without this spread a 37 Mbit/s start over the whole read-ahead:
   50 Mbit/s arrived, a third of it at the front, and the stream took 54 s to
   be ready instead of about 30.
 - A stream that is short goes on past the near zone only with what a peer
-  has to spare (a queue under 1.5 s). *(Changed 2026-11-25; the owner's rule
-  had it work on the near zone alone, like a starving one.)* Ten seconds are
+  has to spare (a queue under 1.5 s, or under one and a half times the time
+  the peer is away). *(Changed 2026-11-25, and accepted by the owner the
+  same day; the
+  rule of 2026-11-23 had it work on the near zone alone, like a starving
+  one.)* Ten seconds are
   the near zone and ten seconds are where short ends, so a short stream that
   asked for nothing else could never hold more than ten seconds: with a
   reader that keeps no buffer of its own, one measured stream stayed short
@@ -124,9 +174,28 @@ reading the code and the measurements:
   before them. Averaging short samples read such a burst as a moment of
   great speed: a peer of 256 KiB/s measured at 24 MiB/s, and was then given
   eight seconds of its real speed to hold.
+- It also measures each peer's **round trip**: the shortest time the peer
+  has taken to answer a request. *(Added 2026-11-25.)* Speed alone is blind
+  to it. A peer that is asked for little delivers what it was asked per
+  round trip, and that is the speed it shows: asked for two blocks, a peer
+  1.5 s away showed two blocks per 1.5 s, was held to 1.5 s of that speed
+  while the stream was starving, and so was never asked for more than two
+  blocks at a time, whatever its circuit could carry. Over 24 starts (399
+  peers) the round trip had a median of 0.42 s; one peer in ten was 0.75 s
+  or more away, and those carried 2 % of the blocks. So on these circuits
+  the trap held back few peers. What the round trip buys is that nothing
+  has to be fetched whole to show a peer's speed, and that no request is
+  judged before its answer could be there.
+- **How far away a peer is** is its round trip less the time it takes to
+  send one block at its speed. For a slow peer most of the round trip is
+  that sending, and it is no further away for it.
 - A peer may hold outstanding requests worth at most **3 s** of its own
   speed, counting everything it has been asked for. Near-zone blocks need
-  **1.5 s** when the stream is starving.
+  **1.5 s** when the stream is starving, or twice the time the peer is away
+  where that is longer (inside the 3 s): holding what it delivers in twice
+  that time, a peer shows nearly twice as much a round trip later, until it
+  shows what it can really send. A peer has room to spare while it holds
+  under 1.5 s, or under one and a half times the time it is away.
 - **On trial.** A peer whose speed is not known yet gets 2 blocks to show
   it. Once other peers have shown theirs and are delivering, those 2 are
   the blocks the player needs last of what is being worked on, so a peer
@@ -152,11 +221,31 @@ reading the code and the measurements:
 - A request is **late** when its peer has gone quiet: nothing has arrived
   from that peer for several times its usual gap between blocks (4× when
   calm, 3× when short, 2× when starving; never less than 1 s, 500 ms and
-  300 ms; for a peer of unknown speed 2 s, 1.5 s and 1 s), or 5 s in any
-  case.
-- It is also late when it has taken that many times as long as its place
-  in the peer's queue said it would, although the peer still delivers: a
-  circuit that has collapsed without dying.
+  300 ms; for a peer of unknown speed 2 s, 1.5 s and 1 s), or, while the
+  stream is behind, when it is 5 s old. *(Changed 2026-11-25: 5 s made a
+  request late at any urgency. A player that fills its own buffer reads at
+  the far end of what is held, so everything it waits for is in the near
+  zone while the stream is calm; a peer may hold 3 s of work, and the last
+  of it was 5 s old whenever the peer slowed a little. In six starts 836
+  such copies were asked for, and in 571 of them the first request
+  delivered, two thirds of a second later. A calm stream now waits until
+  such a request has taken four times as long as it should have, as it
+  does past the near zone.)*
+- Silence counts from the moment an answer was due. *(Changed 2026-11-25.)*
+  Until a request is as old as the time its peer is away, its answer cannot
+  be the next thing to arrive, and the peer's silence says nothing about
+  it. While it is that request's own answer that is awaited (the peer has
+  delivered nothing since it was due), the peer is quiet only after half
+  its round trip, since round trips run long: at shallow depth an answer
+  took a median of 1.6 times the peer's shortest. Before this, a request to
+  a peer further away than its quiet limit was late before it could have
+  been answered.
+- It is also late when it has taken that many times as long as it should
+  have, although the peer still delivers: a circuit that has collapsed
+  without dying. How long it should take: one block after the answer to
+  the request before it, and never less than the round trip or than its
+  place in the peer's queue. Blocks asked for together are due one after
+  another, not all one round trip later.
 - A late near-zone block is asked for again on a different tunnel, **before
   any first request**, by any peer of known speed that has room for a
   near-zone block. At most 2 copies of a block, 3 when starving. The first
@@ -184,27 +273,56 @@ reading the code and the measurements:
   again, what it was asked before stays asked of it, and counted as work it
   owes, for two seconds. What is unanswered then is given up, cancelled at
   the peer, and free to be asked for again; an answer that comes even later
-  is kept if its block is still missing. Requests for pieces fetched whole
-  (the pinned head and tail) are never touched by a choke. *(The first
+  is kept if its block is still missing. *(The first
   version voided everything at the unchoke and handed the blocks out again
   at once, to the same peer first: each came in twice. One slow film threw
   away 6.9 MiB in eight seconds that way, and the tail of a film was fetched
   twice at the start of about one stream in three.)*
-- **Racing, when nothing is left to ask for.** A stream that is short has
-  the near zone to itself. Once every block of it has been asked for, a
-  peer with room races requests that are merely old, whether or not their
-  peer is still delivering: while starving every near-zone request older
-  than 300 ms, in playback order; while short only those of the piece the
-  player is waiting for, once they are 500 ms old. A block nobody has been
-  asked for always comes before a race. This is the owner's racing rule,
-  held to the moments when the alternative is an idle tunnel.
-- A far-zone block is asked again only when its request is 5 s old.
+- **Racing, when nothing is left to ask for.** A stream that is behind
+  has the near zone to itself. Once every block of it has been asked for,
+  a peer with room races requests whose peer is still delivering. A block
+  nobody has been asked for always comes before a race. What is raced
+  depends on how far behind the stream is:
+  - **Starving** (every start and every seek is): the piece the player is
+    waiting for is raced once its requests are 300 ms old; the rest of the
+    near zone in playback order, each request once its answer is due (it
+    has been out for as long as it should have taken). This is the owner's
+    racing rule, held to the moments when the alternative is an idle
+    tunnel.
+  - **Short**: only the piece the player is waiting for, and a request
+    only when a copy should be there well before it: in under half the
+    time the request still has, and at least 500 ms sooner. One that is
+    due is not raced; its answer mostly comes a moment later, and when it
+    does not, the request turns late.
+
+  *(Changed 2026-11-25, twice. Every near-zone request of a starving stream
+  used to be raced at 300 ms. A peer may hold a second and a half of work,
+  so most of what was raced was half as old as it should have been: in a
+  probe of eight starts, 667 of 733 such copies lost to the first request,
+  which arrived a quarter of a second after the copy was asked for. The
+  piece the player waits for kept the old rule: a review showed that
+  without it a fast tunnel sits idle while a slow peer works through the
+  one piece playback is stopped on. With that, the same eight starts raced
+  34 blocks. Then, with six times as many peers connected at a start (see
+  "start-up" below), some always had nothing to ask for and raced every
+  block of the piece the player waited for; the rule that a copy must beat
+  the first request stopped that, and applied to a starving stream it cost
+  a start one and a half to three seconds. So it is the rule for a stream
+  that is short, and a starving one overlaps as before.)*
+- A far-zone block is asked again only when its request is 5 s old and has
+  taken several times as long as it should have (4× when calm). *(Changed
+  2026-11-25: it was 5 s alone. A peer may hold 3 s of work, so the last of
+  it was 5 s old whenever the peer slowed to three fifths of its speed;
+  in the same probe 559 of 903 such copies lost to the first request.)*
+  A peer that has sent nothing at all for 5 s has lost its requests, as
+  before, and a far block that comes into the near zone falls under the
+  near zone's rules.
 - **A budget bounds it.** Repeats may be at most a share of what is being
   requested: 10 % when calm, 25 % when short, 50 % when starving, and at
   most 64, 128 and 256 blocks can be saved up, so that the blocks of a fast
   peer that dies can be asked again at once when it matters. A request
   whose peer has sent nothing at all for 5 s is lost and costs nothing; a
-  request that is 5 s old on a peer that still delivers costs budget.
+  request that is overdue on a peer that still delivers costs budget.
 - This replaces "2 copies under 10 s, 3 under 4 s", a call in the first
   design. The owner's rule (2026-11-23) is kept: when the stream is behind,
   the same missing block is asked for on several tunnels and each piece is
@@ -250,6 +368,37 @@ reading the code and the measurements:
 - Known limit: a player running faster than normal speed has less buffer
   than the lead says. The lateness rule still applies at every level, so
   this costs reaction time, not correctness.
+- A reader that waits for a pinned piece it is looking at (above) has
+  nothing, whatever is ready where it will play: the stream is starving
+  until that piece is held. *(Added 2026-11-25.)*
+
+### When a stream is ready
+
+- With **ten seconds** buffered, or all that is left of the file. The ten
+  seconds are there to carry a player through a dip in delivery.
+- With **five seconds** when the stream is filling fast: over the last two
+  seconds its read-ahead grew by at least twice what the film plays,
+  counting the pieces of the read-ahead that are held, wherever they are
+  in it. Such a stream has five more seconds in hand five seconds later.
+  Only for a film whose bitrate is known (a running time was given, or
+  the player's reading has been measured): one of unknown length is sized
+  for an assumed 8 Mbit/s and may play several times that. *(Corrected
+  after a review, 2026-11-25: the rule first counted everything that
+  arrived, the end of the file with it, and applied to an assumed
+  bitrate, which made a 20 Mbit/s film of unknown length ready with two
+  seconds of video. Growth of the film held without a gap, which the
+  review suggested, gave up nearly all the rule buys when replayed on
+  the logged starts: the front moves in jumps as holes fill.)* *(Added 2026-11-25 for the
+  owner's goal of a start under ten seconds. Replayed on eighteen logged
+  starts of the 6 Mbit/s film, five seconds were held a median of one
+  second before ten were, up to 4.2 s, and played from there none ran dry; of 44
+  logged starts of all kinds one would have, for 0.4 s, on an older build
+  with five peers and a hole that stayed for seven seconds.)*
+- The status says which bar applies (`needed_s`). What arrives is measured
+  whenever the status is read.
+- A stream that has been ready stays ready, and so does one that is being
+  read: a host may open a stream as soon as its file is known and let the
+  player decide when it has enough. Reads wait for what is not there yet.
 
 ### An adaptive read-ahead
 
@@ -279,7 +428,13 @@ reading the code and the measurements:
 
 ### The pool
 
-- Its rules stand. One input changes: a tunnel is rated against the others
+- A tunnel holds at most 6 peers, and tries up to 32 addresses at a time
+  beside the peers it holds. *(Changed 2026-11-25: the addresses it was
+  still trying counted toward the 6. Most addresses a tracker names never
+  answer, and a start had two to six peers connected ten seconds after it
+  knew hundreds of addresses.)* A connection that completes when the
+  tunnel is full is closed again.
+- Its other rules stand. One input changes: a tunnel is rated against the others
   only while the stream wants more than it gets (the read-ahead is not
   full). When the read-ahead is full, the scheduler hands the little there
   is to the fastest peers, so a tunnel that received nothing was not asked,
@@ -308,7 +463,8 @@ reading the code and the measurements:
   with both readers, and the larger one at 3× and 6×. On the Shield only
   when it is awake and idle; it is never woken or sent input.
 - **Gates.** Start-up: no worse than before (at least 80 % ready within
-  60 s). At the films' own bitrate: no stall over 1 s on the desktop, and
+  60 s; since 2026-11-25 the owner's goal is a start under ten seconds,
+  see "Changed on 2026-11-25: start-up"). At the films' own bitrate: no stall over 1 s on the desktop, and
   duplicates under 15 % of the video with either reader. At 3×: plays on
   the desktop without a stall over 1 s.
 
@@ -352,9 +508,12 @@ Offline, a test gives the engine a trap peer beside a real local seeder and
 a transport that refuses the trap: the stream must play, the transport must
 have been asked for the trap, and the trap must see nothing.
 
-On the Shield there is no packet capture without root. The trap works there
-all the same (a listener on this computer's LAN address, given to the app's
-debug control): one connection from the Shield is a leak.
+On a device there is no packet capture without root. The trap works there
+all the same: the audit puts the CLI on the device, plays the film there,
+and names this computer's addresses on the network both share as peers
+(`leakcheck.py --device-trap`). The device first connects to each trap
+directly, to show that it could; after that, one connection from it is a
+leak. *(Built 2026-11-25, when a device was at hand, and run on a Fire TV.)*
 
 What this does not show: what a peer on the internet sees. A listener on a
 public host that records where connections come from would show Tor exits
@@ -370,10 +529,30 @@ so it is offered, not done.
   calm rules, two seconds of memory for a peer's speed, one second before a
   lost block goes back to its own tunnel, 64 lost requests a second, 24
   seconds of reading for a rate and three times the average at most.
-- Softening focus for a stream that is short (above).
+- Softening focus for a stream that is short (above): accepted by the
+  owner on 2026-11-25.
+- The numbers of the round trip: what a peer delivers in twice the time it
+  is away, for the near zone of a starving stream; one and a half times
+  for room to spare; half a round trip before a peer whose answer is
+  awaited is quiet; that a peer's round trip is the shortest answer it has
+  ever given; and that how far away it is is that less one block at its
+  speed.
+- Racing only what is due, except in the piece the player is waiting for,
+  while starving; while short, only a copy that should beat the first
+  request.
+- A far block is asked again at 5 s only when it is also several times as
+  old as it should have been.
+- The pinned head and tail right after the near zone, fetched with what
+  peers have to spare also while the stream is starving.
 - The budget is not lifted for a dead tunnel: what it held beyond 64, 128
   or 256 blocks waits for budget or for the 5 s rule. It is what bounds the
   waste when a stalled circuit comes back.
+- Ready with five seconds when the stream took in twice its bitrate over
+  two seconds.
+- 32 addresses tried at a time per tunnel beside its 6 peers, and 20 s for
+  each as before.
+- A look lasts for 4 MiB on pieces that are held, and for as long as the
+  reader stays there in the pinned head or tail.
 - Rating tunnels only while the stream wants more.
 - Scaled playback as the stand-in for a high-bitrate fixture.
 
@@ -393,36 +572,196 @@ clock that ran only while the swarm was heard from, which could stand
 still); it was withdrawn. The rules above are the corrected ones; each
 correction has a test that failed before it.
 
+## Changed on 2026-11-25: the round trip
+
+The owner accepted the softened focus rule and asked for the work to be
+finished. Two points were open: a peer's speed was measured over its round
+trip, and the pinned pieces were fetched outside the scheduler; the second
+could not be closed without the first. Both are closed above.
+
+With the round trip in the scheduler, a probe build printed every answer
+and every copy for eight starts of the larger test film through Tor (45 s
+played each, 267 MiB read in all). It showed two rules that still measured
+a request against a fixed time and not against how long its answer should
+take: what a starving stream races, and when a far block is asked again.
+Of 2237 copies, 1636 were those two, and 1226 of them lost to the first
+request. Both rules now go by how long the answer should take.
+
+A review of that build found three things, all about the piece the player
+is waiting for when a stream is behind. Blocks asked for together were all
+taken to be due one round trip later, so a peer that delivered a burst on
+time had it raced. Racing only what is due left a fast tunnel idle beside a
+slow peer holding that piece. And a slow peer, most of whose round trip is
+the sending of one block, was treated as far away and given two to three
+times the near work of a starving stream. All three are corrected above;
+each correction has a test that failed before it.
+
+The same eight starts, on each build:
+
+| build | thrown away | copies asked for | of which the copy delivered |
+|---|---|---|---|
+| the round trip, the two rules as they were | 30.0 MiB, 11.2 % | 2237 | 685, 31 % |
+| the two rules by how long an answer should take | 5.5 MiB, 2.1 % | 527 | 419, 80 % |
+| after the review (the build measured) | 3.8 MiB, 1.4 % | 489 | 344, 70 % |
+
+None of the 24 starts stalled, none asked for anything outside the
+schedule, and at most 0.03 MiB a start was thrown away as cancelled. The
+three sets ran one after another, not side by side: the circuits of each
+were different, and a peer's round trip had a median of 0.50, 0.39 and
+0.39 s.
+
+The probes read a file from its start and never look at its end. A real
+player does: the same day the companion app played the smaller test film
+on a Fire TV, and its player's first read was at the end of the file. That
+is what moved the pinned pieces from the end of the schedule to just after
+the near zone (see "One scheduler" above, and
+`rvah-tor/docs/measurements/2026-11-firetv.md`).
+
+The numbers of record are in
+`rvah-tor/docs/measurements/2026-11-high-bitrate.md`.
+
+## Changed on 2026-11-25: start-up
+
+The owner set a new goal the same day: a start, from Play to picture, in
+under ten seconds. The gate of this design was 60 s, and a start took 15
+to 31 s on a Fire TV and a median of 29 s on the desktop that afternoon.
+Five things changed, in the order the measurements pointed to them.
+
+1. **A tunnel tries more addresses than it may hold peers.** A tunnel
+   holds at most 6 peers, and the addresses it was still trying counted
+   toward the 6: 48 addresses were in flight for a pool of 8. Most
+   addresses a tracker names never answer (they are behind home routers)
+   and hold their place for 10 to 20 s. A start knew hundreds of addresses
+   after five seconds and had two to six peers connected ten seconds
+   later. A tunnel now tries up to 32 addresses at a time beside the peers
+   it holds; a connection that completes when its tunnel is full is closed
+   again. On the desktop the median start went from 24.4 s to 12.4 s (six
+   starts each, in rotation on one Tor state).
+2. **Racing depends on how far behind the stream is** (above): with many
+   peers connected, the rule that suits a short stream cost a starving one
+   one and a half to three seconds a start (the medians of six starts each
+   differ by 1.4 s, those of the first five by 2.8 s).
+3. **While calm, five seconds alone do not make a near request late**
+   (above), and **a look does not move the window** (above): together they
+   took what a Fire TV threw away in the first half minute of the 6 Mbit/s
+   film from 12.7 MiB to 0.4 MiB (one start of each).
+4. **Ready with five seconds when the stream fills fast** (above). In
+   twenty starts on the desktop, alternating the two bars on one Tor
+   state, the median start went from 9.6 s to 8.7 s; nine of ten were
+   ready in under ten seconds, where seven of ten had been.
+5. **The end of the file comes first when the player looks there before
+   it is held** (above). A stream that is ready with five seconds is
+   opened before its tail has been fetched.
+
+Where a start stands after that, and where the rest of it goes, is in
+`rvah-tor/docs/measurements/2026-11-high-bitrate.md` and
+`rvah-tor/docs/measurements/2026-11-firetv.md`. In short, on the final
+build: on the desktop a start from a cold process is ready in a median of
+8.1 s, eight of ten in under ten. On the Fire TV, with Tor already running, the smaller film plays
+5.5 to 6.9 s after the request; the 6 Mbit/s film after 6.3 to 9.9 s
+when the player opens the stream as soon as the file is known (a median
+of 7.0 s), and after 8.2 to 12.8 s when it waits for "ready" (five of six
+under ten). Starting Tor adds 4 to 6 s on the stick.
+
+What a start is still made of, on the desktop, from the first peer address
+a tracker names: 1.2 to 1.7 s until the file list is there (a connection,
+the handshakes, the list); then every peer is connected a second time for
+the film, and a peer's first block arrives a median of 1.8 s after it was
+dialled (connecting 0.46 s, the handshakes 0.49 s, the first block
+0.55 s; more than half the peers unchoke with their handshake). Then the
+film's first seconds: in six probed starts the bytes for five seconds of
+the 6 Mbit/s film had arrived 2.2 to 8.7 s after the first request (median
+3.0 s) and were held without a gap after 2.7 to 9.4 s (median 4.8 s).
+
 ## Open
 
-- **A peer's speed is measured over the round trip.** Speed is bytes over
-  the time requests were outstanding. For a peer that is asked little and
-  sits a second or more away, that is the round trip, not what the circuit
-  carries: asked two blocks, it shows two blocks per round trip, and is
-  then asked for what that speed delivers in 3 s (1.5 s for the near zone
-  of a starving stream). Under about a second the queue still doubles or
-  better with every round trip. At 1.5 s a starving stream never asks such
-  a peer for more than two blocks at a time: in a local test with one peer
-  1.5 s away and nothing fetched whole, the stream took 32 KiB every 1.5 s
-  for the 30 s the test waited. At the start of a stream the pinned
-  pieces, fetched whole, show every peer's real speed, which hides this
-  there. The round trip of the circuits was not measured in this work, so
-  it is not known how often it bites: where circuits are a second or more
-  away, it keeps a stream that has fallen behind from catching up. The
-  repair is a speed measured over the time a peer was actually sending,
-  with the round trip kept as a second number that the lateness rules add
-  to what they allow. That changes what every one of those rules is
-  measured against, so it was not done at the end of this work.
-- **The pinned head and tail are still fetched whole**, by the engine's own
-  logic, in which a peer may take a piece over from a slower one; the
-  answers to the cancelled requests still arrive and are thrown away. It
-  is the one source of waste left outside the scheduler. A probe of eight
-  starts found all cancelled work to be this (19 pieces taken over, one of
-  them seven times in 29 s, 4 MiB thrown away in all), and one measured
-  run in twenty threw away 9.2 MiB in its first 24 s. Giving the pinned
-  pieces to the block scheduler removes it, and was tried: it also removes
-  what shows the peers' speed at the start (the point above), so the two
-  have to be done together.
+- **The connections made for the file list are thrown away.** While the
+  list is fetched, every known address is being connected and many have
+  finished their handshakes; when the first of them delivers the list, all
+  are dropped and dialled again for the film. Keeping those that are
+  through their handshake would bring the first blocks about a second
+  earlier and from many peers at once. It reaches into how the engine
+  hands a connection from one stage to the next, and was not started.
+- **The front of the film trails what has arrived.** At a start the bytes
+  for five seconds are there half a second to four and a half seconds
+  before they are held without a gap (six starts, median 1.0 s): blocks at
+  the front sit in the queue of a peer
+  that slowed down after it was given them, or of a slow one that holds a
+  second and a half of its own speed. How long an answer should take is
+  overestimated while a peer's speed is still rising (a median of 1.7 s
+  predicted where answers took 0.7 s), so a request that has stalled is
+  noticed after 3.5 s where about 2 s would do. Two changes would address
+  it:
+  giving a peer the block that fits when its answer will come, not the
+  first free one, and predicting from the best speed a peer has shown
+  lately. Neither was built; both need probes like the ones above.
+- **A connection that completes when its tunnel is full is not let go
+  cleanly.** It is closed only once the peer's handshake has arrived,
+  ends as an error, and its address is then backed off (10 to 20 s, then
+  minutes) each time it loses the race for a place, although it is one
+  that answers. Nothing loops and the counters stay right; over a long
+  session good addresses are kept waiting. Found by the review, left.
+- **Up to 256 addresses are tried at once through a pool of 8**, 32 on
+  each circuit. To an exit relay that may look like scanning. No circuit
+  was closed for it in the starts measured here; if exits throttle it,
+  starts get slower again and the number has to come down. What it asks
+  of volunteer relays is the owner's to weigh.
+- **A seek into the last 4 MiB of a film** plays from the pinned pieces
+  and leaves the stream planned at the old place until it stops: the
+  status, cache duty and the order of hand-off describe that place
+  meanwhile.
+- **Small things the second review named and that were left:** while
+  short, a look for something to race that finds nothing for a slow peer
+  holds every peer back for 50 ms; a lost request counts as due and keeps
+  its block from being raced while short; lost or overdue pinned blocks
+  are asked again before first requests for near blocks; the status
+  changes its "needed" between 5 and 10 from one reading to the next, and
+  readiness is only noticed when the status is read.
+- **A peer is told it is wanted only after its handshake has arrived.**
+  One peer in four unchokes a round trip later for it (0.35 s and more).
+  Saying so with our own handshake would save that. Not built: the test
+  seeder unchokes everyone at once, so no test here fails without it.
+- **A peer far away shows its speed in steps short of doubling at first.**
+  Asked two blocks, it reads as a peer that takes a while to send a block,
+  which is not distance: in the model it is asked 2, 3, 5 and 9 blocks in
+  its first four round trips, and doubles after that. Telling "far" from
+  "slow" at two blocks needs the gap between them, and Tor delivers in
+  bursts that make it unreliable. One peer in ten was 0.75 s or more away;
+  nearer than that the rule is not in play.
+- **On a connection with little to spare the read-ahead waits for the
+  pinned pieces.** They are 4 to 8 MiB, once per stream. With a third of a
+  megabyte a second beyond what is played, that is twelve seconds before
+  the read-ahead starts to grow (the local test); on the circuits measured
+  here it is a second or two.
+- **"Ready" does not wait for the pinned pieces.** A player that opens
+  the moment the stream is ready with five seconds waits for the last
+  pieces of the file, which then come first: on the Fire TV 0.6 to 2.4 s
+  passed between "ready" and playback (twenty starts). A player that
+  opens as soon as the file is known does that waiting while the first
+  seconds arrive.
+- **Starting Tor is outside the ten seconds.** With a warm state it takes
+  3 s on the Fire TV and 1 to 2 s on the desktop, with a fresh one 7 to
+  10 s. A start in under ten seconds needs Tor to be running already when
+  Play is pressed: the host's business, in the next phase.
+- **A round trip is the shortest answer a peer has ever given.** A circuit
+  that becomes slower to answer keeps its old round trip, and its answers
+  then count as late sooner than they should. (A shortest answer of the
+  last ten seconds would follow that, and would read the queue of a peer
+  that is always busy as distance.)
+- **Copies asked for because a peer went quiet while the stream is
+  starving** still lose to the first request often: 107 of 149, 51 of 151
+  and 45 of 83 in the three probes of eight starts. They are the fast
+  rescue when a peer dies, and cost 0.2 to 0.3 MiB a start. Left as they
+  are.
+- **The piece the player waits for is raced whether or not its requests
+  are due.** At a start those copies lose (33 of 34 in the last probe);
+  they are few. A stream that falls behind in the middle of a film is
+  where the rule earns its keep, and no measurement here isolates that.
+- **Small things the review named and that were left:** after the only
+  proven peer dies, a new peer stays on trial for up to two of the dead
+  one's round trips (it was one second); a peer more than 2 s away counts
+  as having room to spare for all it may hold; and after a seek, a peer
+  without a round trip yet learns none for 5 s.
 - **What the pool cannot rotate away.** All circuits of a pool leave
   through the same guard relay (Tor's default), and the pool replaces a
   tunnel only when it is weak next to the others. When everything is slow

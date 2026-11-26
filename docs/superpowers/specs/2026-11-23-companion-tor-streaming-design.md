@@ -157,15 +157,27 @@ Stream hand-off to the player:
    stream id. The add-on returns a playable source holding that id. It does
    not wait.
 3. **RVAH, not the add-on, does the waiting.** It asks the companion for the
-   stream's status about once a second and shows "Starting through Tor…"
-   with the progress the status carries (peers found, seconds buffered).
+   stream's status and shows "Starting through Tor…" with the progress the
+   status carries (peers found, seconds buffered). *(Changed 2026-11-25:
+   several times a second while a start is awaited, not once. The test
+   player read the status once a second and so learned of "ready" up to a
+   second late.)*
 4. The companion starts Tor if needed, finds peers, fetches the torrent's
    file list, **picks the file itself** (the episode match, or the largest
    video) and fetches its start. Its status goes from `starting` to `ready`,
    or to `dead` (no peers, no metadata, or no video file).
-5. On `ready` RVAH plays. On `dead`, or after the start limit, RVAH treats
-   the release as failed and moves to the next one, as its retry flow does
-   today for a failed release. It does not remember the release as refused.
+5. RVAH's player opens the stream **as soon as the status names the file**,
+   and plays when it has enough; the waiting screen stays up until its
+   first picture. *(Changed 2026-11-25; it was "on `ready` RVAH plays". A
+   player that opens early reads the file's start and the index at its end
+   while the first seconds arrive. On a Fire TV the 6 Mbit/s test film
+   played 7.6 to 9.4 s after the request that way, and 8.3 to 10.8 s when
+   the player waited for `ready`; four starts each.)* `ready` stays in the
+   status for hosts and players that want it: ten seconds buffered, or
+   five when the stream fills fast. On `dead`, or after the start limit,
+   RVAH treats the release as failed and moves to the next one, as its
+   retry flow does today for a failed release. It does not remember the
+   release as refused.
 6. RVAH's player reads the stream through the content provider. Reads drive
    the window: the companion fetches what the player asks for next.
 7. When playback ends or the player is released, RVAH tells the companion to
@@ -398,9 +410,26 @@ than the video plays, more of the window is.
   call.
 - **A waiting state** in the play flow, for sources with the companion
   reference only: RVAH polls the companion and shows progress, with a time
-  limit *(call: 60 s to first playable data, then try the next release)*.
+  limit *(call: 60 s to first playable data, then try the next release;
+  that is the limit for giving up, not the goal, which is ten seconds)*.
   The add-on interface gets no new answer for this; today an `Unavailable`
   answer moves straight to the next release, and that stays.
+- **Three things for a start under ten seconds** *(added 2026-11-25, with
+  the owner's goal; the companion's own part is in the high-bitrate
+  design)*:
+  1. *Tor is running before Play is pressed.* Starting it takes 3 s on a
+     Fire TV with a warm state and 7 to 10 s with a fresh one, and nothing
+     in the companion can hide that. While RVAH is in the foreground and a
+     streaming add-on with the companion permission is enabled, the host
+     asks the companion to keep Tor up (a new control method, `warm`,
+     which holds the service for some minutes and is repeated).
+  2. *The player opens as soon as the file is known* (the flow, step 5).
+  3. *Prepare before Play*, behind a setting, off at first: when the
+     sources for a title are shown and the first of them is a companion
+     release, the host has it prepared while the person is still looking,
+     and stops it when another release is played or the page is left. It
+     costs a swarm announce and some megabytes for a title that may not be
+     played, which is why it is a setting.
 - The check that add-ons cannot reach local or private addresses stays
   untouched.
 
@@ -439,7 +468,7 @@ player's normal buffering state.
    with its trackers and file list), since that decides whether the 60 s
    start limit is realistic.
 2. **RVAH host changes**: companion call, opaque reference, data source,
-   waiting state.
+   waiting state, and the three things for a start under ten seconds.
 3. **Streaming add-on** in the private repo, and the Shield end to end.
 4. **Hardening**: sleep and wake behaviour, low storage, Tor unreachable,
    dead swarms, the Chromecast.
@@ -468,6 +497,14 @@ player's normal buffering state.
 - The companion is named **rvah-tor** (2026-11-23).
 - When storage is nearly full: a smaller cache with a warning, not a
   refusal (2026-11-23).
+- **A start takes under ten seconds** from Play to picture; that is the
+  goal. Sixty seconds, the limit this design started with, is too long
+  (2026-11-25). Measured that morning on a Fire TV: 15 to 26 s to "ready"
+  with a warm or fresh Tor state, and 1.4 s more to the first picture. By
+  the evening, with Tor already running: 6 to 8 s to playback for a
+  1.2 Mbit/s film and 7.6 to 9.4 s for a 6 Mbit/s one when the player
+  opens as soon as the file is known; 4 to 6 s more when Tor has to start
+  first. See `rvah-tor/docs/measurements/2026-11-firetv.md`.
 - When a stream is too slow for its bitrate: point many tunnels at the same
   place in the video, overlapping more tightly the higher the bitrate, and
   build each piece from blocks downloaded on different circuits
@@ -507,6 +544,9 @@ player's normal buffering state.
   replacement.
 - RVAH waits and polls; the add-on answers at once. The companion picks the
   file.
+- RVAH's player opens the stream when the file is known and does not wait
+  for `ready`; Tor is kept up while RVAH is in the foreground; preparing
+  before Play is a setting that starts off (2026-11-25).
 - `Release` gains optional trackers.
 - No idle spare circuits; a replacement is a fresh isolation group.
 - Web seeds are left out.

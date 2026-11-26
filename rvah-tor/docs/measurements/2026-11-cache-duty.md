@@ -83,6 +83,35 @@ All twelve runs played to the end. Every run read 126.2 MiB.
 - **The staging limit held.** The cache peaked 10 to 16 MiB above the rows
   without fill; the limit is 32 MiB.
 
+## The two rows from the middle, on the later builds
+
+The table above is build `e671d78`. The scheduler changed three times
+after it the same day, and each time the two rows that start from the
+middle of the film were run again (three runs each; the method is the
+same, the full tables are in `2026-11-high-bitrate.md`).
+
+| build | no cache: lost races + cancelled MiB | fill: stalls | fill: waste | fill: to the cache MiB | fill: fetched for it MiB | missed |
+|---|---|---|---|---|---|---|
+| `e671d78` | 5.5–14.3 | 1, 0, 0 | 9–14 % | 333.0–424.5 | 174.0–265.5 | 0 |
+| `f960467` (the round trip) | 1.6–4.2 | 0 | 3–5 % | 194.0–383.5 | 34.5–224.0 | 0 |
+| `d0f94d5` (start-up) | 1.8–3.7 | 0 | 3–5 % | 329.0–424.5 | 172.5–267.5 | 0 |
+| `9011bd8` (after the review) | not run again | 0 | 2–8 % | 336.5–368.0 | 178.5–211.0 | 0 |
+
+- **A jump costs a third of what it did.** The stream after a jump is
+  starving, and since the round trip is in the scheduler a starving
+  stream races what is due and not everything.
+- **Fill brought little in two runs of `f960467`** (34.5 and 64.0 MiB) and
+  was back where it had been on the next build. Fetching for the cache
+  runs only while the read-ahead is full, and full was counted from the
+  read position without a gap, so one late piece far ahead made a
+  read-ahead that was nearly all there look half empty; on `f960467` a
+  hole past the near zone had begun to wait longer before it was asked
+  again. Whether that was what thinned those two runs was not shown: the
+  next build still had the rule and fetched 172.5 to 267.5 MiB. The rule
+  is changed all the same since `8356621` (nine tenths of the
+  read-ahead's pieces held, wherever the missing ones are), and the last
+  row is with it.
+
 ## Not measured
 
 - A cache that is slower than the film and a cache that fails are covered
