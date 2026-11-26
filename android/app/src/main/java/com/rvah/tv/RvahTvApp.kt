@@ -1,5 +1,7 @@
 package com.rvah.tv
 
+import android.util.Log
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
@@ -79,6 +81,7 @@ import uniffi.rvah_android.SourceQuery
 import uniffi.rvah_android.CatalogEntry
 import uniffi.rvah_android.DiagnosticRecord
 import uniffi.rvah_android.InstallPreview
+import uniffi.rvah_android.ReleaseRecord
 import uniffi.rvah_android.SecretStatus
 import uniffi.rvah_android.SettingRecord
 import uniffi.rvah_android.SignInPrompt
@@ -109,6 +112,8 @@ private sealed interface Screen {
         val title: String,
         val returnTo: Screen,
         val release: ReleasePick? = null,
+        /** When it was asked for, on the elapsed-time clock: debug builds time a start from it. */
+        val requestedAtMs: Long = SystemClock.elapsedRealtime(),
     ) : Screen
     data class Details(val addonId: String, val itemId: String, val title: String, val returnTo: Screen) : Screen
     data class Trailer(val url: String, val title: String, val returnTo: Screen) : Screen
@@ -171,6 +176,9 @@ fun RvahTvApp(
     trustedKeys: List<String>,
     /** The way to the companion app, for releases an add-on has it stream. */
     companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
+    /** Debug builds: a release to play at once, and what to call when it was taken. */
+    debugPlay: DebugPlay? = null,
+    onDebugPlayTaken: () -> Unit = {},
 ) {
     ArtworkLoader()
     val preview = remember { TrailerPreview() }
@@ -196,7 +204,7 @@ fun RvahTvApp(
             val failed = startupError
             CompositionLocalProvider(LocalTrailerPreview provides preview) {
                 when {
-                    ready != null -> AppNavigation(ready, owner, packagesDir, trustedKeys, companion)
+                    ready != null -> AppNavigation(ready, owner, packagesDir, trustedKeys, companion, debugPlay, onDebugPlayTaken)
                     failed != null -> Page("RVAH could not start") { Body(failed, ErrorText) }
                     else -> Page("RVAH") { Body("Starting…") }
                 }
@@ -227,6 +235,8 @@ private fun AppNavigation(
     packagesDir: File?,
     trustedKeys: List<String>,
     companion: CompanionChannel,
+    debugPlay: DebugPlay?,
+    onDebugPlayTaken: () -> Unit,
 ) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     var addons by remember { mutableStateOf<List<AddonRecord>>(emptyList()) }
@@ -237,6 +247,7 @@ private fun AppNavigation(
     val context = LocalContext.current
     val settings = remember { AppSettings(PreferenceFlags(context)) }
     var companionWanted by remember { mutableStateOf(false) }
+    var addonsListed by remember { mutableStateOf(false) }
     // Loaded pages live here rather than in their screens, so Back from the
     // player or a subdirectory shows them again with the opened row focused.
     val browsed = remember { mutableStateMapOf<BrowseKey, Listing<CatalogEntry>>() }
@@ -259,6 +270,7 @@ private fun AppNavigation(
         }
             .onSuccess { (listed, wanted) ->
                 addons = listed
+                addonsListed = true
                 companionWanted = wanted
                 owner.companionWanted = wanted
                 addonsError = null
@@ -285,6 +297,37 @@ private fun AppNavigation(
         addons.firstOrNull { it.status == "enabled" && capability in it.capabilities }
     }
     val hasDetails: (String) -> Boolean = { id -> addons.any { it.id == id && "details" in it.capabilities } }
+    // A debug build told to play a release: through the first enabled debrid
+    // add-on, with no list behind it. Each request is a title of its own, so
+    // that none resumes where another stopped.
+    LaunchedEffect(debugPlay, addonsListed, addons) {
+        val request = debugPlay ?: return@LaunchedEffect
+        if (!addonsListed) return@LaunchedEffect
+        onDebugPlayTaken()
+        val debrid = enabledWith("debrid")
+        if (debrid == null) {
+            Log.d("rvah", "play: failed: no debrid add-on is enabled")
+            return@LaunchedEffect
+        }
+        owner.stop()
+        sources?.dropAhead(companion)
+        sources = null
+        val target = SourcesTarget(
+            titleAddonId = debrid.id,
+            titleItemId = "debug:${request.requestedAtMs}",
+            heading = request.name,
+            query = SourceQuery(null, request.name, null, request.season, request.episode),
+            runtimeSecs = request.runtimeSecs,
+        )
+        screen = Screen.Player(
+            addonId = target.titleAddonId,
+            itemId = target.titleItemId,
+            title = request.name,
+            returnTo = Screen.Home,
+            release = ReleasePick(debrid.id, ReleaseRecord(request.name, request.infoHash, null, null, null, emptyList()), target),
+            requestedAtMs = request.requestedAtMs,
+        )
+    }
     // A title opens its details page when its add-on has them; else it plays.
     val open: (String, String, String, Screen) -> Unit = { addonId, itemId, title, from ->
         screen = if (hasDetails(addonId)) {
@@ -804,6 +847,10 @@ private fun PlayerScreen(
 ) {
     var started by remember(target) { mutableStateOf(false) }
     var resolving by remember(target) { mutableStateOf("Resolving video…") }
+    // Debug builds time a start: each step with the milliseconds since Play.
+    val said = { what: String ->
+        if (BuildConfig.DEBUG) Log.d("rvah", "play: $what after ${SystemClock.elapsedRealtime() - target.requestedAtMs} ms")
+    }
     // A companion stream is opened as soon as its file is known, and the
     // player then waits for its first seconds: the companion says how far
     // that is, until the first picture.
@@ -812,11 +859,13 @@ private fun PlayerScreen(
     stream?.let { id ->
         LaunchedEffect(id) {
             while (!owner.ui.isPlaying && owner.ui.failure == null) {
-                starting = onIo {
+                val line = onIo {
                     (companion.call("status", id) as? CompanionAnswer.Json)
                         ?.let { CompanionStatus.parse(it.json) }
                         ?.let(::companionProgress)
                 }.getOrNull()
+                if (line != null && line != starting) said("stream \"$line\"")
+                starting = line
                 delay(COMPANION_POLL_MS)
             }
             starting = null
@@ -826,16 +875,25 @@ private fun PlayerScreen(
     var web by remember(target) { mutableStateOf<NativePreparedPlayback?>(null) }
     LaunchedEffect(target) {
         val job = coroutineContext.job
-        onIoOwned(abandon) { prepare({ resolving = it }, { job.isActive }) }.onSuccess {
+        onIoOwned(abandon) {
+            prepare({ if (it != resolving) said("waiting \"$it\""); resolving = it }, { job.isActive })
+        }.onSuccess {
             started = true
+            said("prepared")
             if (it.isWeb) {
                 web = it
             } else {
                 stream = it.companionStream
-                owner.play(it.toSpec(), scrobble = target.release?.target?.scrobble, online = online)
+                owner.play(
+                    it.toSpec(),
+                    scrobble = target.release?.target?.scrobble,
+                    online = online,
+                    requestedAtMs = target.requestedAtMs,
+                )
             }
         }.onFailure { error ->
             val message = error.userMessage()
+            said("failed \"$message\"")
             if (onPrepareFailed != null) onPrepareFailed(message) else owner.fail(message)
         }
     }

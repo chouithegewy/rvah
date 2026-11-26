@@ -2,6 +2,7 @@ package com.rvah.tv
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -151,7 +152,19 @@ class RvahPlayerOwner(
         Thread({ runCatching { companion.call("stop", stream) } }, "companion-stop").start()
     }
 
-    fun play(spec: PlaybackSpec, scrobble: ScrobbleTarget? = null, online: OnlineSubtitles? = null) {
+    /** Debug builds: when what plays was asked for, and whether its first picture was logged. */
+    private var requestedAtMs = 0L
+    private var firstPictureSaid = true
+
+    /** [requestedAtMs]: when Play was pressed, on the elapsed-time clock; debug builds log the first picture from it. */
+    fun play(
+        spec: PlaybackSpec,
+        scrobble: ScrobbleTarget? = null,
+        online: OnlineSubtitles? = null,
+        requestedAtMs: Long? = null,
+    ) {
+        this.requestedAtMs = requestedAtMs ?: 0
+        firstPictureSaid = requestedAtMs == null
         leaveCompanionStream(active, spec)
         active = spec
         scrobbleTarget = scrobble
@@ -289,6 +302,12 @@ class RvahPlayerOwner(
                 report(NativePlaybackEvent.Ended(player.currentPosition.toULong(), durationMs()))
             }
         }
+    }
+
+    override fun onRenderedFirstFrame() {
+        if (!BuildConfig.DEBUG || firstPictureSaid) return
+        firstPictureSaid = true
+        Log.d("rvah", "play: first picture after ${SystemClock.elapsedRealtime() - requestedAtMs} ms")
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
