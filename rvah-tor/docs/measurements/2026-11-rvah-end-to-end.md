@@ -164,6 +164,38 @@ differed at every look: the film played on. The player's published
 position did not: it stops changing once the read-ahead is full, which is
 why earlier tables here stop quoting it there.
 
+## From the catalogue to a picture, with real releases
+
+Later that evening the stick's RVAH was given a catalogue add-on and a
+sources add-on (the second kept outside this repository), and a freely
+licensed short film of fifteen minutes was searched for, opened and
+played from its list of sources, with the remote's keys sent over adb.
+
+- **The list and the walk.** The list came back with the largest
+  releases first, and thirteen of them were larger than the streaming
+  add-on allows for a film of that length. Play on the first release
+  walked past them, one a second, each marked in the list with the
+  add-on's reason, and started the fourteenth: prepared after 15.4 s,
+  first picture 30.0 s after Play. Leaving the player put the remote on
+  the release that had played.
+- **That release chosen directly, three times:** prepared after 3.0 s
+  each time, first picture after 25.2, 24.8 and 23.0 s.
+- **Where the time goes.** Two things that the test films do not show:
+  - The file is a Matroska file with its index in its last 21 KB. The
+    player reads the head and then needs the last piece of the file
+    before it shows anything. The companion had the first twelve seconds
+    of the film held 7 to 10 s after the stream was opened, and the last
+    piece only 5 to 6 s after that: the end of a file is fetched with
+    what peers have to spare, and a swarm of two dozen has little to
+    spare at a start.
+  - A film watched before goes on where it stopped. The companion builds
+    its buffer at the beginning, the player then jumps (to between 80 and
+    120 s into the film here), and the buffer is built again at the new
+    place: 8 to 10 s more. The three starts above were such starts.
+- **So the ten seconds of the tables above are a start of a well-seeded
+  file that plays from its head.** This release, from a list, took 23 to
+  30 s. One film, one release, one evening.
+
 ## Found on the way
 
 - **Native libraries older than the Kotlin bindings crash, they are not
@@ -183,6 +215,13 @@ why earlier tables here stop quoting it there.
   before this work. It was noticed when two presses meant to leave a film
   left it playing; Home then paused it behind the device's own screen,
   with its stream held, as a pause holds it.
+- **Releases the add-on refuses without asking anyone are still tried a
+  second apart.** The spacing keeps a run of quick refusals from
+  hammering a debrid service; a refusal by size never leaves the device.
+  It cost thirteen seconds in the walk above.
+- **The title's page says "install or update an add-on that can search
+  and play"** whenever no installed add-on searches by itself, although
+  "Find sources" is on the same page and works.
 - **This device keeps the shell out of the shared add-on folder** and
   **keeps no debug-level log lines.** A debug build now also reads
   packages from its own files folder, and the timing lines are info
@@ -190,11 +229,13 @@ why earlier tables here stop quoting it there.
 
 ## Not measured here
 
-- A real catalogue and a sources list: the releases were named by hand.
-  "Prepare the first source before Play" was not exercised on the device,
+- "Prepare the first source before Play" was not exercised on the device,
   and neither was a release that is prepared, played and then does not
-  start, with another behind it (the walk that was run failed before the
-  player opened anything).
+  start, with another behind it (the walks that were run failed before
+  the player opened anything). The list was run for one film.
+- A real remote: every key was sent over adb, which a text field treats
+  differently (it lets a remote's arrow keys leave the field, not
+  adb's). Typing a search with the remote was therefore not tried.
 - A native library that does not match the bindings: the check at
   start-up was added after the crash above and was not tried with a
   wrong library.
