@@ -1217,6 +1217,7 @@ impl AndroidCore {
         release: ReleaseRecord,
         season: Option<u32>,
         episode: Option<u32>,
+        runtime_secs: Option<u32>,
         title_addon_id: String,
         title_item_id: String,
         title: Option<String>,
@@ -1227,6 +1228,7 @@ impl AndroidCore {
                 &release.into(),
                 season,
                 episode,
+                runtime_secs,
                 (&title_addon_id, &title_item_id),
                 PlaybackCapabilities::android_tv(),
             )

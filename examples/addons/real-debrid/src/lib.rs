@@ -31,6 +31,7 @@ fn dispatch(input: &[u8], host: &dyn Host) -> Result<Response, AddonError> {
             release,
             season,
             episode,
+            ..
         } => torrents::resolve_release(host, &release, season, episode).map(Response::Resolve),
         other => Err(AddonError::new(
             rvah_addon_sdk::AddonErrorCode::Internal,

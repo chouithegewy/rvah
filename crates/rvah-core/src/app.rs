@@ -684,13 +684,16 @@ impl<B: PlayerBackend> AppCore<B> {
 
     /// Play `release` through a `debrid` add-on. Progress is kept under
     /// `title` (the add-on and item the release is of), so resuming works
-    /// whichever release plays next time.
+    /// whichever release plays next time. `runtime_secs` is the title's
+    /// running time when it is known; the add-on hears it.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_release(
         &mut self,
         debrid_id: &str,
         release: &Release,
         season: Option<u32>,
         episode: Option<u32>,
+        runtime_secs: Option<u32>,
         title: (&str, &str),
         capabilities: PlaybackCapabilities,
     ) -> Result<PreparedPlayback, CoreError> {
@@ -700,6 +703,7 @@ impl<B: PlayerBackend> AppCore<B> {
                 release: release.clone(),
                 season,
                 episode,
+                runtime_secs,
             },
         )?;
         let hash =

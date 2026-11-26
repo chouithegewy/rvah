@@ -397,7 +397,9 @@ private fun AppNavigation(
                     }
                     // Another list: what the last one had begun before Play is stopped.
                     sources?.dropAhead(companion)
-                    sources = SourcesState(SourcesTarget(current.addonId, details.id, heading, query, scrobble))
+                    sources = SourcesState(
+                        SourcesTarget(current.addonId, details.id, heading, query, scrobble, details.runtimeSecs),
+                    )
                     screen = Screen.Sources(returnTo = current)
                 }
             } else {

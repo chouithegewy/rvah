@@ -175,6 +175,21 @@ pub trait AddonProvider {
         Err(unimplemented_capability("debrid"))
     }
 
+    /// As [`resolve_release`](Self::resolve_release), with the title's
+    /// running time in seconds when the host knows it: what a release's
+    /// size means depends on it. Override this to use it; the default
+    /// leaves it out.
+    fn resolve_release_timed(
+        &self,
+        ctx: &dyn HostApi,
+        release: &Release,
+        season: Option<u32>,
+        episode: Option<u32>,
+        _runtime_secs: Option<u32>,
+    ) -> Result<ResolveResult, AddonError> {
+        self.resolve_release(ctx, release, season, episode)
+    }
+
     /// Start a device-code sign-in (UC-04, capability `auth`).
     fn auth_begin(&self, _ctx: &dyn HostApi) -> Result<DeviceAuth, AddonError> {
         Err(unimplemented_capability("auth"))

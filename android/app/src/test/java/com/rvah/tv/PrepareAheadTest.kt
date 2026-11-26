@@ -55,6 +55,7 @@ class PrepareAheadTest {
                 release: ReleaseRecord,
                 season: UInt?,
                 episode: UInt?,
+                runtimeSecs: UInt?,
                 titleAddonId: String,
                 titleItemId: String,
                 title: String?,

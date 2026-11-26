@@ -43,6 +43,9 @@ class ReleaseChoiceTest {
     /** Whether the add-on the releases play through declared the companion permission. */
     private var declares = false
 
+    /** The running time each release was asked for with. */
+    private val runtimes = mutableListOf<UInt?>()
+
     /** A core whose prepareRelease answers per release; anything else fails the test. */
     private fun core(answer: (ReleaseRecord) -> NativePreparedPlayback): Pair<AndroidCoreInterface, MutableList<String>> {
         val asked = mutableListOf<String>()
@@ -57,11 +60,13 @@ class ReleaseChoiceTest {
                 release: ReleaseRecord,
                 season: UInt?,
                 episode: UInt?,
+                runtimeSecs: UInt?,
                 titleAddonId: String,
                 titleItemId: String,
                 title: String?,
             ): NativePreparedPlayback {
                 asked += release.name
+                runtimes += runtimeSecs
                 return answer(release)
             }
 
@@ -134,6 +139,19 @@ class ReleaseChoiceTest {
         assertEquals(2, state.focusIndex)
         assertEquals(2, progress.size)
         assertTrue(progress.last(), progress.last().contains("3 of 8"))
+    }
+
+    @Test fun theTitlesRunningTimeGoesWithEveryReleaseAskedFor() {
+        val timed = SourcesState(
+            SourcesTarget("tmdb", "movie:1", "Film", SourceQuery(null, "Film", null, null, null), runtimeSecs = 5_400u),
+        ).apply { show(found, emptyMap()) }
+        val (core, _) = core { release -> if (release.name == "Film.2") playback else throw unavailable("not cached") }
+        prepareFirstPlayable(core, pick(timed, 1), timed, "Film", {}, { true }, FakePacing())
+        assertEquals(listOf<UInt?>(5_400u, 5_400u), runtimes)
+        // A title whose details gave none is asked for without one.
+        runtimes.clear()
+        prepare(core, state(), 2)
+        assertEquals(listOf<UInt?>(null), runtimes)
     }
 
     @Test fun whenNoneOfTheTriesPlaysTheLastFailureIsThrown() {

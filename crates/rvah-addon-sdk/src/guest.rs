@@ -621,6 +621,9 @@ pub enum Op {
         release: Release,
         season: Option<u32>,
         episode: Option<u32>,
+        /// The title's running time in seconds, when the host knows it.
+        #[serde(default)]
+        runtime_secs: Option<u32>,
     },
     Scrobble {
         action: ScrobbleAction,
@@ -705,6 +708,34 @@ macro_rules! export_guest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guest_reads_the_runtime_of_a_release_to_resolve() {
+        let op = |extra: &str| {
+            let hash = "a".repeat(40);
+            let json = format!(
+                r#"{{"op":"resolve_release","release":{{"name":"Film","info_hash":"{hash}"}}{extra}}}"#
+            );
+            read_op(json.as_bytes()).unwrap()
+        };
+        match op(r#","season":1,"episode":2,"runtime_secs":2700"#) {
+            Op::ResolveRelease {
+                season,
+                episode,
+                runtime_secs,
+                ..
+            } => assert_eq!(
+                (season, episode, runtime_secs),
+                (Some(1), Some(2), Some(2700))
+            ),
+            other => panic!("{other:?}"),
+        }
+        // A host from before the field: the runtime is simply not known.
+        match op("") {
+            Op::ResolveRelease { runtime_secs, .. } => assert_eq!(runtime_secs, None),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn scripted_host_honours_max_bytes() {

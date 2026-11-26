@@ -1225,6 +1225,7 @@ fn a_release_plays_through_the_debrid_add_on_and_resumes_by_title() {
             &chosen,
             Some(1),
             Some(2),
+            None,
             ("org.themoviedb.discover", "tv:1399:s1e2"),
             rvah_core::PlaybackCapabilities::media3(),
         )
@@ -1237,6 +1238,40 @@ fn a_release_plays_through_the_debrid_add_on_and_resumes_by_title() {
     assert_eq!(
         debrid.seen.lock().unwrap().as_slice(),
         [(chosen, Some(1), Some(2))]
+    );
+}
+
+#[test]
+fn a_release_is_resolved_with_the_titles_runtime() {
+    let debrid = Arc::new(rvah_testkit::DebridProvider::new(
+        rvah_addon_sdk::ResolveResult::Playables(vec![rvah_testkit::mp4_source(
+            "https://cdn.example.com/film.mp4",
+        )]),
+    ));
+    let mut w = World::new();
+    w.add_addon(
+        DEBRID_ID,
+        &["debrid"],
+        Arc::clone(&debrid) as Arc<dyn AddonProvider + Send + Sync>,
+        vec![Capability::Debrid],
+    );
+    let chosen = release("Film.2026.1080p", &"c".repeat(40));
+    for runtime in [Some(5400), None] {
+        w.core
+            .prepare_release(
+                DEBRID_ID,
+                &chosen,
+                None,
+                None,
+                runtime,
+                ("org.themoviedb.discover", "movie:7"),
+                rvah_core::PlaybackCapabilities::media3(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        debrid.runtimes.lock().unwrap().as_slice(),
+        [Some(5400), None]
     );
 }
 
@@ -1256,6 +1291,7 @@ fn a_release_that_is_not_ready_says_so() {
         .prepare_release(
             DEBRID_ID,
             &release("Film.2026.2160p", &"d".repeat(40)),
+            None,
             None,
             None,
             ("org.themoviedb.discover", "movie:1"),
@@ -1289,6 +1325,7 @@ fn a_refused_release_is_remembered_until_it_plays() {
             DEBRID_ID,
             // Upper case: the core keeps hashes in lower case either way.
             &release("Film.2026.1080p", &hash.to_ascii_uppercase()),
+            None,
             None,
             None,
             ("org.themoviedb.discover", "movie:1"),
@@ -1627,6 +1664,7 @@ impl World {
         self.core.prepare_release(
             id,
             &release("A.Film.2026.1080p", &"c".repeat(40)),
+            None,
             None,
             None,
             ("org.themoviedb.discover", "movie:1"),

@@ -298,6 +298,8 @@ pub type ReleaseRequest = (Release, Option<u32>, Option<u32>);
 pub struct DebridProvider {
     pub result: Mutex<ResolveResult>,
     pub seen: Mutex<Vec<ReleaseRequest>>,
+    /// The title's running time each request came with, in order.
+    pub runtimes: Mutex<Vec<Option<u32>>>,
 }
 
 impl DebridProvider {
@@ -305,6 +307,7 @@ impl DebridProvider {
         DebridProvider {
             result: Mutex::new(result),
             seen: Mutex::new(Vec::new()),
+            runtimes: Mutex::new(Vec::new()),
         }
     }
 
@@ -327,6 +330,18 @@ impl AddonProvider for DebridProvider {
             .unwrap()
             .push((release.clone(), season, episode));
         Ok(self.result.lock().unwrap().clone())
+    }
+
+    fn resolve_release_timed(
+        &self,
+        ctx: &dyn HostApi,
+        release: &Release,
+        season: Option<u32>,
+        episode: Option<u32>,
+        runtime_secs: Option<u32>,
+    ) -> Result<ResolveResult, AddonError> {
+        self.runtimes.lock().unwrap().push(runtime_secs);
+        self.resolve_release(ctx, release, season, episode)
     }
 }
 

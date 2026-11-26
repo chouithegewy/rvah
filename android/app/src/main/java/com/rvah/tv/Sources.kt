@@ -50,6 +50,8 @@ internal data class SourcesTarget(
     val query: SourceQuery,
     /** How scrobbling add-ons name it, when it has a TMDB id. */
     val scrobble: ScrobbleTarget? = null,
+    /** Its running time in seconds, when the details say: a debrid add-on hears it with a release. */
+    val runtimeSecs: UInt? = null,
 )
 
 private val mainThread by lazy { Handler(Looper.getMainLooper()) }
@@ -243,6 +245,7 @@ internal class SourcesState(val target: SourcesTarget) {
                     begun.release,
                     target.query.season,
                     target.query.episode,
+                    target.runtimeSecs,
                     target.titleAddonId,
                     target.titleItemId,
                     target.heading,
@@ -368,6 +371,7 @@ internal fun prepareFirstPlayable(
                             release,
                             pick.target.query.season,
                             pick.target.query.episode,
+                            pick.target.runtimeSecs,
                             pick.target.titleAddonId,
                             pick.target.titleItemId,
                             title,
