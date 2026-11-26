@@ -209,8 +209,8 @@ struct Stream {
     /// The stream has been ready once. It stays ready: what happens to the
     /// buffer after playback starts is the player's business.
     was_ready: std::sync::atomic::AtomicBool,
-    /// How fast the stream takes data in, read whenever its status is and
-    /// once a second by its own task.
+    /// How fast the read-ahead fills, read whenever the stream's status is
+    /// and once a second by its own task.
     inflow: Mutex<crate::adapt::Inflow>,
     /// The first buffer has been there: what makes a stream ready, held or
     /// taken by a player that opened early. That a reader has opened the
@@ -518,20 +518,15 @@ impl Engine {
                 let rate = rate_bps(&stream, &chosen);
                 let bytes_per_s = rate as f64 / 8.0;
                 status.buffered_s = (held as f64 / bytes_per_s) as f32;
+                // A stream that fills fast is ready with less.
+                status.needed_s = needed_now(&stream, &chosen, rate);
                 status.file_name = Some(chosen.file_name);
                 status.file_bytes = Some(chosen.file_bytes);
                 status.bitrate_bps = Some(rate);
-                let snapshot = chosen.handle.live().map(|live| live.stats_snapshot());
-                status.peers_live = snapshot.as_ref().map_or(0, |s| s.peer_stats.live);
-                // A stream that fills fast is ready with less.
-                let inflow = {
-                    let mut inflow = lock(&stream.inflow);
-                    if let Some(snapshot) = &snapshot {
-                        inflow.observe(Instant::now(), snapshot.fetched_bytes);
-                    }
-                    inflow.bytes_per_s()
-                };
-                status.needed_s = crate::adapt::needed_s(inflow, rate);
+                status.peers_live = chosen
+                    .handle
+                    .live()
+                    .map_or(0, |live| live.stats_snapshot().peer_stats.live);
                 status.cache_bytes = self.cache.bytes();
                 status.tunnels = chosen.handle.tunnel_stats().len() as u32;
                 let waste = chosen.handle.urgent_stats();
@@ -653,12 +648,9 @@ impl Engine {
         *lock(&stream.playback.last_read) = Instant::now();
         // Whoever reads has been told the stream is ready.
         stream.was_ready.store(true, Ordering::Relaxed);
-        if !settle(&stream, &chosen) {
-            // A new reader, or a seek: nothing is known of the player's
-            // buffer.
-            lock(&stream.playback.lead).reset();
-            // The read-ahead starts again from empty, which is no dip.
-            lock(&stream.read_ahead).reset();
+        // A new reader, or a seek; not one that only looks at something.
+        if settle(&stream, &chosen) != Reading::Looking {
+            forget_the_player(&stream);
         }
         *guard = Some(inner);
         stream.playback.active.store(true, Ordering::SeqCst);
@@ -756,7 +748,10 @@ impl Engine {
             Phase::Chosen(c) => c,
             _ => anyhow::bail!("reader closed"),
         };
-        settle(&stream, &chosen);
+        // A look that the reader did not come back from was a seek.
+        if settle(&stream, &chosen) == Reading::Moved {
+            forget_the_player(&stream);
+        }
         refresh_window(&stream, &chosen).await
     }
 
@@ -1201,13 +1196,7 @@ impl StreamTask {
                 .set_urgency(urgency_of(&self.stream, &chosen, player));
             // The first buffer is there: held, or already taken by a
             // player that opened the stream before it was ready.
-            let needed = {
-                let mut inflow = lock(&self.stream.inflow);
-                if let Some(live) = chosen.handle.live() {
-                    inflow.observe(Instant::now(), live.stats_snapshot().fetched_bytes);
-                }
-                crate::adapt::needed_s(inflow.bytes_per_s(), rate)
-            };
+            let needed = needed_now(&self.stream, &chosen, rate);
             if player >= needed || buffered >= remaining {
                 self.stream.first_buffer.store(true, Ordering::Relaxed);
             }
@@ -1383,13 +1372,39 @@ fn sized_for(average: Option<u64>, measured: u64) -> u64 {
     }
 }
 
+/// Whether the stream's bitrate is more than an assumption: a running time
+/// was given, or the player's reading has been measured.
+fn rate_known(stream: &Stream) -> bool {
+    stream.runtime_s.is_some_and(|runtime| runtime > 0)
+        || stream.measured_bps.load(Ordering::Relaxed) > 0
+}
+
 /// The rate for turning what the player took into seconds of video: the
-/// rate the stream is sized for, or 0 while that is only an assumption (no
-/// runtime given, and the player's reading not measured yet).
+/// rate the stream is sized for, or 0 while that is only an assumption.
 fn lead_rate(stream: &Stream, sizing: u64) -> u64 {
-    let known = stream.runtime_s.is_some_and(|runtime| runtime > 0)
-        || stream.measured_bps.load(Ordering::Relaxed) > 0;
-    if known { sizing } else { 0 }
+    if rate_known(stream) { sizing } else { 0 }
+}
+
+/// How many seconds this stream needs buffered to be ready, as of now:
+/// five when its read-ahead fills fast, ten otherwise.
+///
+/// What is measured is the film itself: the pieces of the read-ahead that
+/// are held, wherever they are in it. Not what arrives: the end of the
+/// file is fetched in the same seconds, and megabytes that go there are
+/// not seconds in the player's hand. And only against a bitrate that is
+/// known: a film of unknown length is sized for an assumed 8 Mbit/s, and
+/// two megabytes a second are less than a 20 Mbit/s film plays.
+fn needed_now(stream: &Stream, chosen: &Chosen, rate: u64) -> f32 {
+    let held = lock(&stream.reaches).clone().map_or(0, |reach| {
+        let pieces = chosen
+            .handle
+            .have_pieces_in(reach)
+            .map_or(0, |held| held.len());
+        pieces as u64 * u64::from(chosen.layout.piece_len)
+    });
+    let mut inflow = lock(&stream.inflow);
+    inflow.observe(Instant::now(), held);
+    crate::adapt::needed_s(inflow.bytes_per_s(), rate, rate_known(stream))
 }
 
 /// The rate last set by the stream's watch task, or the file's own before
@@ -1442,11 +1457,17 @@ const LOOK_BYTES: u64 = 4 * MIB;
 /// follows once the reader has read on for a while there, or needs
 /// something that is not held.
 ///
-/// Nor does a jump into the pinned head or tail of the file, held or not:
-/// those pieces are in the window whatever is played, and a stream that is
-/// ready with five seconds is opened before its tail has been fetched. They
-/// go to the head of the schedule instead (see `looked_at`).
-fn settle(stream: &Stream, chosen: &Chosen) -> bool {
+/// Nor does a jump into the pinned tail of the file, held or not: a
+/// container's index is there, those pieces are in the window whatever is
+/// played, and a stream that is ready with five seconds is opened before
+/// its tail has been fetched. They go to the head of the schedule instead
+/// (see `looked_at`). The pinned head gets no such treatment: a jump to the
+/// start of a file is the start of playback.
+///
+/// A look that ends anywhere but back in the read-ahead was a seek, and is
+/// reported as one: the caller forgets what it knew of the player's buffer,
+/// as it does at any seek.
+fn settle(stream: &Stream, chosen: &Chosen) -> Reading {
     let pos = stream.playback.position.load(Ordering::SeqCst);
     let piece = |at: u64| chosen.layout.pieces(at, at.saturating_add(1)).start;
     let mut look = lock(&stream.playback.look);
@@ -1459,12 +1480,9 @@ fn settle(stream: &Stream, chosen: &Chosen) -> bool {
             .saturating_add(u64::from(chosen.layout.piece_len))
             .min(chosen.layout.file_len.saturating_sub(1));
         let wanted = piece(pos)..piece(next) + 1;
-        let pinned = chosen
-            .layout
-            .pins()
-            .iter()
-            .any(|pin| pin.contains(&piece(pos)));
-        pinned
+        let in_tail =
+            window::tail_pin(&chosen.layout.pins()).is_some_and(|tail| tail.contains(&piece(pos)));
+        in_tail
             || (pos >= began
                 && pos - began < LOOK_BYTES
                 && chosen
@@ -1472,11 +1490,35 @@ fn settle(stream: &Stream, chosen: &Chosen) -> bool {
                     .have_pieces_in(wanted.clone())
                     .is_some_and(|held| held.len() == wanted.len()))
     };
-    if !looking {
-        *look = None;
-        stream.playback.planned.store(pos, Ordering::SeqCst);
+    if looking {
+        return Reading::Looking;
     }
-    looking
+    *look = None;
+    stream.playback.planned.store(pos, Ordering::SeqCst);
+    if inside {
+        Reading::Inside
+    } else {
+        Reading::Moved
+    }
+}
+
+/// Where a reader is, as `settle` found it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// In the read-ahead: playing.
+    Inside,
+    /// Outside it, looking at something: nothing moves.
+    Looking,
+    /// Outside it, and not just looking: a seek. The stream is planned from
+    /// there now.
+    Moved,
+}
+
+/// At a seek or a new reader, nothing is known of the player's buffer, and
+/// the read-ahead starts again from empty, which is no dip.
+fn forget_the_player(stream: &Stream) {
+    lock(&stream.playback.lead).reset();
+    lock(&stream.read_ahead).reset();
 }
 
 async fn refresh_window(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()> {
@@ -1688,20 +1730,17 @@ async fn hand_off(
 
 /// What the player has in hand, in seconds: what is ready behind its read
 /// position, and what it already took beyond real time.
-/// The pinned pieces a reader that is looking at something reads next: from
-/// where it is to the end of that stretch.
+/// The pieces of the pinned tail a reader that is looking there reads
+/// next: from where it is to the end of the file.
 fn looked_at(stream: &Stream, chosen: &Chosen) -> Vec<u32> {
     if lock(&stream.playback.look).is_none() {
         return Vec::new();
     }
     let pos = stream.playback.position.load(Ordering::SeqCst);
     let at = chosen.layout.pieces(pos, pos.saturating_add(1)).start;
-    chosen
-        .layout
-        .pins()
-        .into_iter()
-        .find(|pin| pin.contains(&at))
-        .map(|pin| (at..pin.end).collect())
+    window::tail_pin(&chosen.layout.pins())
+        .filter(|tail| tail.contains(&at))
+        .map(|tail| (at..tail.end).collect())
         .unwrap_or_default()
 }
 

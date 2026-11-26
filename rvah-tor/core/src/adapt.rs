@@ -223,17 +223,18 @@ pub const QUICK_NEEDED_S: f32 = 5.0;
 const QUICK_INFLOW: f64 = 2.0;
 const INFLOW_WINDOW: Duration = Duration::from_secs(2);
 
-/// How many seconds must be buffered before a stream of `bitrate_bps` that
-/// takes in `inflow` bytes a second is ready.
-pub fn needed_s(inflow: Option<f64>, bitrate_bps: u64) -> f32 {
+/// How many seconds must be buffered before a stream of `bitrate_bps`
+/// whose read-ahead grows by `inflow` bytes a second is ready. `known`:
+/// the bitrate is more than an assumption.
+pub fn needed_s(inflow: Option<f64>, bitrate_bps: u64, known: bool) -> f32 {
     let plays = bitrate_bps as f64 / 8.0;
     match inflow {
-        Some(inflow) if plays > 0.0 && inflow >= QUICK_INFLOW * plays => QUICK_NEEDED_S,
+        Some(inflow) if known && plays > 0.0 && inflow >= QUICK_INFLOW * plays => QUICK_NEEDED_S,
         _ => NEEDED_S,
     }
 }
 
-/// How fast a stream takes in data: what arrived over the last two seconds.
+/// How fast a total grows: by how much over the last two seconds.
 #[derive(Debug, Default)]
 pub struct Inflow {
     /// The total at moments it was read, oldest first.
@@ -470,10 +471,13 @@ mod tests {
     #[test]
     fn a_stream_that_takes_in_twice_its_bitrate_is_ready_with_five_seconds() {
         // 8 Mbit/s plays a million bytes a second.
-        assert_eq!(needed_s(None, 8_000_000), 10.0);
-        assert_eq!(needed_s(Some(1_900_000.0), 8_000_000), 10.0);
-        assert_eq!(needed_s(Some(2_000_000.0), 8_000_000), 5.0);
-        // A bitrate that is not known yet promises nothing.
-        assert_eq!(needed_s(Some(2_000_000.0), 0), 10.0);
+        assert_eq!(needed_s(None, 8_000_000, true), 10.0);
+        assert_eq!(needed_s(Some(1_900_000.0), 8_000_000, true), 10.0);
+        assert_eq!(needed_s(Some(2_000_000.0), 8_000_000, true), 5.0);
+        // A bitrate that is only assumed promises nothing: with no running
+        // time the stream is sized for 8 Mbit/s, and the film may play
+        // several times that.
+        assert_eq!(needed_s(Some(2_000_000.0), 8_000_000, false), 10.0);
+        assert_eq!(needed_s(Some(2_000_000.0), 0, true), 10.0);
     }
 }

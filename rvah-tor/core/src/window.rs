@@ -161,6 +161,15 @@ pub fn scheduled(plan: &Plan, pins: &[Range<u32>], staged: &[u32], looked_at: &[
         pieces: [&looked_at, first, &pinned, rest, staged].concat(),
     }
 }
+/// The pinned tail of a file, when it has one of its own: the last of two
+/// stretches. A container's index is there, and a player reads it when it
+/// opens the file.
+pub fn tail_pin(pins: &[Range<u32>]) -> Option<Range<u32>> {
+    match pins {
+        [_, .., tail] => Some(tail.clone()),
+        _ => None,
+    }
+}
 /// Whether the read-ahead is full enough for work that only takes what
 /// playback leaves over: nine tenths of its pieces are held, wherever the
 /// missing ones are.
@@ -508,6 +517,17 @@ mod tests {
         assert!(!read_ahead_held(&urgent, &all_but(&[100, 110, 120, 129])));
         // At the end of a film there is nothing left to hold.
         assert!(read_ahead_held(&[], &all_but(&[])));
+    }
+    #[test]
+    fn only_the_tail_of_a_file_is_looked_at_before_it_is_held() {
+        // Head and tail: the tail is the last stretch, where a container's
+        // index is. A jump to the head is the start of playback.
+        assert_eq!(tail_pin(&[0..8, 92..100]), Some(92..100));
+        // A file so small that head and tail are one stretch has no tail
+        // of its own, and neither has no file at all.
+        let whole = 0..6;
+        assert_eq!(tail_pin(std::slice::from_ref(&whole)), None);
+        assert_eq!(tail_pin(&[]), None);
     }
     #[test]
     fn what_a_reader_is_looking_at_comes_first() {

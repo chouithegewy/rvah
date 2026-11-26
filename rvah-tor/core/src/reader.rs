@@ -109,11 +109,15 @@ impl Reader {
         if let Ok(delivered) = &result
             && *delivered > 0
         {
-            crate::engine::lock(&self.playback.lead).delivered(
-                now,
-                *delivered as u64,
-                self.playback.lead_rate_bps.load(Ordering::Relaxed),
-            );
+            // What a player reads while it only looks at something (the
+            // index at the end of the file) is not film in its hand.
+            if crate::engine::lock(&self.playback.look).is_none() {
+                crate::engine::lock(&self.playback.lead).delivered(
+                    now,
+                    *delivered as u64,
+                    self.playback.lead_rate_bps.load(Ordering::Relaxed),
+                );
+            }
             // A read that took this long waited for the engine to fetch.
             let waited = now.duration_since(began) >= WAITED;
             crate::engine::lock(&self.playback.consumption).record(now, *delivered as u64, waited);
