@@ -570,6 +570,13 @@ def device_trap_verdict(control,trap_addresses,dialled,after):
     return reached
 
 
+def device_control_commands(host,port):
+    """What the device runs to show that it can reach a trap directly: one
+    connection, and one datagram. The second quits a second after its
+    input ends; without that a UDP netcat waits for an answer for good."""
+    return [f'toybox nc -w 3 {host} {port} </dev/null',f'echo trap | toybox nc -u -q 1 {host} {port}']
+
+
 DEVICE_DIR='/data/local/tmp/rvah-tor-audit'
 def device_trap(args,allowed):
     serial=os.environ.get('ANDROID_SERIAL')
@@ -591,8 +598,10 @@ def device_trap(args,allowed):
             # The control: the device itself connects straight to each trap,
             # and sends it a datagram.
             for host_,port_ in trap.addresses():
-                subprocess.run(['adb','-s',serial,'shell',f'toybox nc -w 3 {host_} {port_} </dev/null'],timeout=30,**quiet)
-                subprocess.run(['adb','-s',serial,'shell',f'echo trap | toybox nc -u -w 1 {host_} {port_}'],timeout=30,**quiet)
+                for command in device_control_commands(host_,port_):
+                    try: subprocess.run(['adb','-s',serial,'shell',command],timeout=30,**quiet)
+                    # A control that hangs has shown nothing: the trap's own count decides.
+                    except subprocess.TimeoutExpired: pass
             time.sleep(.5);control=trap.hits_by()
             adb_shell(serial,f'umask 077; rm -rf {DEVICE_DIR}; mkdir -p {DEVICE_DIR}')
             if subprocess.run(['adb','-s',serial,'push',str(binary),f'{DEVICE_DIR}/rvah-tor-cli'],timeout=600,**quiet).returncode:

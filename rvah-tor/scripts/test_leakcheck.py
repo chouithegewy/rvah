@@ -203,6 +203,12 @@ class AuditTests(unittest.TestCase):
         # ...and whatever arrives at any trap after the control is a leak.
         with self.assertRaisesRegex(RuntimeError,'outside Tor'):check.device_trap_verdict({a:both},[a,b],tried,{a:{'tcp':1}})
         with self.assertRaisesRegex(RuntimeError,'outside Tor'):check.device_trap_verdict({a:both},[a,b],tried,{b:{'udp':1}})
+    def test_the_device_control_sends_a_connection_and_a_datagram_and_returns(self):
+        tcp,udp=check.device_control_commands('192.168.7.2',5000)
+        self.assertEqual(tcp,'toybox nc -w 3 192.168.7.2 5000 </dev/null')
+        # After its datagram a UDP netcat waits for an answer that never
+        # comes: it has to be told to quit once its input has ended.
+        self.assertEqual(udp,'echo trap | toybox nc -u -q 1 192.168.7.2 5000')
     def test_the_trap_says_which_address_was_reached_and_how(self):
         import socket,time
         trap=check.Trap(['127.0.0.1'])
