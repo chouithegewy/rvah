@@ -61,6 +61,9 @@ class MainActivity : ComponentActivity() {
                 openCore = openCore,
                 owner = owner,
                 packagesDir = getExternalFilesDir("addons"),
+                // Some devices keep the shell out of the shared folder: a debug
+                // build also looks in its own, which `adb shell run-as` can fill.
+                debugPackagesDir = if (BuildConfig.DEBUG) java.io.File(filesDir, "addons") else null,
                 trustedKeys = parseTrustedKeys(BuildConfig.TRUSTED_KEYS),
                 companion = companion,
                 debugPlay = debugPlay,

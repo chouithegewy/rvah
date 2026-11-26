@@ -174,6 +174,8 @@ fun RvahTvApp(
     owner: RvahPlayerOwner,
     packagesDir: File?,
     trustedKeys: List<String>,
+    /** Debug builds: a second folder add-on packages are installed from. */
+    debugPackagesDir: File? = null,
     /** The way to the companion app, for releases an add-on has it stream. */
     companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
     /** Debug builds: a release to play at once, and what to call when it was taken. */
@@ -204,7 +206,9 @@ fun RvahTvApp(
             val failed = startupError
             CompositionLocalProvider(LocalTrailerPreview provides preview) {
                 when {
-                    ready != null -> AppNavigation(ready, owner, packagesDir, trustedKeys, companion, debugPlay, onDebugPlayTaken)
+                    ready != null -> AppNavigation(
+                        ready, owner, packagesDir, debugPackagesDir, trustedKeys, companion, debugPlay, onDebugPlayTaken,
+                    )
                     failed != null -> Page("RVAH could not start") { Body(failed, ErrorText) }
                     else -> Page("RVAH") { Body("Starting…") }
                 }
@@ -233,6 +237,7 @@ private fun AppNavigation(
     core: AndroidCore,
     owner: RvahPlayerOwner,
     packagesDir: File?,
+    debugPackagesDir: File?,
     trustedKeys: List<String>,
     companion: CompanionChannel,
     debugPlay: DebugPlay?,
@@ -570,6 +575,7 @@ private fun AppNavigation(
         Screen.Install -> InstallScreen(
             core = core,
             packagesDir = packagesDir,
+            debugPackagesDir = debugPackagesDir,
             trustedKeys = trustedKeys,
             onInstalled = { refresh++ },
             onExit = goHome,
@@ -1323,6 +1329,7 @@ private fun Retry(problem: String, focus: FocusRequester, onRetry: () -> Unit) {
 private fun InstallScreen(
     core: AndroidCore,
     packagesDir: File?,
+    debugPackagesDir: File?,
     trustedKeys: List<String>,
     onInstalled: () -> Unit,
     onExit: () -> Unit,
@@ -1335,7 +1342,7 @@ private fun InstallScreen(
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(rescan) {
-        packages = withContext(Dispatchers.IO) { findPackages(packagesDir) }
+        packages = withContext(Dispatchers.IO) { findPackages(packagesDir, debugPackagesDir) }
     }
     BackHandler { if (preview != null) preview = null else onExit() }
 
@@ -1374,6 +1381,7 @@ private fun InstallScreen(
             Body("Copy a signed package and its .sig file to:", Secondary)
             Body(packagesDir?.absolutePath ?: "(app storage unavailable)")
             Body("for example: adb push real-debrid.rvah real-debrid.rvah.sig <that folder>", Secondary)
+            debugPackagesDir?.let { Body("A debug build also looks in ${it.absolutePath}", Secondary) }
             val first = rememberInitialFocus(packages.size)
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(onClick = { rescan++ }, modifier = if (packages.isEmpty()) Modifier.focusRequester(first) else Modifier) {
