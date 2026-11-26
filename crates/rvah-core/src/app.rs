@@ -86,6 +86,9 @@ impl HostApi for ReportingHost {
     fn releases_found(&self, releases: Vec<Release>) {
         (self.sink)(distinct_releases(releases))
     }
+    fn companion_call(&self, method: &str, arg: &str) -> Result<String, AddonError> {
+        self.inner.companion_call(method, arg)
+    }
 }
 
 /// One runtime call, ready to run without the core.
@@ -1141,4 +1144,45 @@ pub(crate) fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvah_addon_sdk::{HttpRequest, HttpResponse, LogLevel};
+
+    /// A host whose companion answers, and that does nothing else.
+    struct WithCompanion;
+    impl HostApi for WithCompanion {
+        fn http_fetch(&self, _req: HttpRequest) -> Result<HttpResponse, AddonError> {
+            Err(AddonError::new(AddonErrorCode::PermissionDenied, "no"))
+        }
+        fn setting_get(&self, _key: &str) -> Option<String> {
+            None
+        }
+        fn secret_get(&self, _name: &str) -> Result<Option<String>, AddonError> {
+            Ok(None)
+        }
+        fn storage_get(&self, _key: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn storage_set(&self, _key: &str, _value: &[u8]) -> Result<(), AddonError> {
+            Ok(())
+        }
+        fn storage_delete(&self, _key: &str) {}
+        fn log(&self, _level: LogLevel, _message: &str) {}
+        fn companion_call(&self, method: &str, arg: &str) -> Result<String, AddonError> {
+            Ok(format!("{method}:{arg}"))
+        }
+    }
+
+    #[test]
+    fn a_host_that_reports_releases_passes_companion_calls_on() {
+        // Everything but the releases found so far is the add-on's own host.
+        let host = ReportingHost {
+            inner: Arc::new(WithCompanion),
+            sink: Arc::new(|_| {}),
+        };
+        assert_eq!(host.companion_call("status", "x").unwrap(), "status:x");
+    }
 }

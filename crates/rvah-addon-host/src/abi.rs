@@ -62,6 +62,11 @@ pub(crate) fn dispatch_host_call(host: &dyn HostApi, request: &[u8]) -> Vec<u8> 
         ReleasesFound {
             releases: Vec<rvah_addon_sdk::Release>,
         },
+        /// A question for the companion app; its answer is JSON text.
+        CompanionCall {
+            method: String,
+            arg: String,
+        },
     }
 
     fn ok(value: Value) -> Vec<u8> {
@@ -114,6 +119,10 @@ pub(crate) fn dispatch_host_call(host: &dyn HostApi, request: &[u8]) -> Vec<u8> 
             host.releases_found(releases);
             ok(Value::Null)
         }
+        HostCall::CompanionCall { method, arg } => match host.companion_call(&method, &arg) {
+            Ok(answer) => ok(json!({ "value": answer })),
+            Err(e) => err(&e),
+        },
     }
 }
 
@@ -153,6 +162,50 @@ mod tests {
         let now = answer["Ok"]["value"].as_u64().unwrap();
         // After 2026-01-01, before 2100.
         assert!((1_767_225_600..4_102_444_800).contains(&now), "{now}");
+    }
+
+    #[test]
+    fn a_companion_call_reaches_the_host() {
+        struct WithCompanion(std::sync::Mutex<Vec<(String, String)>>);
+        impl HostApi for WithCompanion {
+            fn http_fetch(&self, req: HttpRequest) -> Result<HttpResponse, AddonError> {
+                Silent.http_fetch(req)
+            }
+            fn setting_get(&self, _key: &str) -> Option<String> {
+                None
+            }
+            fn secret_get(&self, _name: &str) -> Result<Option<String>, AddonError> {
+                Ok(None)
+            }
+            fn storage_get(&self, _key: &str) -> Option<Vec<u8>> {
+                None
+            }
+            fn storage_set(&self, _key: &str, _value: &[u8]) -> Result<(), AddonError> {
+                Ok(())
+            }
+            fn storage_delete(&self, _key: &str) {}
+            fn log(&self, _level: LogLevel, _message: &str) {}
+            fn companion_call(&self, method: &str, arg: &str) -> Result<String, AddonError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), arg.to_string()));
+                Ok(r#"{"state":"starting"}"#.to_string())
+            }
+        }
+        let host = WithCompanion(Default::default());
+        let request = br#"{"fn":"companion_call","method":"status","arg":"0123456789abcdef"}"#;
+        let answer: serde_json::Value =
+            serde_json::from_slice(&dispatch_host_call(&host, request)).unwrap();
+        assert_eq!(answer["Ok"]["value"], r#"{"state":"starting"}"#);
+        assert_eq!(
+            *host.0.lock().unwrap(),
+            vec![("status".to_string(), "0123456789abcdef".to_string())]
+        );
+        // A host without a companion answers with its error.
+        let answer: serde_json::Value =
+            serde_json::from_slice(&dispatch_host_call(&Silent, request)).unwrap();
+        assert_eq!(answer["Err"]["code"], "not_found");
     }
 
     #[test]
