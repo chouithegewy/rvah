@@ -28,6 +28,8 @@ class StreamProvider : ContentProvider() {
             "status" -> core.statusJson(arg.orEmpty())
             "stop" -> { core.stop(arg.orEmpty()); "{}" }
             "list" -> core.listJson()
+            // Keeps Tor running for ten minutes although no stream is active; the answer is Tor's status.
+            "warm" -> { service(); Warm.hold(android.os.SystemClock.elapsedRealtime()); core.torStatusJson() }
             else -> throw IllegalArgumentException("Unknown control method")
         }
         return Bundle().apply { putString("json", json) }

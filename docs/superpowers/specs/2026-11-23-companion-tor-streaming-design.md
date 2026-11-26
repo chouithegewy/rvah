@@ -197,7 +197,11 @@ Stream hand-off to the player:
   - `content://<authority>/stream/<id>?offset=<bytes>` opens a pipe that
     starts at `offset`. A seek is a new open at a new offset.
   - `content://<authority>/status/<id>` returns a small JSON status.
-  - A `call` method for control: `prepare`, `status`, `stop`, `list`.
+  - A `call` method for control: `prepare`, `status`, `stop`, `list`, and
+    `warm` *(added 2026-11-25)*: it starts Tor if it is not running, keeps
+    it and the service up for ten minutes from the call although no stream
+    is active, and answers Tor's status. A host that is in front of the
+    person repeats it; starting Tor is seconds a start has not got.
 - One screen, for people: status of Tor, the current stream, the cache size
   setting, "clear cache", and a log without addresses.
 - No other exported component, no listening socket, no SOCKS port.

@@ -29,8 +29,13 @@ class TorService : Service() {
                     if (wifi == null) wifi = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RVAHTor:stream").apply { acquire() }
                 } else {
                     releaseLocks()
-                    if (idleSince == 0L) idleSince = now
-                    if (now - idleSince >= 300_000) { Core.shutdown(); stopSelf() }
+                    // A host that asked for Tor to be kept running holds off the idle clock, and nothing else:
+                    // no wake lock and no Wi-Fi lock are taken for it.
+                    if (Warm.held(now)) idleSince = 0
+                    else {
+                        if (idleSince == 0L) idleSince = now
+                        if (now - idleSince >= 300_000) { Core.shutdown(); stopSelf() }
+                    }
                 }
                 val tor = JSONObject(core.torStatusJson())
                 getSystemService(NotificationManager::class.java).notify(1, notification(if (active) "Streaming" else if (tor.optBoolean("ready")) "Ready" else "Connecting ${tor.optInt("progress")}%"))

@@ -26,8 +26,11 @@ There is no socket server or proxy port.
 read only. The default offset is zero; malformed or negative offsets also mean
 zero. `query` returns `DISPLAY_NAME` and `SIZE` (remaining bytes for an offset
 URI). Only exact URI read grants should be handed to external players.
-`call(prepare|status|stop|list)` independently enforces the signature permission;
-a granted stream URI gives no control access.
+`call(prepare|status|stop|list|warm)` independently enforces the signature permission;
+a granted stream URI gives no control access. `warm` starts Tor if it is not
+running and keeps it and the service up for ten minutes from the call although
+no stream is active; its answer is Tor's status. A host repeats it while it is
+in front of the person, so that Play does not wait for Tor.
 
 The implementation deliberately uses `StorageManager.openProxyFileDescriptor`
 and `ProxyFileDescriptorCallback`, available at min SDK 30, in place of the
