@@ -192,6 +192,14 @@ played from its list of sources, with the remote's keys sent over adb.
     its buffer at the beginning, the player then jumps (to between 80 and
     120 s into the film here), and the buffer is built again at the new
     place: 8 to 10 s more. The three starts above were such starts.
+- **Without the add-on's size rule** (its owner had it taken out that
+  night) Play on the first release tried the large ones instead of
+  stepping over them. The list gave them between none and three seeders.
+  Three found peers and never a file list, and each gave way after its
+  minute; the fourth was prepared after 21 s and showed no picture in the
+  rest of its minute. Four and a half minutes after Play there was no
+  picture, and nine more such releases stood before the one that plays.
+  A release gets its minute whatever the list says of its swarm.
 - **So the ten seconds of the tables above are a start of a well-seeded
   file that plays from its head.** This release, from a list, took 23 to
   30 s. One film, one release, one evening.
