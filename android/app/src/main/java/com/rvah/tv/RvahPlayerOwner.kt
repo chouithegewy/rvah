@@ -90,8 +90,9 @@ class RvahPlayerOwner(
 
     private val requestHeaders = AtomicReference<Map<String, String>>(emptyMap())
     private val httpFactory = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
+    // A companion stream is read through a source of its own, which outlives the companion.
     private val dataSourceFactory = ResolvingDataSource.Factory(
-        DefaultDataSource.Factory(context, httpFactory),
+        CompanionAwareDataSource.Factory(context, DefaultDataSource.Factory(context, httpFactory)),
     ) { dataSpec -> dataSpec.withAdditionalHeaders(requestHeaders.get()) }
 
     /** This device's read-ahead budget; see [BufferPlan]. */
@@ -307,7 +308,7 @@ class RvahPlayerOwner(
     override fun onRenderedFirstFrame() {
         if (!BuildConfig.DEBUG || firstPictureSaid) return
         firstPictureSaid = true
-        Log.d("rvah", "play: first picture after ${SystemClock.elapsedRealtime() - requestedAtMs} ms")
+        Log.i("rvah", "play: first picture after ${SystemClock.elapsedRealtime() - requestedAtMs} ms")
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {

@@ -311,7 +311,7 @@ private fun AppNavigation(
         onDebugPlayTaken()
         val debrid = enabledWith("debrid")
         if (debrid == null) {
-            Log.d("rvah", "play: failed: no debrid add-on is enabled")
+            Log.i("rvah", "play: failed: no debrid add-on is enabled")
             return@LaunchedEffect
         }
         owner.stop()
@@ -855,7 +855,7 @@ private fun PlayerScreen(
     var resolving by remember(target) { mutableStateOf("Resolving video…") }
     // Debug builds time a start: each step with the milliseconds since Play.
     val said = { what: String ->
-        if (BuildConfig.DEBUG) Log.d("rvah", "play: $what after ${SystemClock.elapsedRealtime() - target.requestedAtMs} ms")
+        if (BuildConfig.DEBUG) Log.i("rvah", "play: $what after ${SystemClock.elapsedRealtime() - target.requestedAtMs} ms")
     }
     // A companion stream is opened as soon as its file is known, and the
     // player then waits for its first seconds: the companion says how far

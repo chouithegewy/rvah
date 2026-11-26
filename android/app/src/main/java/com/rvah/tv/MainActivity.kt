@@ -83,7 +83,7 @@ class MainActivity : ComponentActivity() {
         val request = debugPlayRequest(BuildConfig.DEBUG, { intent?.getStringExtra(it) }, SystemClock.elapsedRealtime())
             ?: return
         debugPlay = request
-        Log.d("rvah", "play: requested")
+        Log.i("rvah", "play: requested")
     }
 
     /** Debug builds: videos play without sound while launched with `rvah.silent`. */

@@ -101,13 +101,8 @@ class CompanionClient(context: Context) : CompanionChannel {
     private val app = context.applicationContext
 
     override fun call(method: String, arg: String): CompanionAnswer = companionAnswer {
-        val packages = app.packageManager
-        @Suppress("DEPRECATION")
-        val owner = packages.resolveContentProvider(AUTHORITY, 0)?.packageName
-        if (owner != PACKAGE || packages.checkSignatures(app.packageName, PACKAGE) != PackageManager.SIGNATURE_MATCH) {
-            throw NoCompanion()
-        }
-        val client = app.contentResolver.acquireUnstableContentProviderClient(AUTHORITY) ?: throw NoCompanion()
+        requireCompanion(app)
+        val client = app.contentResolver.acquireUnstableContentProviderClient(COMPANION_AUTHORITY) ?: throw NoCompanion()
         try {
             client.call(method, arg, null)?.getString("json")
         } finally {
@@ -115,10 +110,24 @@ class CompanionClient(context: Context) : CompanionChannel {
             client.release()
         }
     }
+}
 
-    private companion object {
-        const val AUTHORITY = "com.rvah.tor.stream"
-        const val PACKAGE = "com.rvah.tor"
+internal const val COMPANION_AUTHORITY = "com.rvah.tor.stream"
+private const val COMPANION_PACKAGE = "com.rvah.tor"
+
+/**
+ * Throws [NoCompanion] unless the provider under the companion's authority
+ * belongs to the companion's package and that package is signed like this
+ * app.
+ */
+internal fun requireCompanion(context: Context) {
+    val packages = context.packageManager
+    @Suppress("DEPRECATION")
+    val owner = packages.resolveContentProvider(COMPANION_AUTHORITY, 0)?.packageName
+    if (owner != COMPANION_PACKAGE ||
+        packages.checkSignatures(context.packageName, COMPANION_PACKAGE) != PackageManager.SIGNATURE_MATCH
+    ) {
+        throw NoCompanion()
     }
 }
 
