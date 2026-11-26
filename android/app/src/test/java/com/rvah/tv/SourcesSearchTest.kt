@@ -14,7 +14,7 @@ import uniffi.rvah_android.ReleasesListener
 import uniffi.rvah_android.SourceQuery
 
 class SourcesSearchTest {
-    private fun release(n: Int) = ReleaseRecord("Film.$n", n.toString().padStart(40, '0'), null, null, null)
+    private fun release(n: Int) = ReleaseRecord("Film.$n", n.toString().padStart(40, '0'), null, null, null, emptyList())
 
     private fun state() =
         SourcesState(SourcesTarget("tmdb", "movie:1", "Film", SourceQuery(null, "Film", null, null, null)))

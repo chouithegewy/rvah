@@ -130,7 +130,19 @@ class RvahPlayerOwner(
     /** An online file just added, to pick once the player lists it. */
     private var pendingOnline: SubtitleSpec? = null
 
+    /** The way to the companion app, which is told to stop a stream when playback leaves it. */
+    @Volatile var companion: CompanionChannel? = null
+
+    /** Stop the companion's stream when playback moves from [previous] to [next]; the player is left when [next] is null. */
+    private fun leaveCompanionStream(previous: PlaybackSpec?, next: PlaybackSpec?) {
+        val stream = streamToStop(previous, next) ?: return
+        val companion = companion ?: return
+        // A thread of its own: it must still be sent when the activity and its scope are going away.
+        Thread({ runCatching { companion.call("stop", stream) } }, "companion-stop").start()
+    }
+
     fun play(spec: PlaybackSpec, scrobble: ScrobbleTarget? = null, online: OnlineSubtitles? = null) {
+        leaveCompanionStream(active, spec)
         active = spec
         scrobbleTarget = scrobble
         scrobbles = ScrobbleState()
@@ -237,6 +249,7 @@ class RvahPlayerOwner(
         val session = active
         active = null
         player.stop()
+        leaveCompanionStream(session, null)
         ui = PlayerUi()
         if (session != null) {
             val core = core ?: return
@@ -393,6 +406,7 @@ class RvahPlayerOwner(
 
     fun release() {
         progressJob?.cancel()
+        leaveCompanionStream(active, null)
         active = null
         mediaSession.release()
         player.release()

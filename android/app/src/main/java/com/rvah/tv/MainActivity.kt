@@ -5,7 +5,13 @@ import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.rvah_android.AndroidCore
 import uniffi.rvah_android.setDebugLogging
 
@@ -15,7 +21,23 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         silenceFrom(intent)
-        owner = RvahPlayerOwner(this, lifecycleScope)
+        // The companion app (RVAH Tor), when it is installed: add-ons with the
+        // permission have it stream releases, and the player reads them from it.
+        val companion = CompanionClient(applicationContext)
+        owner = RvahPlayerOwner(this, lifecycleScope).also { it.companion = companion }
+        // While RVAH is in front and an add-on may use the companion, its Tor is
+        // kept running: starting it takes seconds a start has not got.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    val asked = withContext(Dispatchers.IO) {
+                        runCatching { keepWarm(companion) { owner.core?.wantsCompanion() == true } }.getOrDefault(false)
+                    }
+                    // Until the core is open and says an add-on wants it, look again soon.
+                    delay(if (asked) WARM_EVERY_MS else 5_000)
+                }
+            }
+        }
         // The web player's ad blocker: fetch due filter lists and build it now.
         FilterLists.warmUp(applicationContext, lifecycleScope)
         // Opening the core touches SQLite and compiles every installed add-on;
@@ -23,7 +45,7 @@ class MainActivity : ComponentActivity() {
         val openCore = {
             // Core debug lines in logcat (`adb logcat -s rvah`) for debug builds.
             if (BuildConfig.DEBUG) setDebugLogging(true)
-            AndroidCore.open(filesDir.absolutePath, AndroidKeystoreSecretStore(applicationContext))
+            AndroidCore.open(filesDir.absolutePath, AndroidKeystoreSecretStore(applicationContext), companion)
         }
         setContent {
             RvahTvApp(
@@ -31,6 +53,7 @@ class MainActivity : ComponentActivity() {
                 owner = owner,
                 packagesDir = getExternalFilesDir("addons"),
                 trustedKeys = parseTrustedKeys(BuildConfig.TRUSTED_KEYS),
+                companion = companion,
             )
         }
     }

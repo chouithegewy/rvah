@@ -15,7 +15,7 @@ import uniffi.rvah_android.ReleaseRecord
 import uniffi.rvah_android.SourceQuery
 
 class ReleaseChoiceTest {
-    private fun release(n: Int) = ReleaseRecord("Film.$n", n.toString().padStart(40, '0'), null, null, null)
+    private fun release(n: Int) = ReleaseRecord("Film.$n", n.toString().padStart(40, '0'), null, null, null, emptyList())
 
     private val found = (1..8).map(::release)
 
@@ -26,8 +26,19 @@ class ReleaseChoiceTest {
     private fun pick(state: SourcesState, n: Int) = ReleasePick("rd", release(n), state.target)
 
     private val playback = NativePreparedPlayback(
-        1u, "https://cdn.example/film.mp4", NativeProtocol.PROGRESSIVE, emptyList(), 0u, emptyList(), "Film", null, emptyList(),
+        1u, "https://cdn.example/film.mp4", NativeProtocol.PROGRESSIVE, emptyList(), 0u, emptyList(), "Film", null, emptyList(), null,
     )
+
+    private val stream = "0123456789abcdef"
+
+    /** What the core hands out for a release that the companion app streams. */
+    private fun companionPlayback(session: ULong) = NativePreparedPlayback(
+        session, "content://com.rvah.tor.stream/stream/$stream", NativeProtocol.COMPANION, emptyList(), 0u, emptyList(), "Film", null,
+        emptyList(), stream,
+    )
+
+    /** Sessions the tries ended at the core. */
+    private val stopped = mutableListOf<ULong>()
 
     /** A core whose prepareRelease answers per release; anything else fails the test. */
     private fun core(answer: (ReleaseRecord) -> NativePreparedPlayback): Pair<AndroidCoreInterface, MutableList<String>> {
@@ -47,6 +58,11 @@ class ReleaseChoiceTest {
             ): NativePreparedPlayback {
                 asked += release.name
                 return answer(release)
+            }
+
+            override fun stopPlayback(sessionId: ULong): Boolean {
+                stopped += sessionId
+                return true
             }
         }
         return core to asked
@@ -204,5 +220,59 @@ class ReleaseChoiceTest {
         }
         assertEquals(listOf("Film.1"), asked)
         assertTrue(state.tried.isEmpty())
+    }
+
+    /** A companion whose every stream has the same status. */
+    private class OneStatus(private val status: String) : CompanionChannel {
+        val calls = mutableListOf<Pair<String, String>>()
+        override fun call(method: String, arg: String): uniffi.rvah_android.CompanionAnswer {
+            calls += method to arg
+            return uniffi.rvah_android.CompanionAnswer.Json(if (method == "status") status else "{}")
+        }
+    }
+
+    @Test fun aCompanionReleaseIsWaitedForUntilItsFileIsKnown() {
+        val state = state()
+        val (core, asked) = core { companionPlayback(4u) }
+        val companion = OneStatus(
+            """{"stream_id":"0123456789abcdef","state":"starting","stage":"buffering","tor_progress":100,"peers_found":9,""" +
+                """"buffered_s":1.5,"needed_s":10.0,"file_name":"film.mkv","file_bytes":700000000,"dead_reason":null}""",
+        )
+        val progress = mutableListOf<String>()
+        val prepared = prepareFirstPlayable(core, pick(state, 1), state, "Film", { progress += it }, { true }, FakePacing(), companion)
+        assertEquals(stream, prepared.companionStream)
+        assertEquals(listOf("Film.1"), asked)
+        assertEquals(listOf("Buffering 1 s of 10 s"), progress)
+        assertTrue(stopped.isEmpty())
+        assertEquals("Film.1", state.playing?.name)
+    }
+
+    @Test fun aCompanionReleaseThatDiesGivesWayToTheNext() {
+        val state = state()
+        val (core, asked) = core { release -> if (release.name == "Film.1") companionPlayback(4u) else playback }
+        val companion = OneStatus(
+            """{"stream_id":"0123456789abcdef","state":"dead","stage":null,"tor_progress":100,"peers_found":0,""" +
+                """"buffered_s":0.0,"needed_s":10.0,"file_name":null,"file_bytes":null,"dead_reason":"no_peers"}""",
+        )
+        val prepared = prepareFirstPlayable(core, pick(state, 1), state, "Film", {}, { true }, FakePacing(), companion)
+        assertSame(playback, prepared)
+        assertEquals(listOf("Film.1", "Film.2"), asked)
+        // The stream was stopped at the companion, and its session at the core.
+        assertEquals(listOf("status" to stream, "stop" to stream), companion.calls)
+        assertEquals(listOf<ULong>(4u), stopped)
+        // It is marked as tried, with the reason, and nothing is remembered as refused.
+        assertEquals(mapOf(release(1).infoHash to "No peers for this release"), state.tried.toMap())
+        assertTrue(state.refused.isEmpty())
+        assertEquals("Film.2", state.playing?.name)
+    }
+
+    @Test fun withoutTheCompanionAppACompanionReleaseFailsAndTheNextIsTried() {
+        val state = state()
+        val (core, asked) = core { release -> if (release.name == "Film.1") companionPlayback(4u) else playback }
+        // The default channel: no companion app to ask.
+        assertSame(playback, prepare(core, state, 1))
+        assertEquals(listOf("Film.1", "Film.2"), asked)
+        assertEquals(mapOf(release(1).infoHash to "The RVAH Tor app is not installed"), state.tried.toMap())
+        assertEquals(listOf<ULong>(4u), stopped)
     }
 }

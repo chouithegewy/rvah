@@ -51,8 +51,29 @@ class PlaybackMediaTest {
             title = "Live",
             subtitle = null,
             neverBlock = listOf("cdn.example.net"),
+            companionStream = null,
         )
         assertTrue(p.isWeb)
         assertThrows(IllegalArgumentException::class.java) { p.toSpec() }
+    }
+
+    @Test fun aCompanionStreamPlaysAsAFileAndKeepsItsStreamId() {
+        val p = NativePreparedPlayback(
+            sessionId = 7uL,
+            url = "content://com.rvah.tor.stream/stream/0123456789abcdef",
+            protocol = NativeProtocol.COMPANION,
+            headers = emptyList(),
+            resumePositionMs = 90_000uL,
+            subtitles = emptyList(),
+            title = "A film",
+            subtitle = null,
+            neverBlock = emptyList(),
+            companionStream = "0123456789abcdef",
+        )
+        assertFalse(p.isWeb)
+        val spec = p.toSpec()
+        assertEquals(StreamProtocol.Progressive, spec.protocol)
+        assertEquals("0123456789abcdef", spec.companionStream)
+        assertEquals(90_000L, spec.resumePositionMs)
     }
 }

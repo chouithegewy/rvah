@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The companion app (RVAH Tor) serves its streams, and takes its control
+         calls, only from apps signed with the key it was signed with. -->
+    <uses-permission android:name="com.rvah.tor.permission.STREAM" />
     <uses-feature android:name="android.software.leanback" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
@@ -12,6 +15,8 @@
             <category android:name="android.intent.category.OPENABLE" />
             <data android:mimeType="*/*" />
         </intent>
+        <!-- The companion app's content provider must be visible to be called. -->
+        <package android:name="com.rvah.tor" />
     </queries>
 
     <!-- largeHeap: ExoPlayer's read-ahead lives on the Java heap; BufferPlan

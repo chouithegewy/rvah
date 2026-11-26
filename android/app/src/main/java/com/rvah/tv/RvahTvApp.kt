@@ -71,6 +71,7 @@ import uniffi.rvah_android.AccountState
 import uniffi.rvah_android.AddonRecord
 import uniffi.rvah_android.AndroidCore
 import uniffi.rvah_android.AndroidCoreException
+import uniffi.rvah_android.CompanionAnswer
 import uniffi.rvah_android.NativePreparedPlayback
 import uniffi.rvah_android.ScrobbleTarget
 import uniffi.rvah_android.SourceQuery
@@ -167,6 +168,8 @@ fun RvahTvApp(
     owner: RvahPlayerOwner,
     packagesDir: File?,
     trustedKeys: List<String>,
+    /** The way to the companion app, for releases an add-on has it stream. */
+    companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
 ) {
     ArtworkLoader()
     val preview = remember { TrailerPreview() }
@@ -192,7 +195,7 @@ fun RvahTvApp(
             val failed = startupError
             CompositionLocalProvider(LocalTrailerPreview provides preview) {
                 when {
-                    ready != null -> AppNavigation(ready, owner, packagesDir, trustedKeys)
+                    ready != null -> AppNavigation(ready, owner, packagesDir, trustedKeys, companion)
                     failed != null -> Page("RVAH could not start") { Body(failed, ErrorText) }
                     else -> Page("RVAH") { Body("Starting…") }
                 }
@@ -222,6 +225,7 @@ private fun AppNavigation(
     owner: RvahPlayerOwner,
     packagesDir: File?,
     trustedKeys: List<String>,
+    companion: CompanionChannel,
 ) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     var addons by remember { mutableStateOf<List<AddonRecord>>(emptyList()) }
@@ -442,9 +446,10 @@ private fun AppNavigation(
                     core.preparePlayback(current.addonId, current.itemId, current.title)
                 } else {
                     // A release that cannot play hands over to the next one listed.
-                    prepareFirstPlayable(core, pick, sources, current.title, progress, wanted)
+                    prepareFirstPlayable(core, pick, sources, current.title, progress, wanted, companion = companion)
                 }
             },
+            companion = companion,
             // When no release plays, back to the list, each one tried marked.
             onPrepareFailed = current.release?.let { pick ->
                 { message: String ->
@@ -770,9 +775,29 @@ private fun PlayerScreen(
     /** Finds subtitles online for what plays, when an add-on can. */
     online: OnlineSubtitles?,
     onExit: () -> Unit,
+    /** Asked where a companion stream's start stands, until its first picture. */
+    companion: CompanionChannel,
 ) {
     var started by remember(target) { mutableStateOf(false) }
     var resolving by remember(target) { mutableStateOf("Resolving video…") }
+    // A companion stream is opened as soon as its file is known, and the
+    // player then waits for its first seconds: the companion says how far
+    // that is, until the first picture.
+    var stream by remember(target) { mutableStateOf<String?>(null) }
+    var starting by remember(target) { mutableStateOf<String?>(null) }
+    stream?.let { id ->
+        LaunchedEffect(id) {
+            while (!owner.ui.isPlaying && owner.ui.failure == null) {
+                starting = onIo {
+                    (companion.call("status", id) as? CompanionAnswer.Json)
+                        ?.let { CompanionStatus.parse(it.json) }
+                        ?.let(::companionProgress)
+                }.getOrNull()
+                delay(COMPANION_POLL_MS)
+            }
+            starting = null
+        }
+    }
     // A web source plays in the web player, not Media3.
     var web by remember(target) { mutableStateOf<NativePreparedPlayback?>(null) }
     LaunchedEffect(target) {
@@ -782,6 +807,7 @@ private fun PlayerScreen(
             if (it.isWeb) {
                 web = it
             } else {
+                stream = it.companionStream
                 owner.play(it.toSpec(), scrobble = target.release?.target?.scrobble, online = online)
             }
         }.onFailure { error ->
@@ -896,7 +922,7 @@ private fun PlayerScreen(
             val status = when {
                 failure != null -> failure
                 !started -> resolving
-                else -> ui.status
+                else -> starting ?: ui.status
             }
             if (status.isNotEmpty()) Text(status, color = if (failure != null) ErrorText else Secondary)
             if (BuildConfig.DEBUG && started) Text(bufferLine(ui.bufferedAheadMs, owner.bufferPlan), color = Secondary)
@@ -1312,6 +1338,7 @@ private fun ConsentPanel(
     Body("• store up to ${formatBytes(preview.storageBytes.toLong())}")
     Body("• read secrets: ${preview.secrets.joinToString().ifEmpty { "none" }}")
     if (preview.web) Body("• open web pages full screen")
+    if (preview.companion) Body("• start streams through the RVAH Tor app")
     val approve = rememberInitialFocus(preview.permissionHash)
     Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
         Button(onClick = { if (!busy) onApprove() }, modifier = Modifier.focusRequester(approve)) {

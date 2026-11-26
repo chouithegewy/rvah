@@ -29,6 +29,7 @@ import uniffi.rvah_android.AddonRecord
 import uniffi.rvah_android.AndroidCore
 import uniffi.rvah_android.AndroidCoreException
 import uniffi.rvah_android.AndroidCoreInterface
+import uniffi.rvah_android.CompanionAnswer
 import uniffi.rvah_android.NativePreparedPlayback
 import uniffi.rvah_android.ReleaseRecord
 import uniffi.rvah_android.ReleasesListener
@@ -175,6 +176,11 @@ internal class SourcesState(val target: SourcesTarget) {
  * flood the service; when it is busy anyway, the same release is asked
  * again after each of [BUSY_WAITS_MS]. Once the player is not [wanted]
  * any more, no further release is tried. Call off the main thread.
+ *
+ * A release the companion app streams is only begun when the add-on has
+ * answered: it is waited for here, through [companion], until its file is
+ * known. One that dies or does not start is a failed release like any
+ * other, except that nothing remembers it as refused.
  */
 internal fun prepareFirstPlayable(
     core: AndroidCoreInterface,
@@ -184,6 +190,7 @@ internal fun prepareFirstPlayable(
     progress: (String) -> Unit,
     wanted: () -> Boolean = { true },
     pacing: Pacing = RealPacing,
+    companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
 ): NativePreparedPlayback {
     val candidates = state?.candidates(pick.release) ?: listOf(pick.release)
     var last: AndroidCoreException.Unavailable? = null
@@ -208,6 +215,20 @@ internal fun prepareFirstPlayable(
                     pick.target.titleItemId,
                     title,
                 )
+                val stream = prepared.companionStream
+                if (stream != null) {
+                    try {
+                        awaitCompanionStream(companion, stream, progress, wanted, pacing)
+                    } catch (e: CompanionFailed) {
+                        runCatching { core.stopPlayback(prepared.sessionId) }
+                        state?.failed(release, e.reason)
+                        last = AndroidCoreException.Unavailable(e.reason, false)
+                        break
+                    } catch (e: CancellationException) {
+                        runCatching { core.stopPlayback(prepared.sessionId) }
+                        throw e
+                    }
+                }
                 state?.playing = release
                 state?.let { Snapshot.withMutableSnapshot { it.focusAt(release) } }
                 return prepared
