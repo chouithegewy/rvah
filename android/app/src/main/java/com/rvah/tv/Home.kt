@@ -125,6 +125,8 @@ internal fun HomeScreen(
     onAddonSettings: (AddonRecord) -> Unit,
     /** Open an add-on's own tile: its folders as a list. */
     onBrowse: (BrowseTarget) -> Unit,
+    /** The app's own settings, when one of them applies: an add-on may use the companion app. */
+    settings: AppSettings? = null,
 ) {
     val catalogs = addons.filter { it.status == "enabled" && "catalog" in it.capabilities && shownOnItsOwn(it, addons) }
     val detailsAddons = addons.filter { it.status == "enabled" && "details" in it.capabilities }.mapTo(mutableSetOf()) { it.id }
@@ -202,6 +204,7 @@ internal fun HomeScreen(
                 )
                 HomeTab.Settings -> SettingsTab(
                     addons,
+                    settings,
                     onInstall,
                     onDiagnostics,
                     onPortableProfile,
@@ -420,6 +423,7 @@ private fun SearchResults(
 @Composable
 private fun SettingsTab(
     addons: List<AddonRecord>,
+    settings: AppSettings?,
     onInstall: () -> Unit,
     onDiagnostics: () -> Unit,
     onPortableProfile: () -> Unit,
@@ -432,6 +436,18 @@ private fun SettingsTab(
             Button(onClick = onInstall, modifier = Modifier.focusRequester(first)) { Text("Install add-on") }
             Button(onClick = onPortableProfile) { Text("Portable profile") }
             Button(onClick = onDiagnostics) { Text("Diagnostics") }
+        }
+        settings?.let { own ->
+            Button(onClick = { own.choosePrepareAhead(!own.prepareAhead) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Prepare the first source before Play: ${if (own.prepareAhead) "On" else "Off"}")
+                    Text(
+                        "The RVAH Tor app begins the first source of a list while you read it, so it starts sooner; " +
+                            "it is stopped when you play another or leave the list.",
+                        fontSize = 14.sp,
+                    )
+                }
+            }
         }
         Text("Add-ons", fontSize = 15.sp, color = Secondary)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {

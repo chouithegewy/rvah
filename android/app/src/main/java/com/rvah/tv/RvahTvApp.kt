@@ -49,6 +49,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -231,6 +232,11 @@ private fun AppNavigation(
     var addons by remember { mutableStateOf<List<AddonRecord>>(emptyList()) }
     var addonsError by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableStateOf(0) }
+    // The app's own settings, and whether an enabled add-on may use the
+    // companion app: only then is there anything of theirs to show.
+    val context = LocalContext.current
+    val settings = remember { AppSettings(PreferenceFlags(context)) }
+    var companionWanted by remember { mutableStateOf(false) }
     // Loaded pages live here rather than in their screens, so Back from the
     // player or a subdirectory shows them again with the opened row focused.
     val browsed = remember { mutableStateMapOf<BrowseKey, Listing<CatalogEntry>>() }
@@ -249,10 +255,11 @@ private fun AppNavigation(
             seedDevSecrets(core)
             val listed = core.addons()
             // RVAH Discover folds in the add-ons it nests.
-            if (absorbComponents(core, listed)) core.addons() else listed
+            (if (absorbComponents(core, listed)) core.addons() else listed) to core.wantsCompanion()
         }
-            .onSuccess {
-                addons = it
+            .onSuccess { (listed, wanted) ->
+                addons = listed
+                companionWanted = wanted
                 addonsError = null
             }
             .onFailure { addonsError = it.userMessage() }
@@ -269,6 +276,7 @@ private fun AppNavigation(
     val goHome = {
         refresh++
         searchBack = null
+        sources?.dropAhead(companion)
         sources = null
         screen = Screen.Home
     }
@@ -332,6 +340,7 @@ private fun AppNavigation(
             onPortableProfile = { screen = Screen.PortableProfile },
             onAddonSettings = { screen = Screen.AddonSettings(it) },
             onBrowse = { screen = Screen.Browse(it.addonId, it.addonName, listFirst = true) },
+            settings = settings.takeIf { companionWanted },
         )
         is Screen.Board -> FolderBoard(
             core = core,
@@ -385,6 +394,8 @@ private fun AppNavigation(
                     val scrobble = details.tmdbId?.let {
                         ScrobbleTarget(tmdbId = it, imdbId = details.imdbId, season = details.season, episode = details.episode)
                     }
+                    // Another list: what the last one had begun before Play is stopped.
+                    sources?.dropAhead(companion)
                     sources = SourcesState(SourcesTarget(current.addonId, details.id, heading, query, scrobble))
                     screen = Screen.Sources(returnTo = current)
                 }
@@ -420,7 +431,12 @@ private fun AppNavigation(
                             release = ReleasePick(debrid.id, release, state.target),
                         )
                     },
-                    onExit = { screen = current.returnTo },
+                    onExit = {
+                        state.dropAhead(companion)
+                        screen = current.returnTo
+                    },
+                    companion = companion,
+                    prepareAhead = settings.prepareAhead,
                 )
             }
         }
@@ -443,6 +459,8 @@ private fun AppNavigation(
             prepare = { progress, wanted ->
                 val pick = current.release
                 if (pick == null) {
+                    // A list left a moment ago may still be stopping what it began before Play.
+                    RealAheadQueue.settle()
                     core.preparePlayback(current.addonId, current.itemId, current.title)
                 } else {
                     // A release that cannot play hands over to the next one listed.

@@ -22,9 +22,12 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.tv.material3.Button
 import androidx.tv.material3.Text
 import java.util.concurrent.CancellationException
+import java.util.concurrent.Executors
 import uniffi.rvah_android.AddonRecord
 import uniffi.rvah_android.AndroidCore
 import uniffi.rvah_android.AndroidCoreException
@@ -81,6 +84,31 @@ internal interface Pacing {
 internal object RealPacing : Pacing {
     override fun now() = System.nanoTime() / 1_000_000
     override fun pause(millis: Long) = Thread.sleep(millis)
+}
+
+/**
+ * Work on streams begun before Play, one piece at a time and in the order
+ * it was asked. The companion app runs one stream at a time, and the core
+ * one playback session: a stream begun ahead is stopped before another is
+ * begun, and all of it is over before the player prepares anything.
+ */
+internal interface AheadQueue {
+    fun run(work: () -> Unit)
+
+    /** Returns once everything asked so far has run. Call off the main thread. */
+    fun settle()
+}
+
+internal object RealAheadQueue : AheadQueue {
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "rvah-prepare-ahead").apply { isDaemon = true } }
+
+    override fun run(work: () -> Unit) {
+        worker.execute { runCatching(work) }
+    }
+
+    override fun settle() {
+        worker.submit {}.get()
+    }
 }
 
 /** One search, kept while its player is in use, so Back finds the list as it was. */
@@ -164,6 +192,104 @@ internal class SourcesState(val target: SourcesTarget) {
     fun focusAt(release: ReleaseRecord) {
         releases?.indexOfFirst { it.infoHash == release.infoHash }?.takeIf { it >= 0 }?.let { focusIndex = it }
     }
+
+    /** The first release, asked of the add-on before Play was pressed. */
+    private class Ahead(val release: ReleaseRecord) {
+        /** False once the list was left, or another release played: the add-on is not asked any more. */
+        @Volatile var wanted = true
+
+        /** The companion's stream for it, once the add-on has begun one. */
+        @Volatile var stream: String? = null
+    }
+
+    private val aheadLock = Any()
+    private var ahead: Ahead? = null
+
+    /** One stream is begun ahead for a list, and none once a release of it has been played. */
+    private var aheadDecided = false
+
+    /**
+     * Have the add-on begin the first release listed before Play is pressed,
+     * when the person has switched that on ([enabled]) and the add-on may use
+     * the companion app. The companion then fetches the start of the film
+     * while the list is read, and Play, which asks the add-on again, finds
+     * the stream running. Only the stream is begun: the core's session for
+     * it is ended at once, and Play begins its own.
+     *
+     * At most once for a list, and not for a release that failed or was
+     * refused before. Call when the list has releases; the work is done on
+     * [queue].
+     */
+    fun prepareAhead(
+        core: AndroidCoreInterface,
+        debridId: String,
+        companion: CompanionChannel,
+        enabled: Boolean,
+        queue: AheadQueue = RealAheadQueue,
+    ) {
+        val begun = synchronized(aheadLock) {
+            if (aheadDecided) return
+            val first = releases.orEmpty().firstOrNull() ?: return
+            aheadDecided = true
+            if (!enabled || first.infoHash in tried || first.infoHash in refused) return
+            Ahead(first).also { ahead = it }
+        }
+        queue.run {
+            if (!begun.wanted) return@run
+            try {
+                if (!core.addonDeclaresCompanion(debridId)) return@run
+                val prepared = core.prepareRelease(
+                    debridId,
+                    begun.release,
+                    target.query.season,
+                    target.query.episode,
+                    target.titleAddonId,
+                    target.titleItemId,
+                    target.heading,
+                )
+                runCatching { core.stopPlayback(prepared.sessionId) }
+                // Null for a source the companion does not stream: nothing is held for it.
+                begun.stream = prepared.companionStream
+            } catch (e: AndroidCoreException.Unavailable) {
+                // The add-on's verdict on the release, as a try would have heard it;
+                // the remote stays where the person has it.
+                Snapshot.withMutableSnapshot { tried[begun.release.infoHash] = e.reason }
+            } catch (_: Exception) {
+                // A busy service, or a fault: nothing is known about the release, and Play asks again.
+            }
+        }
+        // Stopped by whoever leaves: [dropAhead] or [playedFrom], which run after this on the queue.
+    }
+
+    /**
+     * The list was left, or the app: the stream begun ahead is stopped, once
+     * the add-on is done beginning it. Does not wait; safe on the main thread.
+     */
+    fun dropAhead(companion: CompanionChannel, queue: AheadQueue = RealAheadQueue) {
+        val left = synchronized(aheadLock) { ahead.also { ahead = null } } ?: return
+        left.wanted = false
+        queue.run { left.stream?.let { companion.call("stop", it) } }
+    }
+
+    /**
+     * [release] is about to be prepared for the player. A stream begun ahead
+     * for it is left running, for the add-on's own call to find; one begun
+     * for another release is stopped first, and so is one the companion has
+     * given up meanwhile, which would be found dead. Returns when whatever
+     * was asked ahead, by this list or one left before it, is over. Call off
+     * the main thread.
+     */
+    fun playedFrom(release: ReleaseRecord, companion: CompanionChannel, queue: AheadQueue = RealAheadQueue) {
+        val begun = synchronized(aheadLock) {
+            aheadDecided = true
+            ahead.also { ahead = null }
+        }
+        val same = begun?.release?.infoHash == release.infoHash
+        if (!same) begun?.wanted = false
+        queue.settle()
+        val stream = begun?.stream ?: return
+        if (!same || !companionStreamLives(companion, stream)) companion.call("stop", stream)
+    }
 }
 
 /**
@@ -181,6 +307,9 @@ internal class SourcesState(val target: SourcesTarget) {
  * answered: it is waited for here, through [companion], until its file is
  * known. One that dies or does not start is a failed release like any
  * other, except that nothing remembers it as refused.
+ *
+ * Before the first try, whatever was begun before Play was pressed is
+ * settled on [ahead]: see [SourcesState.playedFrom].
  */
 internal fun prepareFirstPlayable(
     core: AndroidCoreInterface,
@@ -191,7 +320,9 @@ internal fun prepareFirstPlayable(
     wanted: () -> Boolean = { true },
     pacing: Pacing = RealPacing,
     companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
+    ahead: AheadQueue = RealAheadQueue,
 ): NativePreparedPlayback {
+    if (state != null) state.playedFrom(pick.release, companion, ahead) else ahead.settle()
     val candidates = state?.candidates(pick.release) ?: listOf(pick.release)
     var last: AndroidCoreException.Unavailable? = null
     var lastStart: Long? = null
@@ -257,9 +388,17 @@ internal fun SourcesScreen(
     debrid: AddonRecord,
     onPlay: (ReleaseRecord) -> Unit,
     onExit: () -> Unit,
+    /** The way to the companion app, and whether the first source is begun there before Play. */
+    companion: CompanionChannel,
+    prepareAhead: Boolean,
 ) {
     BackHandler(onBack = onExit)
     LaunchedEffect(state) { state.search(core, source.id, debrid.id) }
+    // As soon as the list has a first release; once for the list.
+    val listed = !state.releases.isNullOrEmpty()
+    LaunchedEffect(state, listed) { if (listed) state.prepareAhead(core, debrid.id, companion, prepareAhead) }
+    // The app is left with the list on screen: nobody is about to press Play.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { state.dropAhead(companion) }
     Page(state.target.heading) {
         val releases = state.releases.orEmpty()
         val failure = state.failure

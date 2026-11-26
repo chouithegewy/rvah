@@ -155,6 +155,13 @@ internal fun awaitCompanionStream(
     }
 }
 
+/** Whether the companion still runs the stream it called [streamId]: it knows it, and it is not dead. */
+internal fun companionStreamLives(channel: CompanionChannel, streamId: String): Boolean =
+    (channel.call("status", streamId) as? CompanionAnswer.Json)
+        ?.let { CompanionStatus.parse(it.json) }
+        ?.let { it.state != "dead" }
+        ?: false
+
 /**
  * The companion stream to stop when playback moves from [previous] to
  * [next] (null: the player is left): the one [previous] played, unless

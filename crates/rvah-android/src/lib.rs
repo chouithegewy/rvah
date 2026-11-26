@@ -788,6 +788,13 @@ impl AndroidCore {
             })
     }
 
+    /// Whether the installed add-on `addon_id` declared the companion
+    /// permission: releases played through it may be companion streams.
+    pub fn addon_declares_companion(&self, addon_id: String) -> bool {
+        self.installed_manifest(&addon_id)
+            .is_ok_and(|manifest| manifest.permissions.companion)
+    }
+
     pub fn addons(&self) -> Result<Vec<AddonRecord>, AndroidCoreError> {
         let addons = self.db.list_addons().map_err(storage_error)?;
         Ok(addons
@@ -2113,6 +2120,12 @@ genres = { type = "list", default = "Anime,Drama", enum = ["Anime", "Drama", "Sc
         assert!(!f.core.wants_companion());
         install(&f);
         assert!(f.core.wants_companion());
+        // And the app can ask about one add-on: the one it plays releases through.
+        assert!(f.core.addon_declares_companion(ID.into()));
+        assert!(!f
+            .core
+            .addon_declares_companion("com.example.missing".into()));
+        assert!(!plain.core.addon_declares_companion(ID.into()));
         f.core.disable_addon(ID.into()).unwrap();
         assert!(!f.core.wants_companion());
         f.core.enable_addon(ID.into()).unwrap();
