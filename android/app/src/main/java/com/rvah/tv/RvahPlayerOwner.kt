@@ -38,6 +38,8 @@ import uniffi.rvah_android.ScrobbleTarget
 /** What the player screen renders; updated from ExoPlayer callbacks (main thread). */
 data class PlayerUi(
     val isPlaying: Boolean = false,
+    /** What plays has been ready to show since it was asked for: it started, though the person may have paused it. */
+    val ready: Boolean = false,
     val status: String = "",
     val failure: String? = null,
     /** Media buffered ahead of the playhead; only tracked in debug builds. */
@@ -149,8 +151,10 @@ class RvahPlayerOwner(
     private fun leaveCompanionStream(previous: PlaybackSpec?, next: PlaybackSpec?) {
         val stream = streamToStop(previous, next) ?: return
         val companion = companion ?: return
-        // A thread of its own: it must still be sent when the activity and its scope are going away.
-        Thread({ runCatching { companion.call("stop", stream) } }, "companion-stop").start()
+        // On the queue every prepare waits for: a stop sent late would take away a
+        // stream that was prepared again under the same id. The queue outlives the
+        // activity, so it is still sent when that and its scope are going away.
+        RealAheadQueue.run { companion.call("stop", stream) }
     }
 
     /** Debug builds: when what plays was asked for, and whether its first picture was logged. */
@@ -294,7 +298,7 @@ class RvahPlayerOwner(
                 report(NativePlaybackEvent.Buffering)
             }
             Player.STATE_READY -> {
-                ui = ui.copy(status = if (player.isPlaying) "" else "Paused")
+                ui = ui.copy(ready = true, status = if (player.isPlaying) "" else "Paused")
                 if (player.isPlaying) reportPlaying() else reportPaused()
             }
             Player.STATE_ENDED -> {

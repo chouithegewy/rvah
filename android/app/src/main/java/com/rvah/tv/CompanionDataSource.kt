@@ -70,6 +70,8 @@ internal class CompanionDataSource(private val context: Context) : BaseDataSourc
             descriptor = file
             val stream = FileInputStream(file.fileDescriptor)
             input = stream
+            // No size: the companion went away under the descriptor. A failed read, to be tried again.
+            if (file.statSize < 0) throw IOException("the stream has no size")
             left = bytesToRead(file.statSize, dataSpec.position, dataSpec.length)
                 ?: throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             if (stream.skip(dataSpec.position) != dataSpec.position) {

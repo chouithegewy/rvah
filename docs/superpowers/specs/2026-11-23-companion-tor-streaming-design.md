@@ -144,7 +144,7 @@ Stream hand-off to the player:
 |---|---|---|
 | Companion app | New APK, own process | Tor, torrent engine, cache, content provider, foreground service |
 | Companion core | Rust crate inside it | `arti` + `librqbit`, window, cache, tracker rules, tunnel rule |
-| RVAH host changes | RVAH TV app and core | A companion call for add-ons, an opaque playable reference, a waiting screen (the seekable data source planned here was not needed) |
+| RVAH host changes | RVAH TV app and core | A companion call for add-ons, an opaque playable reference, a waiting screen, and since phase 3 a data source of its own (not for seeking: so that RVAH outlives the companion) |
 | Streaming add-on | Private add-ons repo | Debrid-style `resolve_release` that asks the companion |
 
 ### Flow
@@ -524,6 +524,12 @@ differs from the list above, or settles what it left open:
      companion stops a stream nobody reads, and the player's reopen
      failed.
 
+- **Phase 2 was not shown on a device.** Its pieces were unit tested (the
+  core, the host call, the Android boundary, the waiting, prepare before
+  Play), and the companion's `warm` method with them. The first end-to-end
+  run needed an add-on that returns a companion source, and came with
+  phase 3.
+
 #### As built (phase 3, 2026-11-25)
 
 The plan is `docs/superpowers/plans/2026-11-25-rvah-companion-end-to-end.md`;
@@ -540,26 +546,36 @@ the first run on a device is in
   fails. This is the data source the design listed at first, for a reason
   it did not name: seeking never needed it.
 - **A start is watched to its first picture**, four times a second, as
-  part of the release tries. A dead or unknown stream, a player that
-  gives up, or a minute from Play without a picture fails the release:
-  it is marked and the next one tried. The companion's own trouble ends
-  the tries.
+  part of the release tries (`superviseStart`, which is the player
+  screen's whole start and is tested as a unit). A dead or unknown
+  stream, a player that gives up, or a minute without a picture fails the
+  release: it is marked and the next one tried. The minute is the
+  release's own, from when its try began, so that one reached behind
+  others is not failed for their time. A start the person paused has
+  started. The companion's own trouble ends the tries, and is said above
+  the list without marking a release.
 - **A stream the companion gave up during the film is prepared again.**
-  When the player fails and the stream is gone, RVAH asks the add-on for
-  the same release once more and plays on from where the film was; not
-  twice within a minute. This is what a pause of more than ten minutes
-  comes to, and a crash of the companion.
+  RVAH looks at the stream when the player gives up and when it plays
+  again after a pause; when it is gone, RVAH asks the add-on once more
+  for the release that was playing, which is not the one chosen when the
+  tries had moved on, and plays on from where the film was. Not twice
+  within a minute. A pause of more than ten minutes comes to this as soon
+  as Play is pressed, with a wait like a start's; a crash of the
+  companion when the player has played out what it had buffered.
+- **A stop is never sent late.** The player's stop of its stream goes
+  through the queue that every prepare waits for: within one run of the
+  companion a release keeps its stream id, and a late stop would take
+  away the stream just prepared again.
+- **A native library that does not match the bindings is refused at
+  start-up**, in both apps. The check existed in the generated bindings
+  and nothing ran it; on the first device run an old library crashed at
+  the first changed call.
 - **The player keeps the screen on** while a film starts or plays. It had
   not, for any source; a device that dreams on a timer put its
   screensaver over the film.
 - **A debug build can be told to play a release** by an intent, through
   the first enabled `debrid` add-on, and logs each step of a start with
   the milliseconds since Play. That is how the device run was timed.
-- **Not shown on a device yet.** The pieces are unit tested (the core, the
-  host call, the Android boundary, the waiting, prepare before Play), and
-  the companion's `warm` method with them. Nothing has played end to end:
-  that needs an add-on that returns a companion source, which is phase 3,
-  and RVAH and the companion installed side by side under one signing key.
 
 ### Streaming add-on (private repo)
 

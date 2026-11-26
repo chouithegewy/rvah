@@ -40,7 +40,7 @@ debug build also looks in its own files folder, which `run-as` can fill:
 ```sh
 adb push real-debrid.rvah real-debrid.rvah.sig /data/local/tmp/
 adb shell run-as com.rvah.tv.debug sh -c \
-  'mkdir -p files/addons && cp /data/local/tmp/real-debrid.rvah* files/addons/'
+  'mkdir -p files/packages && cp /data/local/tmp/real-debrid.rvah* files/packages/'
 ```
 
 Install add-on → pick the package → review the consent screen (signer
@@ -144,14 +144,17 @@ RVAH is the companion's only host, and keeps its streams accounted for:
   reading its status four times a second. The player then opens the
   stream and shows the companion's progress ("Finding peers · 14 found",
   "Buffering 3 s of 5 s") until the first picture. The start is watched
-  to that picture (`startVerdict`): a stream that dies or is gone, a
-  player that gives up, or a minute from Play without a picture fails
-  the release, which is marked, and the next one is tried.
-- When the player fails during the film and the stream is gone, the
-  companion gave it up: it stops what nobody has read for ten minutes,
-  which a long pause is, and it can crash. RVAH says "The stream was
-  stopped; starting it again…", has the same release prepared again and
-  goes on from where the film was; not twice within a minute.
+  to that picture (`superviseStart`, `startVerdict`): a stream that dies
+  or is gone, a player that gives up, or a minute without a picture
+  fails the release, which is marked, and the next one is tried. The
+  minute is each release's own, from when its try began.
+- The companion stops a stream nobody has read for ten minutes, which a
+  long pause is, and it can crash. RVAH looks at the stream when the
+  player gives up and when it plays again after a pause. When it is
+  gone, RVAH says "The stream was stopped; starting it again…", has the
+  release that was playing prepared again and goes on from where the
+  film was; not twice within a minute. After a long pause that wait
+  comes when Play is pressed.
 - The stream is stopped at the companion when the player is left or plays
   something else.
 - While RVAH is in front and such an add-on is enabled, it asks the
@@ -167,10 +170,15 @@ RVAH is the companion's only host, and keeps its streams accounted for:
 The waiting, the progress lines, the stop rules, the verdict on a start
 and the setting's rules are JVM-tested (`CompanionTest`,
 `CompanionOwnershipTest`, `StartSupervisionTest`, `ReleaseChoiceTest`,
-`PrepareAheadTest`, `CompanionDataSourceTest`). The whole was run on a
-Fire TV stick with an add-on that answers with companion streams: starts,
-seeks, leaving the player, a failed start, and the companion stopped
-during a film; see `rvah-tor/docs/measurements/2026-11-rvah-end-to-end.md`.
+`StartLoopTest`, `PrepareAheadTest`, `CompanionDataSourceTest`). The
+whole was run on a Fire TV stick with an add-on that answers with
+companion streams: starts, seeks, leaving the player, a release with no
+file list giving way to the next, a failed start, a pause of eleven
+minutes, and the companion stopped during a film. What that run did not
+cover (a real catalogue and sources list, "Prepare the first source
+before Play", a release build) is listed in
+`rvah-tor/docs/measurements/2026-11-rvah-end-to-end.md` under "Not
+measured here".
 
 ### Playing a release from the command line (debug builds)
 
@@ -184,7 +192,10 @@ adb shell am start -n com.rvah.tv.debug/com.rvah.tv.MainActivity --activity-sing
 ```
 
 `rvah.play_season` and `rvah.play_episode` pick an episode from a pack;
-`--ez rvah.silent true` plays without sound. Every playback in a debug
+`--ez rvah.silent true` plays without sound. Several hashes with commas
+between them are a list: the first is played, and the others are behind
+it as the releases of a sources list are, so that a release that cannot
+play gives way to the next. Every playback in a debug
 build logs its start under the tag `rvah`, with the milliseconds since
 Play: `play: requested`, `play: waiting "…"`, `play: prepared after …`,
 `play: stream "…"`, `play: first picture after …`, `play: start failed
@@ -192,7 +203,10 @@ Play: `play: requested`, `play: waiting "…"`, `play: prepared after …`,
 They are info lines: some devices keep no debug lines.
 
 Each such request is a title of its own, so none resumes where another
-stopped. A release build reads none of these extras.
+stopped. A release build reads none of these extras. In a debug build
+any app on the device can send them, the activity being the launcher's:
+a debug build is for a device under test, not for daily use with a
+debrid account.
 
 ## Emulator
 

@@ -738,6 +738,25 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_reads_an_operation_that_carries_more_than_it_knows() {
+        // What keeps an add-on working under a newer host: a field it has
+        // never heard of is passed over, in the operation and in the release.
+        let hash = "a".repeat(40);
+        let json = format!(
+            r#"{{"op":"resolve_release","release":{{"name":"Film","info_hash":"{hash}","one_day":[1,2]}},"season":1,"a_later_field":{{"x":true}}}}"#
+        );
+        match read_op(json.as_bytes()).unwrap() {
+            Op::ResolveRelease {
+                release, season, ..
+            } => {
+                assert_eq!(release.info_hash, hash);
+                assert_eq!(season, Some(1));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn scripted_host_honours_max_bytes() {
         let mut host = ScriptedHost::default();
         host.http

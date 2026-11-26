@@ -13,6 +13,9 @@ object Core {
         // before a new native owner is created, including after a crash.
         streams.listFiles()?.filter { Regex("[0-9a-f]{16}").matches(it.name) && !java.nio.file.Files.isSymbolicLink(it.toPath()) }
             ?.forEach { check(it.deleteRecursively()) { "Could not clear previous stream cache" } }
+        // A native library that is not the one these bindings were made from is
+        // refused here; an old one would otherwise run until the first call that changed.
+        uniffi.rvah_tor_ffi.uniffiEnsureInitialized()
         return RvahTor.start(java.io.File(app.filesDir, "tor").absolutePath,
             streams.absolutePath,
             prefs.getLong("budget", 0).takeIf { it > 0 }?.toULong()?.times(1048576u)).also {

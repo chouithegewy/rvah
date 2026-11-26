@@ -134,6 +134,8 @@ internal class SourcesState(val target: SourcesTarget) {
         private set
     /** The release the remote is on, so a longer list keeps it in focus. */
     var focused: String? = null
+    /** Why the last try ended, when it was no release's fault: said above the list, and no release is marked. */
+    var notice by mutableStateOf<String?>(null)
     private var started = false
 
     /** List [found], the ones in [refusedBefore] last, keeping focus on the same release. */
@@ -335,7 +337,8 @@ internal class SourcesState(val target: SourcesTarget) {
  * With [failedAtStart], an earlier call's release was played and did not
  * start (see [startVerdict]): it is marked like any that failed, and the
  * tries go on with what is left behind it. When nothing is, its reason is
- * thrown.
+ * thrown. [tryBegan] hears the start of every try, the last of which is
+ * the one that comes back.
  */
 internal fun prepareFirstPlayable(
     core: AndroidCoreInterface,
@@ -349,6 +352,7 @@ internal fun prepareFirstPlayable(
     ahead: AheadQueue = RealAheadQueue,
     held: () -> String? = { null },
     failedAtStart: StartFailure? = null,
+    tryBegan: () -> Unit = {},
 ): NativePreparedPlayback {
     // The stream begun before Play for this release, until a playback has it.
     var owed = if (state != null) state.playedFrom(pick.release, companion, ahead) else ahead.settle().let { null }
@@ -382,6 +386,8 @@ internal fun prepareFirstPlayable(
                     if (since < TRY_SPACING_MS) pacing.pause(TRY_SPACING_MS - since)
                 }
                 lastStart = pacing.now()
+                // The minute a start has is this try's own: see [superviseStart].
+                tryBegan()
                 try {
                     if (usesCompanion) stopOtherStreams(companion, setOfNotNull(owed, held()))
                     val prepared = askedOfTheCompanion(companion) {
@@ -473,9 +479,11 @@ internal fun prepareTitle(
     companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
     ahead: AheadQueue = RealAheadQueue,
     held: () -> String? = { null },
+    tryBegan: () -> Unit = {},
 ): NativePreparedPlayback {
     ahead.settle()
     val usesCompanion = core.addonDeclaresCompanion(addonId)
+    tryBegan()
     try {
         if (usesCompanion) stopOtherStreams(companion, setOfNotNull(held()))
         val prepared = askedOfTheCompanion(companion) { core.preparePlayback(addonId, itemId, title) }
@@ -491,6 +499,69 @@ internal fun prepareTitle(
         if (usesCompanion) runCatching { stopOtherStreams(companion, setOfNotNull(held())) }
         throw e
     }
+}
+
+/**
+ * A player screen could prepare nothing and goes back to the list: say why.
+ * A release's own failure marks the release that was picked, unless the
+ * tries marked it already; what was nobody's fault there ([ofRelease] is
+ * false: the companion's own trouble) is said above the list instead.
+ */
+internal fun prepareFailed(state: SourcesState?, picked: ReleaseRecord, message: String, ofRelease: Boolean) {
+    state ?: return
+    if (!ofRelease) {
+        state.notice = message
+    } else if (picked.infoHash !in state.tried) {
+        state.failed(picked, message)
+    }
+}
+
+/**
+ * Prepare what a player screen asked for, off the main thread: a title its
+ * add-on resolves by itself ([pick] is null), or a release and, when it
+ * cannot play, those behind it.
+ *
+ * [request] says why it is asked. After a start that failed, the release
+ * that was playing is marked and what is left behind it is tried; a title
+ * has nothing behind it and ends with the reason. For a stream that was
+ * lost during the film, the release that was playing is asked for first,
+ * which is not the one chosen when the tries had moved on from it.
+ */
+internal fun prepareForPlayer(
+    core: AndroidCoreInterface,
+    addonId: String,
+    itemId: String,
+    title: String,
+    pick: ReleasePick?,
+    state: SourcesState?,
+    request: StartRequest,
+    progress: (String) -> Unit,
+    wanted: () -> Boolean,
+    companion: CompanionChannel,
+    held: () -> String?,
+    tryBegan: () -> Unit,
+    pacing: Pacing = RealPacing,
+    ahead: AheadQueue = RealAheadQueue,
+): NativePreparedPlayback {
+    if (pick == null) {
+        request.failedAtStart?.let { throw CompanionFailed(it) }
+        return prepareTitle(core, addonId, itemId, title, progress, wanted, pacing, companion, ahead, held, tryBegan)
+    }
+    val playing = state?.playing ?: pick.release
+    return prepareFirstPlayable(
+        core,
+        if (request.again) pick.copy(release = playing) else pick,
+        state,
+        title,
+        progress,
+        wanted,
+        pacing,
+        companion,
+        ahead,
+        held,
+        failedAtStart = request.failedAtStart?.let { StartFailure(playing, it) },
+        tryBegan = tryBegan,
+    )
 }
 
 /** Releases of a film or episode from a sources add-on; choosing one plays it. */
@@ -516,6 +587,7 @@ internal fun SourcesScreen(
     Page(state.target.heading) {
         val releases = state.releases.orEmpty()
         val failure = state.failure
+        state.notice?.let { Body(it, ErrorText) }
         when {
             releases.isEmpty() && state.searching -> Body("Searching ${source.name}… this can take a while.", Secondary)
             releases.isEmpty() && failure != null -> Body(failure.userMessage(), ErrorText)
@@ -540,6 +612,7 @@ internal fun SourcesScreen(
                         Button(
                             onClick = {
                                 state.focusIndex = index
+                                state.notice = null
                                 onPlay(release)
                             },
                             modifier = (if (index == state.focusIndex) Modifier.focusRequester(focus) else Modifier)

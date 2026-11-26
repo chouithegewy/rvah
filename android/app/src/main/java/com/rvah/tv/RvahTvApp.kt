@@ -319,7 +319,6 @@ private fun AppNavigation(
         }
         owner.stop()
         sources?.dropAhead(companion)
-        sources = null
         val target = SourcesTarget(
             titleAddonId = debrid.id,
             titleItemId = "debug:${request.requestedAtMs}",
@@ -327,12 +326,17 @@ private fun AppNavigation(
             query = SourceQuery(null, request.name, null, request.season, request.episode),
             runtimeSecs = request.runtimeSecs,
         )
+        val releases = request.infoHashes.mapIndexed { index, hash ->
+            ReleaseRecord(if (index == 0) request.name else "${request.name}.${index + 1}", hash, null, null, null, emptyList())
+        }
+        // Several hashes are a list behind the player, as a sources list is.
+        sources = if (releases.size > 1) SourcesState(target).apply { show(releases, emptyMap()) } else null
         screen = Screen.Player(
             addonId = target.titleAddonId,
             itemId = target.titleItemId,
             title = request.name,
             returnTo = Screen.Home,
-            release = ReleasePick(debrid.id, ReleaseRecord(request.name, request.infoHash, null, null, null, emptyList()), target),
+            release = ReleasePick(debrid.id, releases.first(), target),
             requestedAtMs = request.requestedAtMs,
         )
     }
@@ -510,32 +514,20 @@ private fun AppNavigation(
         is Screen.Player -> PlayerScreen(
             owner = owner,
             target = current,
-            prepare = { progress, wanted, failedAtStart ->
-                val pick = current.release
-                val held = { owner.companionStream }
-                if (pick == null) {
-                    // A title has no next release: a start that failed is its end.
-                    failedAtStart?.let { throw CompanionFailed(it) }
-                    prepareTitle(core, current.addonId, current.itemId, current.title, progress, wanted, companion = companion, held = held)
-                } else {
-                    // A release that cannot play hands over to the next one listed.
-                    prepareFirstPlayable(
-                        core, pick, sources, current.title, progress, wanted,
-                        companion = companion,
-                        held = held,
-                        failedAtStart = failedAtStart?.let { StartFailure(sources?.playing ?: pick.release, it) },
-                    )
-                }
+            prepare = { request, progress, wanted, tryBegan ->
+                // A release that cannot play hands over to the next one listed.
+                prepareForPlayer(
+                    core, current.addonId, current.itemId, current.title, current.release, sources, request,
+                    progress, wanted, companion, { owner.companionStream }, tryBegan,
+                )
             },
             companion = companion,
             // On the queue the next Play waits for: its stream is stopped before another is begun.
             abandon = { prepared -> RealAheadQueue.run { abandonPrepared(prepared, core, companion) } },
             // When no release plays, back to the list, each one tried marked.
             onPrepareFailed = current.release?.let { pick ->
-                { message: String ->
-                    sources?.let { state ->
-                        if (pick.release.infoHash !in state.tried) state.failed(pick.release, message)
-                    }
+                { message: String, ofRelease: Boolean ->
+                    prepareFailed(sources, pick.release, message, ofRelease)
                     screen = current.returnTo
                 }
             },
@@ -848,13 +840,22 @@ private fun PlayerScreen(
     target: Screen.Player,
     /**
      * Resolve what to play (on an IO thread), saying what it is doing
-     * meanwhile; `wanted` turns false once the player is left. Called again
-     * with `failedAtStart`, the reason, when what it prepared was played
-     * and did not start: it then prepares what is next.
+     * meanwhile; `wanted` turns false once the player is left, and
+     * `tryBegan` hears the start of every release's try. The request says
+     * why it is asked: at first, after a start that failed, or for a stream
+     * that was lost.
      */
-    prepare: (progress: (String) -> Unit, wanted: () -> Boolean, failedAtStart: String?) -> NativePreparedPlayback,
-    /** When set, a failure to prepare goes here instead of the player's status. */
-    onPrepareFailed: ((String) -> Unit)?,
+    prepare: (
+        request: StartRequest,
+        progress: (String) -> Unit,
+        wanted: () -> Boolean,
+        tryBegan: () -> Unit,
+    ) -> NativePreparedPlayback,
+    /**
+     * When set, a failure to prepare goes here instead of the player's
+     * status, with whether it is a verdict on the release chosen.
+     */
+    onPrepareFailed: ((message: String, ofRelease: Boolean) -> Unit)?,
     /** Finds subtitles online for what plays, when an add-on can. */
     online: OnlineSubtitles?,
     onExit: () -> Unit,
@@ -865,8 +866,10 @@ private fun PlayerScreen(
 ) {
     var started by remember(target) { mutableStateOf(false) }
     var resolving by remember(target) { mutableStateOf("Resolving video…") }
+    // Whether what plays has shown itself yet: until then the screen is kept on.
+    var pictured by remember(target) { mutableStateOf(false) }
     // Debug builds time a start: each step with the milliseconds since Play.
-    val said = { what: String ->
+    val log = { what: String ->
         if (BuildConfig.DEBUG) Log.i("rvah", "play: $what after ${SystemClock.elapsedRealtime() - target.requestedAtMs} ms")
     }
     // A companion stream is opened as soon as its file is known, and the
@@ -877,93 +880,75 @@ private fun PlayerScreen(
     var web by remember(target) { mutableStateOf<NativePreparedPlayback?>(null) }
     LaunchedEffect(target) {
         val job = coroutineContext.job
-        // Why the last try ended, when its release was played and did not start.
-        var failedAtStart: String? = null
-        // Where the film goes on, when its stream was given up and is prepared again.
-        var resumeAtMs: Long? = null
-        var lastAgainAtMs: Long? = null
-        var began = target.requestedAtMs
-        while (true) {
-            val reason = failedAtStart
-            val prepared = onIoOwned(abandon) {
-                prepare({ if (it != resolving) said("waiting \"$it\""); resolving = it }, { job.isActive }, reason)
-            }.getOrElse { error ->
-                val message = error.userMessage()
-                said("failed \"$message\"")
-                if (onPrepareFailed != null) onPrepareFailed(message) else owner.fail(message)
-                return@LaunchedEffect
-            }
-            failedAtStart = null
-            started = true
-            said("prepared")
-            if (prepared.isWeb) {
-                web = prepared
-                return@LaunchedEffect
-            }
-            val spec = prepared.toSpec().let { spec -> resumeAtMs?.let { spec.copy(resumePositionMs = it) } ?: spec }
-            owner.play(
-                spec,
-                scrobble = target.release?.target?.scrobble,
-                online = online,
-                requestedAtMs = target.requestedAtMs,
-            )
-            // Anything but a companion stream is the player's from here on.
-            val stream = prepared.companionStream ?: return@LaunchedEffect
-            // To the first picture: part of the try, as the wait for the file was.
-            var verdict: StartVerdict
-            while (true) {
-                val answer = onIo { companion.call("status", stream) }
-                    .getOrElse { CompanionAnswer.Failed(it.javaClass.simpleName) }
-                verdict = startVerdict(
-                    answer,
-                    playing = owner.ui.isPlaying,
-                    playerFailed = owner.ui.failure != null,
-                    elapsedMs = SystemClock.elapsedRealtime() - began,
-                )
-                val waiting = verdict as? StartVerdict.Waiting ?: break
-                waiting.line?.let {
-                    if (it != starting) said("stream \"$it\"")
-                    starting = it
+        // The rules are superviseStart's; this is the player and the screen it works on.
+        superviseStart(
+            object : StartHost {
+                override fun nowMs() = SystemClock.elapsedRealtime()
+
+                override suspend fun prepare(request: StartRequest, tryBegan: () -> Unit): NativePreparedPlayback =
+                    onIoOwned(abandon) {
+                        prepare(
+                            request,
+                            { if (it != resolving) log("waiting \"$it\""); resolving = it },
+                            { job.isActive },
+                            tryBegan,
+                        )
+                    }.getOrThrow()
+
+                override fun play(prepared: NativePreparedPlayback, resumeAtMs: Long?) {
+                    val spec = prepared.toSpec().let { spec -> resumeAtMs?.let { spec.copy(resumePositionMs = it) } ?: spec }
+                    owner.play(
+                        spec,
+                        scrobble = target.release?.target?.scrobble,
+                        online = online,
+                        requestedAtMs = target.requestedAtMs,
+                    )
                 }
-                delay(COMPANION_POLL_MS)
-            }
-            starting = null
-            when (val end = verdict) {
-                is StartVerdict.Failed -> {
-                    // The release is marked and the next one tried, as if it had failed before the player opened it.
-                    said("start failed \"${end.reason}\"")
-                    owner.stop()
+
+                override fun stop() = owner.stop()
+
+                override suspend fun status(stream: String): CompanionAnswer =
+                    onIo { companion.call("status", stream) }.getOrElse { CompanionAnswer.Failed(it.javaClass.simpleName) }
+
+                override val hasPicture get() = owner.ui.isPlaying || owner.ui.ready
+                override val failed get() = owner.ui.failure != null
+                override val positionMs get() = owner.player.currentPosition
+
+                override suspend fun failureOrResume() {
+                    var wasPlaying = owner.ui.isPlaying
+                    snapshotFlow { (owner.ui.failure != null) to owner.ui.isPlaying }.first { (failed, playing) ->
+                        val resumed = playing && !wasPlaying
+                        wasPlaying = playing
+                        failed || resumed
+                    }
+                }
+
+                override fun preparing(line: String?) {
                     started = false
-                    resolving = "That release did not start; trying another…"
-                    failedAtStart = end.reason
-                    began = SystemClock.elapsedRealtime()
-                    continue
+                    pictured = false
+                    line?.let { resolving = it }
                 }
-                is StartVerdict.Down -> {
-                    said("failed \"${end.reason}\"")
-                    owner.stop()
-                    if (onPrepareFailed != null) onPrepareFailed(end.reason) else owner.fail(end.reason)
-                    return@LaunchedEffect
+
+                override fun handedOver() {
+                    started = true
                 }
-                else -> Unit
-            }
-            // Playing. The companion stops a stream nobody has read for ten
-            // minutes, which a long pause is. When the player then fails and
-            // the stream is gone, it is prepared again and the film goes on
-            // from where it was; any other failure is the player's to show.
-            snapshotFlow { owner.ui.failure }.first { it != null }
-            val position = owner.player.currentPosition
-            val gone = onIo { !companionStreamLives(companion, stream) }.getOrDefault(false)
-            val now = SystemClock.elapsedRealtime()
-            if (!gone || !mayPrepareAgain(lastAgainAtMs, now)) return@LaunchedEffect
-            said("stream gone; preparing it again at $position ms")
-            lastAgainAtMs = now
-            resumeAtMs = position
-            owner.stop()
-            started = false
-            resolving = "The stream was stopped; starting it again…"
-            began = now
-        }
+
+                override fun waiting(line: String?) {
+                    starting = line
+                }
+
+                override fun web(prepared: NativePreparedPlayback) {
+                    web = prepared
+                }
+
+                override fun ended(message: String, ofRelease: Boolean) {
+                    if (onPrepareFailed != null) onPrepareFailed(message, ofRelease) else owner.fail(message)
+                }
+
+                override fun said(what: String) = log(what)
+            },
+            target.requestedAtMs,
+        )
     }
     web?.let { page ->
         // However the web player is left, its session ends with it.
@@ -983,8 +968,9 @@ private fun PlayerScreen(
     // A failure is said even when the controls had gone: not a black screen.
     LaunchedEffect(ui.failure) { if (ui.failure != null) controls = true }
     // No screensaver over a start or a film.
+    LaunchedEffect(ui.isPlaying, ui.ready) { if (ui.isPlaying || ui.ready) pictured = true }
     val view = LocalView.current
-    val awake = keepsScreenOn(started, ui.isPlaying, ui.failure != null)
+    val awake = keepsScreenOn(pictured, ui.isPlaying, ui.failure != null)
     DisposableEffect(view, awake) {
         view.keepScreenOn = awake
         onDispose { view.keepScreenOn = false }

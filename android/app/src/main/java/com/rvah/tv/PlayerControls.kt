@@ -12,10 +12,11 @@ fun controlsAutoHide(started: Boolean, isPlaying: Boolean, failed: Boolean): Boo
     started && isPlaying && !failed
 
 /**
- * Whether the player keeps the screen on: while a video is starting, and
- * while it plays. Without it a device that dreams on a timer puts its
- * screensaver over a film minutes after the last key. Paused or failed,
- * the device may dim and dream as on any other screen.
+ * Whether the player keeps the screen on: while a video starts, to its
+ * first picture ([pictured]), and while it plays. Without it a device that
+ * dreams on a timer puts its screensaver over a film minutes after the last
+ * key. Paused or failed, the device may dim and dream as on any other
+ * screen.
  */
-fun keepsScreenOn(started: Boolean, isPlaying: Boolean, failed: Boolean): Boolean =
-    !failed && (!started || isPlaying)
+fun keepsScreenOn(pictured: Boolean, isPlaying: Boolean, failed: Boolean): Boolean =
+    !failed && (!pictured || isPlaying)

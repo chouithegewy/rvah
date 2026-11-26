@@ -35,7 +35,8 @@ service will not serve it at all (Real-Debrid's error code 35,
 `infringing_file`, for a blocked release). For `resolve_release`, hosts
 remember refused releases for 30 days, list them last, and skip them when
 moving on to another release; the TV tries up to 41 releases per choice,
-one try a second at most.
+one try a second at most. A release that was prepared, played and then
+did not start is walked past as well, and does not count toward the 41.
 
 When the service says it is asked too often (HTTP 429), fail with
 `AddonErrorCode::Quota`. That is not the add-on's fault: it never counts
@@ -175,11 +176,12 @@ Answer `resolve_release` with that source and nothing else to wait for:
   peer. The host reads the status itself, shows the person how far the
   start is, opens the stream as soon as its file is known, and tells the
   companion to stop it when playback is left. A stream that dies, or shows
-  no picture within a minute of Play, is a failed release: the host tries
-  the next one, and does not remember this one as refused. A stream the
-  companion gives up during the film (it stops what nobody has read for
-  ten minutes) is prepared again by the host, which asks the add-on for
-  the same release once more and goes on from where the film was.
+  no picture within a minute of its try, is a failed release: the host
+  tries the next one, and does not remember this one as refused. A stream
+  the companion gives up during the film (it stops what nobody has read
+  for ten minutes) is prepared again by the host, which asks the add-on
+  once more for the release that was playing and goes on from where the
+  film was.
 - **The info hash must be 40 hex digits.** A `Release` may carry the
   32-character base32 form; the companion takes only hex.
 - **The reference is exactly** `rvah+companion://stream/<id>`, the id being

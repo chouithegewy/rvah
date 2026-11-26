@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.rvah_android.AndroidCore
 import uniffi.rvah_android.setDebugLogging
+import uniffi.rvah_android.uniffiEnsureInitialized
 
 class MainActivity : ComponentActivity() {
     private lateinit var owner: RvahPlayerOwner
@@ -52,6 +53,10 @@ class MainActivity : ComponentActivity() {
         // Opening the core touches SQLite and compiles every installed add-on;
         // RvahTvApp calls this on Dispatchers.IO, never on the main thread.
         val openCore = {
+            // Refuse a native library that is not the one these bindings were made
+            // from, here and with a sentence: an old one otherwise runs until the
+            // first call that changed, and dies there.
+            uniffiEnsureInitialized()
             // Core debug lines in logcat (`adb logcat -s rvah`) for debug builds.
             if (BuildConfig.DEBUG) setDebugLogging(true)
             AndroidCore.open(filesDir.absolutePath, AndroidKeystoreSecretStore(applicationContext), companion)
@@ -62,8 +67,8 @@ class MainActivity : ComponentActivity() {
                 owner = owner,
                 packagesDir = getExternalFilesDir("addons"),
                 // Some devices keep the shell out of the shared folder: a debug
-                // build also looks in its own, which `adb shell run-as` can fill.
-                debugPackagesDir = if (BuildConfig.DEBUG) java.io.File(filesDir, "addons") else null,
+                // build also looks in one of its own, which `adb shell run-as` can fill.
+                debugPackagesDir = if (BuildConfig.DEBUG) java.io.File(filesDir, "packages") else null,
                 trustedKeys = parseTrustedKeys(BuildConfig.TRUSTED_KEYS),
                 companion = companion,
                 debugPlay = debugPlay,

@@ -187,6 +187,88 @@ class ReleaseChoiceTest {
         assertTrue(asked.isEmpty())
     }
 
+    @Test fun everyTrySaysWhenItBegins() {
+        val state = state()
+        val pacing = FakePacing()
+        val began = mutableListOf<Long>()
+        var busy = 1
+        val (core, _) = core { release ->
+            when {
+                release.name == "Film.1" -> throw unavailable("not cached")
+                busy-- > 0 -> throw AndroidCoreException.Busy("busy")
+                else -> playback
+            }
+        }
+        prepareFirstPlayable(core, pick(state, 1), state, "Film", {}, { true }, pacing, tryBegan = { began += pacing.now })
+        // Film.1, Film.2 a second later, and Film.2 again after the busy wait: the last is the one that plays.
+        assertEquals(listOf(0L, TRY_SPACING_MS, TRY_SPACING_MS + BUSY_WAITS_MS[0]), began)
+    }
+
+    private fun forPlayer(
+        core: AndroidCoreInterface,
+        state: SourcesState?,
+        request: StartRequest,
+        chosen: ReleasePick? = state?.let { pick(it, 1) },
+    ) = prepareForPlayer(
+        core, "tmdb", "movie:1", "Film", chosen, state, request, {}, { true },
+        CompanionChannel { _, _ -> uniffi.rvah_android.CompanionAnswer.Missing }, { null }, {}, FakePacing(),
+    )
+
+    @Test fun aStreamGivenUpIsPreparedAgainFromTheReleaseThatWasPlaying() {
+        val state = state()
+        var chosenFails = true
+        val (core, asked) = core { release ->
+            if (release.name == "Film.1" && chosenFails) throw unavailable("not cached") else playback
+        }
+        // Film.1 was chosen and could not play; Film.2 played.
+        assertSame(playback, forPlayer(core, state, StartRequest()))
+        assertEquals("Film.2", state.playing?.name)
+        // Its stream is lost. Film.1 would answer by now, but Film.2 is what was on screen.
+        chosenFails = false
+        asked.clear()
+        forPlayer(core, state, StartRequest(again = true))
+        assertEquals(listOf("Film.2"), asked)
+        assertEquals("Film.2", state.playing?.name)
+    }
+
+    @Test fun whatDidNotStartIsMarkedByTheReleaseThatWasPlayingNotTheOneChosen() {
+        val state = state()
+        val (core, asked) = core { release -> if (release.name == "Film.1") throw unavailable("not cached") else playback }
+        forPlayer(core, state, StartRequest())
+        asked.clear()
+        forPlayer(core, state, StartRequest(failedAtStart = "The stream stopped"))
+        assertEquals("The stream stopped", state.tried[release(2).infoHash])
+        assertEquals("not cached", state.tried[release(1).infoHash])
+        assertEquals(listOf("Film.3"), asked)
+    }
+
+    @Test fun aTitleThatDidNotStartHasNoNextRelease() {
+        val (core, asked) = core { playback }
+        try {
+            forPlayer(core, null, StartRequest(failedAtStart = "No peers for this release"), chosen = null)
+            fail("expected the reason")
+        } catch (e: CompanionFailed) {
+            assertEquals("No peers for this release", e.reason)
+        }
+        assertTrue(asked.isEmpty())
+    }
+
+    @Test fun whatIsNotAReleasesFaultIsSaidAboveTheListAndMarksNone() {
+        val state = state()
+        prepareFailed(state, release(3), "The RVAH Tor app is not installed", ofRelease = false)
+        assertTrue(state.tried.isEmpty())
+        assertEquals("The RVAH Tor app is not installed", state.notice)
+        // A release's own failure marks it, and is not said twice.
+        prepareFailed(state, release(3), "network down", ofRelease = true)
+        assertEquals(mapOf(release(3).infoHash to "network down"), state.tried.toMap())
+        // One that the tries had marked already keeps its own reason.
+        state.failed(release(4), "not cached")
+        prepareFailed(state, release(4), "Film.8 not cached", ofRelease = true)
+        assertEquals("not cached", state.tried[release(4).infoHash])
+        // No list behind the player: nothing to mark, nothing to say.
+        prepareFailed(null, release(1), "anything", ofRelease = false)
+    }
+
     @Test fun whenNoneOfTheTriesPlaysTheLastFailureIsThrown() {
         val state = state()
         val (core, asked) = core { release -> throw unavailable("${release.name} not cached") }

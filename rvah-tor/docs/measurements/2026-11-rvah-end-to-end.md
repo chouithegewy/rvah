@@ -19,7 +19,8 @@ companion's provider.
 - **Films:** the two open test films of the other measurements, 1.2 and
   6 Mbit/s, each asked for by its info hash on the command line through
   the debug build's play intent (`android/README.md`), with its runtime.
-  No catalogue and no list were involved: one release, no next one.
+  No catalogue was involved. Most runs named one release, with no next
+  one; the walk named two.
 - **Times** are RVAH's own log lines, in milliseconds from the request to
   each step; the first picture is Media3's first rendered frame.
 
@@ -56,10 +57,11 @@ was played.
 
 ## While it plays
 
-- **Six and a half minutes of the smaller film with no key pressed:** the
-  position went from 39.7 s to 408.7 s in 367 s of wall clock, the player
-  kept its full read-ahead of two minutes throughout, and the stick stayed
-  awake. Its screensaver is due five minutes after the last key.
+- **Six minutes of the smaller film with no key pressed** (seven from the
+  request): the position went from 39.7 s to 408.7 s, 369 s of film, in
+  367 s of wall clock; the player kept its full read-ahead of two minutes
+  throughout, and the stick stayed awake. Its screensaver is due five
+  minutes after the last key.
 - At 6 Mbit/s the player's buffer grew by about three seconds for every
   second played until it was full.
 - **Seeking** (the larger film): eight presses of fast-forward, four
@@ -84,8 +86,55 @@ was played.
   The companion had been started again by the call and had to bring Tor
   back up.
 - **The companion stopped just as a start's file became known:** 1.4 s
-  later RVAH's log said "start failed: The stream stopped", and the try
-  ended. With a list behind it the next release would have been tried.
+  later RVAH's log said `play: start failed "The stream stopped"`, and the
+  try ended: there was no next release in that run.
+
+## A release that cannot play, and the next one
+
+After the review of this work the debug build's intent took a list, and
+the walk was run: two releases, the first an info hash that no swarm has.
+
+- The companion was named some peers for it, none of which had it, and
+  went on to wait for a file list that never came. After 61.3 s RVAH
+  stopped it and said "That release can't play; trying another (2 of 2)…".
+- The second release, the larger film, had its file known 2.9 s later and
+  its first picture 8.5 s after its own try began, 69.8 s after Play.
+- Before the review's correction the second release would have been
+  failed on RVAH's first look at it: its minute was counted from Play,
+  and the first release had used it up. That was found by the reviewer
+  and by reading, not on the device, where every earlier run had named
+  one release.
+
+## A film paused for eleven minutes
+
+The larger film, paused 14 s in, with the player's read-ahead full (two
+minutes). The stick's screensaver came up after five minutes, as it may
+over a paused film. The companion's notification went from "Streaming" to
+"Ready" between the tenth and the eleventh minute: it stops a stream
+nobody has read for ten.
+
+- **As first built** (the stream was only looked at when the player gave
+  up): Play went on at once, from the buffer. Two minutes later, at
+  134.6 s of film, the buffer ran dry; RVAH said the stream was gone, had
+  the file known again 2.3 s later and a picture 11.6 s later, and played
+  on. The film played, with a break of twelve seconds in the middle of a
+  scene, two minutes after Play.
+- **After the review's correction** (the stream is also looked at when
+  the player plays again after a pause): the stream was prepared again
+  as Play was pressed. Ten seconds after Play the film was playing from
+  where it had been paused (15.5 s) and the companion was streaming
+  again. The exact time of the picture is not known: the device had
+  dropped the app's log lines of that minute by the time they were read.
+
+## The companion stopped again, on the final build
+
+15 s into the larger film. RVAH played out its buffer to 25.2 s of film,
+said the stream was gone, and had a picture again 18.3 s later; the
+companion took eight of those seconds to bring Tor back up. The screen's
+contents were then hashed every eight seconds for three minutes and
+differed at every look: the film played on. The player's published
+position did not: it stops changing once the read-ahead is full, which is
+why earlier tables here stop quoting it there.
 
 ## Found on the way
 
@@ -107,12 +156,14 @@ was played.
 
 ## Not measured here
 
-- A real catalogue and a sources list: the release was named by hand, so
-  the walk to the next release and "Prepare the first source before Play"
-  were not exercised on the device.
-- A pause of more than ten minutes. The companion was stopped instead,
-  which leaves the stream unknown where the pause leaves it dead; RVAH
-  reads both as gone.
+- A real catalogue and a sources list: the releases were named by hand.
+  "Prepare the first source before Play" was not exercised on the device,
+  and neither was a release that is prepared, played and then does not
+  start, with another behind it (the walk that was run failed before the
+  player opened anything).
+- A native library that does not match the bindings: the check at
+  start-up was added after the crash above and was not tried with a
+  wrong library.
 - The other install order (RVAH before the companion): it needs the
   companion uninstalled.
 - A release build, a second device, sound (the test plays silently), and

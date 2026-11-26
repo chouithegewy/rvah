@@ -14,21 +14,29 @@ data class DebugPlay(
     val episode: UInt? = null,
     /** When it was asked for, on the clock the timing lines count from. */
     val requestedAtMs: Long = 0,
+    /**
+     * Every release named, the one to play first: with more than one there
+     * is a list behind the player, and a release that cannot play gives way
+     * to the next as it does from a sources list.
+     */
+    val infoHashes: List<String> = listOf(infoHash),
 )
 
 /**
  * The release an intent asks for: null from a build that is not a debug
- * build, and unless `rvah.play_hash` is 40 hex digits. [extra] reads one
- * string extra. `rvah.play_name`, `rvah.play_runtime_s`, `rvah.play_season`
- * and `rvah.play_episode` are optional, and ignored when they do not read.
+ * build, and unless `rvah.play_hash` is 40 hex digits, or several such
+ * hashes with commas between them. [extra] reads one string extra.
+ * `rvah.play_name`, `rvah.play_runtime_s`, `rvah.play_season` and
+ * `rvah.play_episode` are optional, and ignored when they do not read.
  */
 internal fun debugPlayRequest(debug: Boolean, extra: (String) -> String?, nowMs: Long): DebugPlay? {
     if (!debug) return null
-    val hash = extra("rvah.play_hash")?.trim()?.lowercase() ?: return null
-    if (hash.length != 40 || !hash.all { it in '0'..'9' || it in 'a'..'f' }) return null
+    val hashes = (extra("rvah.play_hash") ?: return null).split(',').map { it.trim().lowercase() }
+    if (hashes.any { hash -> hash.length != 40 || !hash.all { it in '0'..'9' || it in 'a'..'f' } }) return null
     fun number(key: String) = extra(key)?.trim()?.toUIntOrNull()
     return DebugPlay(
-        infoHash = hash,
+        infoHash = hashes.first(),
+        infoHashes = hashes.distinct(),
         name = extra("rvah.play_name")?.trim()?.takeIf { it.isNotEmpty() } ?: "release",
         runtimeSecs = number("rvah.play_runtime_s"),
         season = number("rvah.play_season"),

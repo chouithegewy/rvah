@@ -25,6 +25,18 @@ class DebugPlayTest {
         assertEquals(hash, request(true, "rvah.play_hash" to " ${hash.uppercase()} ")?.infoHash)
     }
 
+    @Test fun severalHashesAreAListWithTheFirstOneChosen() {
+        val second = "f".repeat(40)
+        val listed = request(true, "rvah.play_hash" to "$hash, ${second.uppercase()},$hash")!!
+        assertEquals(hash, listed.infoHash)
+        // Each once, in the order given: the releases behind the one chosen.
+        assertEquals(listOf(hash, second), listed.infoHashes)
+        assertEquals(listOf(hash), request(true, "rvah.play_hash" to hash)!!.infoHashes)
+        // One that is no hash spoils the request: a list is not guessed at.
+        assertNull(request(true, "rvah.play_hash" to "$hash,xyz"))
+        assertNull(request(true, "rvah.play_hash" to "$hash,"))
+    }
+
     @Test fun theOptionalPartsAreReadWhenTheyAreNumbers() {
         val bare = request(true, "rvah.play_hash" to hash)!!
         assertEquals(DebugPlay(hash, "release", null, null, null, 42), bare)
