@@ -64,6 +64,9 @@ internal fun postToMain(change: () -> Unit) {
 /** A release chosen to play, through a debrid add-on. */
 internal data class ReleasePick(val debridId: String, val release: ReleaseRecord, val target: SourcesTarget)
 
+/** A release that was prepared and played, and then did not start, with the sentence for it. */
+internal class StartFailure(val release: ReleaseRecord, val reason: String)
+
 /**
  * At most this many releases are tried for one choice: the one chosen and
  * up to 40 more. Debrid services refuse many releases outright, so a short
@@ -328,6 +331,11 @@ internal class SourcesState(val target: SourcesTarget) {
  * each try through an add-on that may use the companion, every other stream
  * running there is stopped, except the one the player holds ([held]); and
  * when no playback comes of the tries, nothing is left running.
+ *
+ * With [failedAtStart], an earlier call's release was played and did not
+ * start (see [startVerdict]): it is marked like any that failed, and the
+ * tries go on with what is left behind it. When nothing is, its reason is
+ * thrown.
  */
 internal fun prepareFirstPlayable(
     core: AndroidCoreInterface,
@@ -340,13 +348,24 @@ internal fun prepareFirstPlayable(
     companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
     ahead: AheadQueue = RealAheadQueue,
     held: () -> String? = { null },
+    failedAtStart: StartFailure? = null,
 ): NativePreparedPlayback {
     // The stream begun before Play for this release, until a playback has it.
     var owed = if (state != null) state.playedFrom(pick.release, companion, ahead) else ahead.settle().let { null }
     val usesCompanion = core.addonDeclaresCompanion(pick.debridId)
     try {
-        val candidates = state?.candidates(pick.release) ?: listOf(pick.release)
         var last: AndroidCoreException.Unavailable? = null
+        if (failedAtStart != null) {
+            state?.failed(failedAtStart.release, failedAtStart.reason)
+            last = AndroidCoreException.Unavailable(failedAtStart.reason, false)
+        }
+        val all = state?.candidates(pick.release) ?: listOf(pick.release)
+        // Behind a release that did not start, only what has not failed is left.
+        val candidates = if (failedAtStart == null) {
+            all
+        } else {
+            all.filter { it.infoHash != failedAtStart.release.infoHash && state?.tried?.containsKey(it.infoHash) != true }
+        }
         var lastStart: Long? = null
         for ((index, release) in candidates.withIndex()) {
             if (index > 0) {

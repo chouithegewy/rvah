@@ -154,6 +154,39 @@ class ReleaseChoiceTest {
         assertEquals(listOf<UInt?>(null), runtimes)
     }
 
+    @Test fun theTriesGoOnBehindAReleaseThatFailedWhileStarting() {
+        val state = state()
+        val (core, asked) = core { release -> if (release.name == "Film.1") throw unavailable("not cached") else playback }
+        // Film.2 was prepared and played, and then did not start: it is marked, and the next is tried.
+        assertSame(playback, prepare(core, state, 1))
+        asked.clear()
+        val again = prepareFirstPlayable(
+            core, pick(state, 1), state, "Film", {}, { true }, FakePacing(),
+            failedAtStart = StartFailure(release(2), "The stream stopped"),
+        )
+        assertSame(playback, again)
+        // Neither the one chosen, which had failed, nor the one that did not start is asked for again.
+        assertEquals(listOf("Film.3"), asked)
+        assertEquals("The stream stopped", state.tried[release(2).infoHash])
+        assertEquals("Film.3", state.playing?.name)
+    }
+
+    @Test fun whenNothingIsLeftBehindAReleaseThatFailedWhileStartingItsReasonIsThrown() {
+        // Played without a list behind it: there is no next release.
+        val (core, asked) = core { playback }
+        val only = ReleasePick("rd", release(1), state().target)
+        try {
+            prepareFirstPlayable(
+                core, only, null, "Film", {}, { true }, FakePacing(),
+                failedAtStart = StartFailure(release(1), "No peers for this release"),
+            )
+            fail("expected the reason")
+        } catch (e: AndroidCoreException.Unavailable) {
+            assertEquals("No peers for this release", e.reason)
+        }
+        assertTrue(asked.isEmpty())
+    }
+
     @Test fun whenNoneOfTheTriesPlaysTheLastFailureIsThrown() {
         val state = state()
         val (core, asked) = core { release -> throw unavailable("${release.name} not cached") }

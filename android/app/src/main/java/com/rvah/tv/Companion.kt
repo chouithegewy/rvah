@@ -244,14 +244,7 @@ internal fun awaitCompanionStream(
                 progress(companionProgress(status))
                 if (status.state == "dead") {
                     stop()
-                    throw CompanionFailed(
-                        when (status.deadReason) {
-                            "no_peers" -> "No peers for this release"
-                            "no_metadata" -> "The release's file list could not be fetched"
-                            "no_video" -> "This release has no video file"
-                            else -> "The stream stopped"
-                        },
-                    )
+                    throw CompanionFailed(deadSentence(status.deadReason))
                 }
                 if (status.fileBytes != null) return status
             }
@@ -268,6 +261,78 @@ internal fun awaitCompanionStream(
         pacing.pause(everyMs)
     }
 }
+
+/** The sentence for a stream that died for [reason]. */
+internal fun deadSentence(reason: String?): String = when (reason) {
+    "no_peers" -> "No peers for this release"
+    "no_metadata" -> "The release's file list could not be fetched"
+    "no_video" -> "This release has no video file"
+    else -> "The stream stopped"
+}
+
+/** What one look at a start says, between the player opening the stream and its first picture. */
+internal sealed interface StartVerdict {
+    /** The first picture is there. */
+    data object Playing : StartVerdict
+
+    /** Not yet; [line] is the companion's, null when it did not answer this once. */
+    data class Waiting(val line: String?) : StartVerdict
+
+    /** This release will not start: it is marked, and the next one tried. */
+    data class Failed(val reason: String) : StartVerdict
+
+    /** The companion cannot stream now: no other release would do better. */
+    data class Down(val reason: String) : StartVerdict
+}
+
+/**
+ * Judge a start from the companion's [answer] to `status`, whether the
+ * player shows a picture ([playing]) or gave up ([playerFailed]), and the
+ * time since the try began. The wait [awaitCompanionStream] began goes on
+ * here: it ended when the file was known, and most of a start comes after
+ * that.
+ */
+internal fun startVerdict(
+    answer: CompanionAnswer,
+    playing: Boolean,
+    playerFailed: Boolean,
+    elapsedMs: Long,
+    limitMs: Long = COMPANION_START_LIMIT_MS,
+): StartVerdict {
+    if (playing) return StartVerdict.Playing
+    val late = elapsedMs >= limitMs
+    return when (answer) {
+        is CompanionAnswer.Missing -> StartVerdict.Down(COMPANION_NOT_INSTALLED)
+        is CompanionAnswer.Failed -> when {
+            playerFailed -> StartVerdict.Failed("The stream could not be read")
+            late -> StartVerdict.Down(COMPANION_SILENT)
+            else -> StartVerdict.Waiting(null)
+        }
+        is CompanionAnswer.Json -> {
+            val status = CompanionStatus.parse(answer.json)
+            when {
+                status == null -> StartVerdict.Failed("The stream stopped")
+                status.state == "dead" -> StartVerdict.Failed(deadSentence(status.deadReason))
+                playerFailed -> StartVerdict.Failed("The stream could not be read")
+                late && status.stage == "tor" -> StartVerdict.Down("Tor did not connect within a minute")
+                late -> StartVerdict.Failed("This release did not start within a minute")
+                else -> StartVerdict.Waiting(companionProgress(status))
+            }
+        }
+    }
+}
+
+/** A stream lost again this soon after it was prepared again is not prepared a third time. */
+internal const val PREPARE_AGAIN_SPACING_MS = 60_000L
+
+/**
+ * Whether a stream the companion gave up during playback (it stops what
+ * nobody read for ten minutes: a long pause) may be prepared again now, to
+ * go on from where the film was. Not when it was only just prepared again:
+ * then something else is wrong, and the player's error is shown.
+ */
+internal fun mayPrepareAgain(lastAgainAtMs: Long?, nowMs: Long): Boolean =
+    lastAgainAtMs == null || nowMs - lastAgainAtMs >= PREPARE_AGAIN_SPACING_MS
 
 /**
  * Stop every stream the companion runs, except those in [keep] that are

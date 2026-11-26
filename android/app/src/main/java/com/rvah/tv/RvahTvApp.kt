@@ -38,6 +38,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -52,6 +53,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -67,6 +69,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -507,14 +510,21 @@ private fun AppNavigation(
         is Screen.Player -> PlayerScreen(
             owner = owner,
             target = current,
-            prepare = { progress, wanted ->
+            prepare = { progress, wanted, failedAtStart ->
                 val pick = current.release
                 val held = { owner.companionStream }
                 if (pick == null) {
+                    // A title has no next release: a start that failed is its end.
+                    failedAtStart?.let { throw CompanionFailed(it) }
                     prepareTitle(core, current.addonId, current.itemId, current.title, progress, wanted, companion = companion, held = held)
                 } else {
                     // A release that cannot play hands over to the next one listed.
-                    prepareFirstPlayable(core, pick, sources, current.title, progress, wanted, companion = companion, held = held)
+                    prepareFirstPlayable(
+                        core, pick, sources, current.title, progress, wanted,
+                        companion = companion,
+                        held = held,
+                        failedAtStart = failedAtStart?.let { StartFailure(sources?.playing ?: pick.release, it) },
+                    )
                 }
             },
             companion = companion,
@@ -838,9 +848,11 @@ private fun PlayerScreen(
     target: Screen.Player,
     /**
      * Resolve what to play (on an IO thread), saying what it is doing
-     * meanwhile; `wanted` turns false once the player is left.
+     * meanwhile; `wanted` turns false once the player is left. Called again
+     * with `failedAtStart`, the reason, when what it prepared was played
+     * and did not start: it then prepares what is next.
      */
-    prepare: (progress: (String) -> Unit, wanted: () -> Boolean) -> NativePreparedPlayback,
+    prepare: (progress: (String) -> Unit, wanted: () -> Boolean, failedAtStart: String?) -> NativePreparedPlayback,
     /** When set, a failure to prepare goes here instead of the player's status. */
     onPrepareFailed: ((String) -> Unit)?,
     /** Finds subtitles online for what plays, when an add-on can. */
@@ -860,47 +872,97 @@ private fun PlayerScreen(
     // A companion stream is opened as soon as its file is known, and the
     // player then waits for its first seconds: the companion says how far
     // that is, until the first picture.
-    var stream by remember(target) { mutableStateOf<String?>(null) }
     var starting by remember(target) { mutableStateOf<String?>(null) }
-    stream?.let { id ->
-        LaunchedEffect(id) {
-            while (!owner.ui.isPlaying && owner.ui.failure == null) {
-                val line = onIo {
-                    (companion.call("status", id) as? CompanionAnswer.Json)
-                        ?.let { CompanionStatus.parse(it.json) }
-                        ?.let(::companionProgress)
-                }.getOrNull()
-                if (line != null && line != starting) said("stream \"$line\"")
-                starting = line
-                delay(COMPANION_POLL_MS)
-            }
-            starting = null
-        }
-    }
     // A web source plays in the web player, not Media3.
     var web by remember(target) { mutableStateOf<NativePreparedPlayback?>(null) }
     LaunchedEffect(target) {
         val job = coroutineContext.job
-        onIoOwned(abandon) {
-            prepare({ if (it != resolving) said("waiting \"$it\""); resolving = it }, { job.isActive })
-        }.onSuccess {
+        // Why the last try ended, when its release was played and did not start.
+        var failedAtStart: String? = null
+        // Where the film goes on, when its stream was given up and is prepared again.
+        var resumeAtMs: Long? = null
+        var lastAgainAtMs: Long? = null
+        var began = target.requestedAtMs
+        while (true) {
+            val reason = failedAtStart
+            val prepared = onIoOwned(abandon) {
+                prepare({ if (it != resolving) said("waiting \"$it\""); resolving = it }, { job.isActive }, reason)
+            }.getOrElse { error ->
+                val message = error.userMessage()
+                said("failed \"$message\"")
+                if (onPrepareFailed != null) onPrepareFailed(message) else owner.fail(message)
+                return@LaunchedEffect
+            }
+            failedAtStart = null
             started = true
             said("prepared")
-            if (it.isWeb) {
-                web = it
-            } else {
-                stream = it.companionStream
-                owner.play(
-                    it.toSpec(),
-                    scrobble = target.release?.target?.scrobble,
-                    online = online,
-                    requestedAtMs = target.requestedAtMs,
-                )
+            if (prepared.isWeb) {
+                web = prepared
+                return@LaunchedEffect
             }
-        }.onFailure { error ->
-            val message = error.userMessage()
-            said("failed \"$message\"")
-            if (onPrepareFailed != null) onPrepareFailed(message) else owner.fail(message)
+            val spec = prepared.toSpec().let { spec -> resumeAtMs?.let { spec.copy(resumePositionMs = it) } ?: spec }
+            owner.play(
+                spec,
+                scrobble = target.release?.target?.scrobble,
+                online = online,
+                requestedAtMs = target.requestedAtMs,
+            )
+            // Anything but a companion stream is the player's from here on.
+            val stream = prepared.companionStream ?: return@LaunchedEffect
+            // To the first picture: part of the try, as the wait for the file was.
+            var verdict: StartVerdict
+            while (true) {
+                val answer = onIo { companion.call("status", stream) }
+                    .getOrElse { CompanionAnswer.Failed(it.javaClass.simpleName) }
+                verdict = startVerdict(
+                    answer,
+                    playing = owner.ui.isPlaying,
+                    playerFailed = owner.ui.failure != null,
+                    elapsedMs = SystemClock.elapsedRealtime() - began,
+                )
+                val waiting = verdict as? StartVerdict.Waiting ?: break
+                waiting.line?.let {
+                    if (it != starting) said("stream \"$it\"")
+                    starting = it
+                }
+                delay(COMPANION_POLL_MS)
+            }
+            starting = null
+            when (val end = verdict) {
+                is StartVerdict.Failed -> {
+                    // The release is marked and the next one tried, as if it had failed before the player opened it.
+                    said("start failed \"${end.reason}\"")
+                    owner.stop()
+                    started = false
+                    resolving = "That release did not start; trying another…"
+                    failedAtStart = end.reason
+                    began = SystemClock.elapsedRealtime()
+                    continue
+                }
+                is StartVerdict.Down -> {
+                    said("failed \"${end.reason}\"")
+                    owner.stop()
+                    if (onPrepareFailed != null) onPrepareFailed(end.reason) else owner.fail(end.reason)
+                    return@LaunchedEffect
+                }
+                else -> Unit
+            }
+            // Playing. The companion stops a stream nobody has read for ten
+            // minutes, which a long pause is. When the player then fails and
+            // the stream is gone, it is prepared again and the film goes on
+            // from where it was; any other failure is the player's to show.
+            snapshotFlow { owner.ui.failure }.first { it != null }
+            val position = owner.player.currentPosition
+            val gone = onIo { !companionStreamLives(companion, stream) }.getOrDefault(false)
+            val now = SystemClock.elapsedRealtime()
+            if (!gone || !mayPrepareAgain(lastAgainAtMs, now)) return@LaunchedEffect
+            said("stream gone; preparing it again at $position ms")
+            lastAgainAtMs = now
+            resumeAtMs = position
+            owner.stop()
+            started = false
+            resolving = "The stream was stopped; starting it again…"
+            began = now
         }
     }
     web?.let { page ->
@@ -918,6 +980,15 @@ private fun PlayerScreen(
     var touched by remember(target) { mutableStateOf(0) }
     var menu by remember(target) { mutableStateOf<TrackMenu?>(null) }
     val autoHide = controlsAutoHide(started, ui.isPlaying, ui.failure != null) && menu == null
+    // A failure is said even when the controls had gone: not a black screen.
+    LaunchedEffect(ui.failure) { if (ui.failure != null) controls = true }
+    // No screensaver over a start or a film.
+    val view = LocalView.current
+    val awake = keepsScreenOn(started, ui.isPlaying, ui.failure != null)
+    DisposableEffect(view, awake) {
+        view.keepScreenOn = awake
+        onDispose { view.keepScreenOn = false }
+    }
     LaunchedEffect(controls, touched, autoHide) {
         if (controls && autoHide) {
             delay(CONTROLS_HIDE_AFTER_MS)
