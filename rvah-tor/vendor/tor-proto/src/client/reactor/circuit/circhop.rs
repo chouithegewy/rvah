@@ -93,11 +93,18 @@ impl CircHopList {
         &self,
         exclude: Option<HopNum>,
     ) -> impl Stream<Item = CircuitCmd> + use<> {
-        self.hops
+        let mut ready: SmallVec<[_; 3]> = self
+            .hops
             .iter()
             .enumerate()
             .filter_map(|(i, hop)| {
                 let hop_num = HopNum::from(i as u8);
+
+                // A hop with no open streams has nothing to send, and its poll
+                // would register no waker: streams are added by this reactor.
+                if hop.stream_map().lock().expect("lock poisoned").n_open_streams() == 0 {
+                    return None;
+                }
 
                 if exclude == Some(hop_num) {
                     // We must skip polling this hop
@@ -165,7 +172,17 @@ impl CircHopList {
                     Poll::Ready(CircuitCmd::Send(cell))
                 }))
             })
-            .collect::<FuturesUnordered<_>>()
+            .collect();
+
+        // Usually one hop has streams (the last): poll it alone, with nothing
+        // allocated. Several are raced in a `FuturesUnordered`, as before.
+        if ready.len() <= 1 {
+            futures::future::Either::Left(
+                futures::StreamExt::then(futures::stream::iter(ready.pop()), |fut| fut),
+            )
+        } else {
+            futures::future::Either::Right(ready.into_iter().collect::<FuturesUnordered<_>>())
+        }
     }
 
     /// Remove all halfstreams that are expired at the time `now` gives.

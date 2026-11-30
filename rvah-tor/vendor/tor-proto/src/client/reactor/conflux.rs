@@ -940,8 +940,10 @@ impl ConfluxSet {
         // will be executed first, followed by the events issued by the next circuit,
         // and so on.
         //
-        let mut poll_all =
-            PollAll::<INLINE_LEGS, SmallVec<[CircuitEvent; NUM_CIRC_FUTURES]>>::new();
+        // The legs' futures are all of one type, so they are kept here unboxed.
+        // With one leg (the usual case) its future is awaited directly; only a
+        // set of several legs goes through a boxing `PollAll`.
+        let mut leg_futures: SmallVec<[_; INLINE_LEGS]> = SmallVec::new();
 
         for leg in &mut self.legs {
             let unique_id = leg.unique_id();
@@ -964,8 +966,6 @@ impl ConfluxSet {
             // implementation currently uses Circuit Build Timeout).
             let conflux_hs_timeout = leg.conflux_hs_timeout();
 
-            let mut poll_all_circ = PollAll::<NUM_CIRC_FUTURES, CircuitEvent>::new();
-
             let input = leg.input.next().map(move |res| match res {
                 Some(msg) => match msg.try_into() {
                     Ok(cell) => CircuitEvent::HandleCell {
@@ -987,8 +987,6 @@ impl ConfluxSet {
                     reason: Box::new(RemoveLegReason::ChannelClosed),
                 },
             });
-            poll_all_circ.push(input);
-
             // This future resolves when the chan_sender sink (i.e. the outgoing TCP connection)
             // becomes ready. We need it inside the next_ready_stream future below,
             // to prevent reading from the application streams before we are ready to send.
@@ -1033,10 +1031,10 @@ impl ConfluxSet {
                 }
             };
 
-            poll_all_circ.push(next_ready_stream.map(move |cmd| CircuitEvent::RunCmd {
+            let next_ready_stream = next_ready_stream.map(move |cmd| CircuitEvent::RunCmd {
                 leg: unique_id,
                 cmd,
-            }));
+            });
 
             let mut next_padding_event_fut = leg.padding_event_stream.next();
 
@@ -1050,8 +1048,30 @@ impl ConfluxSet {
             // If there's a padding event, we need to handle it immediately,
             // because it might tell us to start blocking the chan_sender sink,
             // which, in turn, means we need to stop trying to read from the application streams.
-            poll_all.push(
+            leg_futures.push(
                 async move {
+                    // Drive `input` and `next_ready_stream` in lockstep, as a
+                    // `PollAll` of the two would (in that order), but without
+                    // boxing either: the stream future is pinned here, in this
+                    // future's own state.
+                    let mut input = input;
+                    let mut next_ready_stream = std::pin::pin!(next_ready_stream);
+                    let poll_all_circ = futures::future::poll_fn(|cx| {
+                        let mut ret = SmallVec::<[CircuitEvent; NUM_CIRC_FUTURES]>::new();
+                        if let std::task::Poll::Ready(ev) = input.poll_unpin(cx) {
+                            ret.push(ev);
+                        }
+                        if let std::task::Poll::Ready(ev) =
+                            std::future::Future::poll(next_ready_stream.as_mut(), cx)
+                        {
+                            ret.push(ev);
+                        }
+                        if ret.is_empty() {
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(ret)
+                        }
+                    });
                     let conflux_hs_timeout = if let Some(timeout) = conflux_hs_timeout {
                         // TODO: ask Diziet if we can have a sleep_until_instant() function
                         Box::pin(runtime.sleep_until_wallclock(timeout))
@@ -1086,6 +1106,16 @@ impl ConfluxSet {
                     }
                 }
             );
+        }
+
+        if leg_futures.len() == 1 {
+            let only = leg_futures.pop().expect("one leg");
+            return Ok(only.await.into_iter().collect());
+        }
+        let mut poll_all =
+            PollAll::<INLINE_LEGS, SmallVec<[CircuitEvent; NUM_CIRC_FUTURES]>>::new();
+        for fut in leg_futures {
+            poll_all.push(fut);
         }
 
         // Flatten the nested SmallVecs to simplify the calling code
