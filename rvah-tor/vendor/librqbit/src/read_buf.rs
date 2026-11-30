@@ -5,6 +5,7 @@ use crate::{
     peer_connection::with_timeout, type_aliases::BoxAsyncReadVectored,
     vectored_traits::AsyncReadVectoredExt,
 };
+#[cfg(feature = "miri")]
 use futures::TryFutureExt;
 use peer_binary_protocol::{Handshake, Message, MessageDeserializeError};
 use tokio::io::AsyncReadExt;
@@ -18,6 +19,16 @@ pub struct ReadBuf {
     buf: Box<[u8; BUFLEN]>,
     start: usize,
     len: usize,
+    /// One timer for reads that wait too long, armed once and pushed on only
+    /// when it fires after data arrived. Arming one per read cost a clock read
+    /// and a timer insertion for every chunk read, which over Tor is about
+    /// every cell, and a clock read is a system call on some devices. A read
+    /// that stalls so fails between one and two timeouts after the last data.
+    #[cfg(not(feature = "miri"))]
+    watchdog: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    /// Data arrived since the watchdog was last armed.
+    #[cfg(not(feature = "miri"))]
+    read_since_armed: bool,
 }
 
 /// Advance by N bytes. A macro so that existing field-level
@@ -44,7 +55,63 @@ impl ReadBuf {
             buf: Box::new([0u8; BUFLEN]),
             start: 0,
             len: 0,
+            #[cfg(not(feature = "miri"))]
+            watchdog: None,
+            #[cfg(not(feature = "miri"))]
+            read_since_armed: false,
         }
+    }
+
+    /// Reads what the connection has into the free part of the buffer,
+    /// failing if a whole `timeout` passes with no data (see `watchdog`).
+    #[cfg(not(feature = "miri"))]
+    async fn read_some(
+        &mut self,
+        conn: &mut BoxAsyncReadVectored,
+        timeout: Duration,
+    ) -> Result<usize> {
+        let mut watchdog = self
+            .watchdog
+            .take()
+            .unwrap_or_else(|| Box::pin(tokio::time::sleep(timeout)));
+        let mut read_since_armed = self.read_since_armed;
+        let result = {
+            let mut slices = self.unfilled_ioslices();
+            loop {
+                tokio::select! {
+                    biased;
+                    res = conn.read_vectored(&mut slices) => break res.map_err(Error::Write),
+                    () = watchdog.as_mut() => {
+                        if !read_since_armed {
+                            break Err(Error::Timeout("reading"));
+                        }
+                        read_since_armed = false;
+                        watchdog.as_mut().reset(tokio::time::Instant::now() + timeout);
+                    }
+                }
+            }
+        };
+        if result.is_ok() {
+            read_since_armed = true;
+        }
+        self.read_since_armed = read_since_armed;
+        self.watchdog = Some(watchdog);
+        result
+    }
+
+    #[cfg(feature = "miri")]
+    async fn read_some(
+        &mut self,
+        conn: &mut BoxAsyncReadVectored,
+        timeout: Duration,
+    ) -> Result<usize> {
+        with_timeout(
+            "reading",
+            timeout,
+            conn.read_vectored(&mut self.unfilled_ioslices())
+                .map_err(Error::Write),
+        )
+        .await
     }
 
     // Read the BT handshake.
@@ -192,13 +259,7 @@ impl ReadBuf {
                                 need_additional_bytes: need_additional_bytes as u16,
                             });
                         }
-                        let size = with_timeout(
-                            "reading",
-                            timeout,
-                            conn.read_vectored(&mut self.unfilled_ioslices())
-                                .map_err(Error::Write),
-                        )
-                        .await?;
+                        let size = self.read_some(conn, timeout).await?;
                         if size == 0 {
                             return Err(Error::PeerDisconnected);
                         }
@@ -400,6 +461,84 @@ mod tests {
         let h = read_handshake_written_as(chunks).await.unwrap();
         assert_eq!(h.info_hash.0, [0xaa; 20]);
         assert_eq!(h.peer_id.0, [0xbb; 20]);
+    }
+
+    /// Writes `chunks` over a local connection, waiting `gap` before each,
+    /// then holds the connection open; reads one message with `timeout`.
+    async fn read_message_written_slowly(
+        chunks: Vec<Vec<u8>>,
+        gap: Duration,
+        timeout: Duration,
+    ) -> (crate::Result<bool>, Duration) {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let writer = async move {
+            let mut w = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            w.set_nodelay(true).unwrap();
+            for c in chunks {
+                tokio::time::sleep(gap).await;
+                w.write_all(&c).await.unwrap();
+                w.flush().await.unwrap();
+            }
+            // Keep the connection open well past any timeout under test.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(w);
+        };
+        let reader = async move {
+            let r = listener.accept().await.unwrap().0.into_split().0;
+            let mut r: BoxAsyncReadVectored = Box::new(r);
+            let mut rb = ReadBuf::new();
+            let started = std::time::Instant::now();
+            let res = rb
+                .read_message(&mut r, timeout)
+                .await
+                .map(|m| matches!(m, Message::KeepAlive));
+            (res, started.elapsed())
+        };
+        tokio::select! {
+            out = reader => out,
+            () = writer => panic!("the writer finished first"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_stalls_fails_within_two_timeouts() {
+        setup_test_logging();
+        let timeout = Duration::from_millis(100);
+        let (res, elapsed) = read_message_written_slowly(vec![], Duration::ZERO, timeout).await;
+        assert!(matches!(res, Err(crate::Error::Timeout("reading"))), "{res:?}");
+        assert!(elapsed >= timeout && elapsed < timeout * 3, "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stall_after_some_data_fails_within_two_timeouts() {
+        setup_test_logging();
+        let timeout = Duration::from_millis(100);
+        // One byte of a keep-alive, then nothing.
+        let (res, elapsed) =
+            read_message_written_slowly(vec![vec![0]], Duration::ZERO, timeout).await;
+        assert!(matches!(res, Err(crate::Error::Timeout("reading"))), "{res:?}");
+        assert!(elapsed >= timeout && elapsed < timeout * 3, "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn data_that_keeps_coming_keeps_a_slow_read_alive() {
+        setup_test_logging();
+        let timeout = Duration::from_millis(100);
+        // A keep-alive, one byte every 60 ms: 240 ms in all, past two timeouts,
+        // with no gap as long as one.
+        let (res, elapsed) = read_message_written_slowly(
+            vec![vec![0], vec![0], vec![0], vec![0]],
+            Duration::from_millis(60),
+            timeout,
+        )
+        .await;
+        assert!(matches!(res, Ok(true)), "{res:?}");
+        assert!(elapsed >= timeout * 2, "{elapsed:?}");
     }
 
     #[tokio::test]
