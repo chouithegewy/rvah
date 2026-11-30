@@ -158,6 +158,28 @@ impl RealCoarseTimeProvider {
 
 impl CoarseTimeProvider for RealCoarseTimeProvider {
     fn now_coarse(&self) -> CoarseInstant {
+        // A 32-bit process on Android gets no vDSO clock on the kernels of the
+        // TVs this runs on, so every `CLOCK_MONOTONIC_COARSE` read is a full
+        // system call, and this runs for every queued cell. There, one thread
+        // keeps a coarse time current every `ANDROID_ARM_COARSE_PERIOD_MS`, and
+        // reads are a load. If that thread cannot be started, reads go to the
+        // clock as everywhere else.
+        #[cfg(all(target_os = "android", target_arch = "arm"))]
+        {
+            /// How often the coarse time is brought up to date.
+            const ANDROID_ARM_COARSE_PERIOD_MS: u64 = 20;
+            static UPDATER: std::sync::OnceLock<Option<coarsetime::Updater>> =
+                std::sync::OnceLock::new();
+            let updating = UPDATER.get_or_init(|| {
+                coarsetime::Instant::update();
+                coarsetime::Updater::new(ANDROID_ARM_COARSE_PERIOD_MS)
+                    .start()
+                    .ok()
+            });
+            if updating.is_some() {
+                return CoarseInstant(coarsetime::Instant::recent());
+            }
+        }
         CoarseInstant(coarsetime::Instant::now())
     }
 }
