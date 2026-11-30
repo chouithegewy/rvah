@@ -47,6 +47,10 @@ name = "aes"
 path = "src/lib.rs"
 
 [[test]]
+name = "arm32_hw"
+path = "tests/arm32_hw.rs"
+
+[[test]]
 name = "hazmat"
 path = "tests/hazmat.rs"
 
@@ -87,3 +91,7 @@ check-cfg = [
     'cfg(aes_backend, values("soft"))',
     'cfg(cpubits, values("16", "32", "64"))',
 ]
+
+[target.'cfg(target_arch = "arm")'.dependencies.libc]
+version = "0.2"
+default-features = false

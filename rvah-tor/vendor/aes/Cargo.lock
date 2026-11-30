@@ -10,6 +10,7 @@ dependencies = [
  "cpubits",
  "cpufeatures",
  "hex-literal",
+ "libc",
  "zeroize",
 ]
 

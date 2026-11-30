@@ -165,7 +165,61 @@ cfg_if! {
             }
         }
 
-    } else if #[cfg(all(target_arch = "aarch64", not(miri)))] {
+    } else if #[cfg(all(target_arch = "arm", not(miri)))] {
+        /// ARMv8 AES in 32-bit mode, as the kernel reports it (`HWCAP2_AES`).
+        mod features_aes {
+            use core::sync::atomic::{AtomicU8, Ordering};
+
+            /// `HWCAP2_AES` in `AT_HWCAP2`, for 32-bit ARM.
+            const HWCAP2_AES: libc::c_ulong = 1 << 0;
+
+            /// 0: not yet known; 1: absent; 2: present.
+            static STATE: AtomicU8 = AtomicU8::new(0);
+
+            #[inline]
+            pub(crate) fn get() -> bool {
+                match STATE.load(Ordering::Relaxed) {
+                    2 => true,
+                    1 => false,
+                    _ => {
+                        // SAFETY: `getauxval` has no preconditions.
+                        let caps = unsafe { libc::getauxval(libc::AT_HWCAP2) };
+                        let present = caps & HWCAP2_AES != 0;
+                        STATE.store(if present { 2 } else { 1 }, Ordering::Relaxed);
+                        present
+                    }
+                }
+            }
+
+            #[derive(Clone, Copy, Debug)]
+            pub(crate) struct InitToken(());
+
+            impl InitToken {
+                #[inline]
+                pub(crate) fn init() -> Self {
+                    InitToken(())
+                }
+
+                #[inline]
+                pub(crate) fn get(&self) -> bool {
+                    get()
+                }
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct Token {
+            aes: features_aes::InitToken,
+        }
+
+        impl Default for Token {
+            fn default() -> Self {
+                Token {
+                    aes: features_aes::InitToken::init(),
+                }
+            }
+        }
+    } else if #[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), not(miri)))] {
         cpufeatures::new!(features_aes, "aes");
 
         #[derive(Clone, Copy)]
@@ -202,7 +256,7 @@ pub fn hardware_accelerated() -> bool {
             false
         } else if #[cfg(any(target_arch = "x86_64", target_arch = "x86"))] {
             features_aes::get()
-        } else if #[cfg(all(target_arch = "aarch64", not(miri)))] {
+        } else if #[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), not(miri)))] {
             features_aes::get()
         } else {
             false
@@ -232,7 +286,7 @@ macro_rules! impl_key_init {
                             let inner = Inner { aes };
                             return Self { inner, token };
                         }
-                    } else if #[cfg(all(target_arch = "aarch64", not(miri)))] {
+                    } else if #[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), not(miri)))] {
                         if token.aes.get() {
                             // SAFETY: we confirmed that the required target features are available
                             let aes = unsafe { backends::aarch64_aes::$name::new(key) };
@@ -281,7 +335,7 @@ macro_rules! impl_encrypt {
                             unsafe { aes.encrypt(f) };
                             return;
                         }
-                    } else if #[cfg(all(target_arch = "aarch64", not(miri)))] {
+                    } else if #[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), not(miri)))] {
                         if self.token.aes.get() {
                             // SAFETY: we access correct union variant
                             let aes = unsafe { &self.inner.aes };
@@ -331,7 +385,7 @@ macro_rules! impl_decrypt {
                             unsafe { backend.decrypt(f) };
                             return;
                         }
-                    } else if #[cfg(all(target_arch = "aarch64", not(miri)))] {
+                    } else if #[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), not(miri)))] {
                         if self.token.aes.get() {
                             // SAFETY: we access correct union variant
                             let backend = unsafe { &self.inner.aes };
@@ -370,7 +424,7 @@ macro_rules! impl_from_enc {
                             let inner = Inner { aes };
                             return Self { inner, token };
                         }
-                    } else if #[cfg(all(target_arch = "aarch64", not(miri)))] {
+                    } else if #[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), not(miri)))] {
                         if token.aes.get() {
                             // SAFETY: we access correct union variant
                             let aes_enc = unsafe { &enc.inner.aes };
@@ -450,7 +504,7 @@ macro_rules! define_aes_impl {
                     not(aes_backend = "soft"),
                 ))]
                 pub(super) aes: backends::x86_aes::$name,
-                #[cfg(all(target_arch = "aarch64", not(miri), not(aes_backend = "soft")))]
+                #[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), not(miri), not(aes_backend = "soft")))]
                 pub(super) aes: backends::aarch64_aes::$name,
                 pub(super) soft: backends::soft::$name,
             }
@@ -462,7 +516,7 @@ macro_rules! define_aes_impl {
                     not(aes_backend = "soft"),
                 ))]
                 pub(super) aes: backends::x86_aes::$name_enc,
-                #[cfg(all(target_arch = "aarch64", not(miri), not(aes_backend = "soft")))]
+                #[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), not(miri), not(aes_backend = "soft")))]
                 pub(super) aes: backends::aarch64_aes::$name_enc,
                 pub(super) soft: backends::soft::$name,
             }
@@ -474,7 +528,7 @@ macro_rules! define_aes_impl {
                     not(aes_backend = "soft"),
                 ))]
                 pub(super) aes: backends::x86_aes::$name_dec,
-                #[cfg(all(target_arch = "aarch64", not(miri), not(aes_backend = "soft")))]
+                #[cfg(all(any(target_arch = "aarch64", target_arch = "arm"), not(miri), not(aes_backend = "soft")))]
                 pub(super) aes: backends::aarch64_aes::$name_dec,
                 pub(super) soft: backends::soft::$name,
             }
