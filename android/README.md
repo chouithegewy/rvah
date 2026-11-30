@@ -78,8 +78,13 @@ catalog.
 A web source (an add-on's page, opened in the web player) shows only its
 video, filling the screen with the sound on, in nested embed frames too. OK
 or Play/Pause pauses and resumes; Back leaves. A player that waits for a
-click on its own poster or play button is started for you. The page may come
-with a cookie from its add-on, set for that page's address before it loads.
+click on its own poster or play button is started for you. The rest of the
+page takes no space once the video shows, so a part wider than the screen
+(a live player's buffer bar) cannot move the video off it. A video that should
+play but has had nothing to play for 20 s (a live feed that stopped) reloads
+its page, at most three times in a row until it has played a minute again.
+The page may come with a cookie from its add-on, set for that page's address
+before it loads.
 Amazon's WebView (Fire OS) shows a page's video only in the page's own
 fullscreen mode: there the player sends itself F12 until the video is in it
 (web-player.js answers the key), and keeps nothing opaque behind the WebView.
@@ -266,7 +271,8 @@ need a physical Android TV smoke test.
 
 `node --test android/test/web-player.test.mjs` checks the web player's
 video-only presentation in Chrome (sound, nested cross-origin frames,
-replacement videos, players behind a poster) with local synthetic media; set
+replacement videos, players behind a poster, page parts wider than a TV's
+screen, frozen feeds) with local synthetic media; set
 `CHROME_BIN` if Chrome is not on `PATH` as `google-chrome`.
 
 Browse and search grids include a "More" tile while the add-on reports another
