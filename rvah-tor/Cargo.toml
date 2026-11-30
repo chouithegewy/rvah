@@ -10,6 +10,8 @@ members = [
     "vendor/librqbit-tracker-comms",
     "vendor/tor-proto",
     "vendor/tor-rtcompat",
+    "vendor/aes",
+    "vendor/polyval",
 ]
 # A bare `cargo test` runs the project's own crates only; the vendored crates
 # are members so that their tests can be run with `-p`. Their test-only and
@@ -29,3 +31,5 @@ librqbit = { path = "vendor/librqbit" }
 librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
 tor-proto = { path = "vendor/tor-proto" }
 tor-rtcompat = { path = "vendor/tor-rtcompat" }
+aes = { path = "vendor/aes" }
+polyval = { path = "vendor/polyval" }
