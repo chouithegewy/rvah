@@ -3,8 +3,13 @@
 [workspace]
 resolver = "3"
 members = ["core", "cli", "ffi", "vendor/librqbit", "vendor/librqbit-tracker-comms"]
-# A bare `cargo test` runs the project's own crates only; the vendored crates
-# are members so that their tests can be run with `-p`.
+# The vendored arti crates are patched in but are not members: as members, every
+# test-only and optional dependency of theirs (async-std among them) would enter
+# the lock file, though nothing here builds them. Their tests run from their own
+# directory, against their own published lock file (see vendor/UPSTREAM.md).
+exclude = ["vendor/tor-proto", "vendor/tor-rtcompat"]
+# A bare `cargo test` runs the project's own crates only; the vendored librqbit
+# crates are members so that their tests can be run with `-p`.
 default-members = ["core", "cli", "ffi"]
 
 [workspace.package]
@@ -17,3 +22,5 @@ license = "MIT OR Apache-2.0"
 [patch.crates-io]
 librqbit = { path = "vendor/librqbit" }
 librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
+tor-proto = { path = "vendor/tor-proto" }
+tor-rtcompat = { path = "vendor/tor-rtcompat" }
