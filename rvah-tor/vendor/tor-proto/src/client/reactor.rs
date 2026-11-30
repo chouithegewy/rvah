@@ -340,7 +340,10 @@ enum CircuitEvent {
         cmd: CircuitCmd,
     },
     /// Handle a control message
-    HandleControl(CtrlMsg),
+    ///
+    /// Boxed: a control message is rare and large, and every event is the
+    /// size of the largest variant, moved by value on every reactor turn.
+    HandleControl(Box<CtrlMsg>),
     /// Handle an input message.
     HandleCell {
         /// The unique identifier of the circuit leg the message was received on.
@@ -369,7 +372,10 @@ enum CircuitEvent {
         /// The [`RemoveLegReason`] is mapped by the reactor to a
         /// [`ConfluxHandshakeError`] that is sent to the initiator of the
         /// handshake to indicate the reason the handshake failed.
-        reason: RemoveLegReason,
+        ///
+        /// Boxed, as is `HandleControl`: it can hold an error, and every
+        /// event is the size of its largest variant.
+        reason: Box<RemoveLegReason>,
     },
     /// Take some event (blocking or unblocking a circuit, or sending padding)
     /// based on the circuit padding backend code.
@@ -382,8 +388,9 @@ enum CircuitEvent {
     /// Protocol violation. This leads for now to the close of the circuit reactor. The
     /// error causing the violation is set in err.
     ProtoViolation {
-        /// The error that causes this protocol violation.
-        err: crate::Error,
+        /// The error that causes this protocol violation. Boxed, as is
+        /// `HandleControl`, to keep every event small.
+        err: Box<crate::Error>,
     },
 }
 
@@ -783,7 +790,7 @@ impl Reactor {
             // circuit is ready for sending.
             ret = self.control.next() => {
                 let msg = unwrap_or_shutdown!(self, ret, "control drop")?;
-                smallvec![CircuitEvent::HandleControl(msg)]
+                smallvec![CircuitEvent::HandleControl(Box::new(msg))]
             },
             res = self.circuits.next_circ_event(&self.runtime).fuse() => res?,
         };
@@ -800,7 +807,7 @@ impl Reactor {
                     RunOnceCmdInner::from_circuit_cmd(leg, cmd),
                 )),
                 CircuitEvent::HandleControl(ctrl) => ControlHandler::new(self)
-                    .handle_msg(ctrl)?
+                    .handle_msg(*ctrl)?
                     .map(RunOnceCmd::Single),
                 CircuitEvent::HandleCell { leg, cell } => {
                     let circ = self
@@ -826,7 +833,7 @@ impl Reactor {
                     }
                 }
                 CircuitEvent::RemoveLeg { leg, reason } => {
-                    Some(RunOnceCmdInner::RemoveLeg { leg, reason }.into())
+                    Some(RunOnceCmdInner::RemoveLeg { leg, reason: *reason }.into())
                 }
                 CircuitEvent::PaddingAction { leg, padding_event } => {
                     cfg_if! {
@@ -840,7 +847,7 @@ impl Reactor {
                     }
                 }
                 CircuitEvent::ProtoViolation { err } => {
-                    return Err(err.into());
+                    return Err((*err).into());
                 }
             };
 
@@ -1579,3 +1586,5 @@ impl CellHandlers {
 mod test {
     // Tested in [`crate::client::circuit::test`].
 }
+
+

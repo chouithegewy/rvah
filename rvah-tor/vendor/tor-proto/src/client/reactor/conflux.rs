@@ -63,9 +63,17 @@ const MAX_CONFLUX_LEGS: usize = 16;
 /// Used for the SmallVec size estimate;
 const NUM_CIRC_FUTURES: usize = 2;
 
+/// How many legs' worth of events the batches in [`ConfluxSet::next_circ_event`]
+/// hold inline. Larger sets spill to the heap.
+///
+/// Kept small on purpose: the batches are moved by value several times on
+/// every reactor turn, and a SmallVec moves its whole inline buffer however
+/// few items it holds. Most tunnels have one or two legs.
+const INLINE_LEGS: usize = 2;
+
 /// The expected number of circuit events to be returned from
-/// [`ConfluxSet::next_circ_event`]
-const CIRC_EVENT_COUNT: usize = MAX_CONFLUX_LEGS * NUM_CIRC_FUTURES;
+/// [`ConfluxSet::next_circ_event`]: the inline capacity of its batch.
+const CIRC_EVENT_COUNT: usize = INLINE_LEGS * NUM_CIRC_FUTURES;
 
 /// A set with one or more circuits.
 ///
@@ -933,7 +941,7 @@ impl ConfluxSet {
         // and so on.
         //
         let mut poll_all =
-            PollAll::<MAX_CONFLUX_LEGS, SmallVec<[CircuitEvent; NUM_CIRC_FUTURES]>>::new();
+            PollAll::<INLINE_LEGS, SmallVec<[CircuitEvent; NUM_CIRC_FUTURES]>>::new();
 
         for leg in &mut self.legs {
             let unique_id = leg.unique_id();
@@ -972,11 +980,11 @@ impl ConfluxSet {
                     // that we decide to either keep this circuit close behavior or close the
                     // entire channel in this case. Resolution of the above ticket needs to fix
                     // this part.
-                    Err(e) => CircuitEvent::ProtoViolation { err: e },
+                    Err(e) => CircuitEvent::ProtoViolation { err: Box::new(e) },
                 },
                 None => CircuitEvent::RemoveLeg {
                     leg: unique_id,
-                    reason: RemoveLegReason::ChannelClosed,
+                    reason: Box::new(RemoveLegReason::ChannelClosed),
                 },
             });
             poll_all_circ.push(input);
@@ -1064,7 +1072,7 @@ impl ConfluxSet {
                             // and notify the handshake initiator.
                             smallvec![CircuitEvent::RemoveLeg {
                                 leg: unique_id,
-                                reason: RemoveLegReason::ConfluxHandshakeTimeout,
+                                reason: Box::new(RemoveLegReason::ConfluxHandshakeTimeout),
                             }]
                         }
                         padding_event = next_padding_event_fut => {
