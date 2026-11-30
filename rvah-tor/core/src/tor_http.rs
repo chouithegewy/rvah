@@ -246,12 +246,13 @@ fn tls_connector() -> TlsConnector {
     TlsConnector::from(config.clone())
 }
 
-/// The ring provider, the safe default protocol versions and the given roots.
+/// The aws-lc-rs provider (as for arti's TLS, see `Tor::create`), the safe
+/// default protocol versions and the given roots.
 fn tls_client_config(roots: RootCertStore) -> ClientConfig {
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("the ring provider supports the default TLS versions")
+        .expect("the aws-lc-rs provider supports the default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
     // This config is shared by every request in the process, whatever its
@@ -462,7 +463,7 @@ mod tests {
         let made = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
         let cert: CertificateDer<'static> = made.cert.der().clone();
         let key = PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
         let server = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

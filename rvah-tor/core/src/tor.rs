@@ -62,9 +62,12 @@ impl Tor {
 
     /// Creates the client without bootstrapping it.
     pub(crate) fn create(state_dir: &Path, cache_dir: &Path) -> anyhow::Result<Tor> {
-        // Both ring and aws-lc-rs are compiled in, so rustls has no default
-        // provider of its own. An error means one is already installed.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // arti's TLS takes rustls's process-wide provider, which nothing
+        // installs by itself. aws-lc-rs, as arti recommends: on the TVs
+        // (32-bit ARM) it uses the ARMv8 AES and PMULL instructions for the
+        // TLS to the guard, where ring's NEON code did AES in software. An
+        // error means a provider is already installed.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config =
             arti_client::config::TorClientConfigBuilder::from_directories(state_dir, cache_dir)
                 .build()
