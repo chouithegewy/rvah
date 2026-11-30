@@ -857,16 +857,21 @@ impl CircHopOutbound {
     ///
     // TODO: the above is a bit of a code smell -- we should try to avoid passing the msg
     // back and forth like this.
-    pub(crate) fn handle_msg<F>(
+    ///
+    /// `now` is asked for the time only when a message arrives on a stream we
+    /// have sent an END on, the one case that compares it: reading the clock is
+    /// a system call on some platforms, and this runs for every cell.
+    pub(crate) fn handle_msg<F, N>(
         &self,
         possible_proto_violation_err: F,
         cell_counts_toward_windows: bool,
         streamid: StreamId,
         msg: UnparsedRelayMsg,
-        now: Instant,
+        now: N,
     ) -> Result<Option<UnparsedRelayMsg>>
     where
         F: FnOnce(StreamId) -> Error,
+        N: Fn() -> Instant,
     {
         let mut hop_map = self.map.lock().expect("lock poisoned");
 
@@ -880,7 +885,7 @@ impl CircHopOutbound {
                     hop_map.ending_msg_received(streamid)?;
                 }
             }
-            Some(StreamEntMut::EndSent(EndSentStreamEnt { expiry, .. })) if now >= *expiry => {
+            Some(StreamEntMut::EndSent(EndSentStreamEnt { expiry, .. })) if now() >= *expiry => {
                 return Err(possible_proto_violation_err(streamid));
             }
             Some(StreamEntMut::EndSent(_))

@@ -168,13 +168,17 @@ impl CircHopList {
             .collect::<FuturesUnordered<_>>()
     }
 
-    /// Remove all halfstreams that are expired at `now`.
-    pub(super) fn remove_expired_halfstreams(&mut self, now: Instant) {
+    /// Remove all halfstreams that are expired at the time `now` gives.
+    ///
+    /// The clock is read only for a hop that has half-closed streams, and at
+    /// most once.
+    pub(super) fn remove_expired_halfstreams(&mut self, now: impl Fn() -> Instant) {
+        let mut when = None;
         for hop in self.hops.iter_mut() {
-            hop.stream_map()
-                .lock()
-                .expect("lock poisoned")
-                .remove_expired_halfstreams(now);
+            let mut map = hop.stream_map().lock().expect("lock poisoned");
+            if map.has_closed_streams() {
+                map.remove_expired_halfstreams(*when.get_or_insert_with(&now));
+            }
         }
     }
 
@@ -397,7 +401,7 @@ impl CircHop {
         cell_counts_toward_windows: bool,
         streamid: StreamId,
         msg: UnparsedRelayMsg,
-        now: Instant,
+        now: impl Fn() -> Instant,
     ) -> Result<Option<UnparsedRelayMsg>> {
         let possible_proto_violation_err = |streamid: StreamId| Error::UnknownStream {
             src: sv(hop_detail.clone()),

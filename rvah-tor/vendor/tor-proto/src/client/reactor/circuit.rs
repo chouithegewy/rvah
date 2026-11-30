@@ -719,8 +719,6 @@ impl Circuit {
         streamid: StreamId,
         msg: UnparsedRelayMsg,
     ) -> Result<Option<CircuitCmd>> {
-        let now = self.runtime.now();
-
         #[cfg(feature = "conflux")]
         if let Some(conflux) = self.conflux_handler.as_mut() {
             conflux.inc_last_seq_delivered(&msg);
@@ -729,7 +727,11 @@ impl Circuit {
         let path = self.mutable.path();
 
         let nonexistent_hop_err = || Error::CircProto("Cell from nonexistent hop!".into());
-        let hop = self.hop_mut(hopnum).ok_or_else(nonexistent_hop_err)?;
+        // The hop is borrowed through its field, so that the clock can be lent
+        // alongside it: it is read only if the message needs the time.
+        let runtime = &self.runtime;
+        let now = || runtime.now();
+        let hop = self.hops.get_mut(hopnum).ok_or_else(nonexistent_hop_err)?;
 
         let hop_detail = path
             .iter()
@@ -1426,8 +1428,8 @@ impl Circuit {
         Ok(())
     }
 
-    /// Remove all halfstreams that are expired at `now`.
-    pub(super) fn remove_expired_halfstreams(&mut self, now: Instant) {
+    /// Remove all halfstreams that are expired at the time `now` gives.
+    pub(super) fn remove_expired_halfstreams(&mut self, now: impl Fn() -> Instant) {
         self.hops.remove_expired_halfstreams(now);
     }
 

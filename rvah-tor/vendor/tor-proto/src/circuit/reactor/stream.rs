@@ -301,7 +301,9 @@ impl StreamReactor {
                 "Unexpected {cmd:?} message on unknown stream {streamid}"
             ))
         };
-        let now = self.time_provider.now();
+        // Read only if the message needs the time (see `handle_msg`).
+        let time_provider = &self.time_provider;
+        let now = || time_provider.now();
 
         // Check if any of our already-open streams want this message
         let res = self.hop.handle_msg(

@@ -538,6 +538,11 @@ impl StreamMap {
         Some(val)
     }
 
+    /// Whether any stream is half-closed (an END sent or received).
+    pub(super) fn has_closed_streams(&self) -> bool {
+        !self.closed_streams.is_empty()
+    }
+
     /// Remove all halfstreams that are expired at `now`.
     pub(super) fn remove_expired_halfstreams(&mut self, now: Instant) {
         self.closed_streams.retain(|_sid, entry| match entry {
