@@ -168,6 +168,7 @@ dependencies = [
  "cpubits",
  "cpufeatures",
  "hex-literal",
+ "libc",
  "proptest",
  "universal-hash",
  "zeroize",

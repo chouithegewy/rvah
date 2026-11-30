@@ -32,6 +32,9 @@ cpubits::cpubits! {
 
 mod mulx;
 
+#[cfg(all(target_arch = "arm", not(polyval_backend = "soft")))]
+mod arm32;
+
 use crate::{BLOCK_SIZE, Block};
 use core::{
     fmt::{self, Debug},
@@ -154,6 +157,11 @@ impl Mul for FieldElement {
     /// Perform carryless multiplication within POLYVAL's field modulo its polynomial.
     #[inline]
     fn mul(self, rhs: Self) -> Self {
+        #[cfg(all(target_arch = "arm", not(polyval_backend = "soft")))]
+        if arm32::pmull_available() {
+            // SAFETY: we have just checked that `vmull.p64` is present.
+            return unsafe { arm32::mul(self, rhs) };
+        }
         self.karatsuba_mul(rhs).mont_reduce()
     }
 }

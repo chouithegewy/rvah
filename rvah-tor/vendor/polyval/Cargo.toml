@@ -52,6 +52,10 @@ name = "polyval"
 path = "src/lib.rs"
 
 [[test]]
+name = "arm32_hw"
+path = "tests/arm32_hw.rs"
+
+[[test]]
 name = "long_input"
 path = "tests/long_input.rs"
 
@@ -131,3 +135,7 @@ check-cfg = [
     'cfg(cpubits, values("16", "32", "64"))',
     'cfg(polyval_backend, values("soft"))',
 ]
+
+[target.'cfg(target_arch = "arm")'.dependencies.libc]
+version = "0.2"
+default-features = false
