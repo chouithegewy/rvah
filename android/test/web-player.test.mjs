@@ -10,8 +10,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const script = await readFile(new URL('../app/src/main/assets/web-player.js', import.meta.url), 'utf8');
+// The frozen-video wait is shortened here, so its tests take seconds.
+const source = await readFile(new URL('../app/src/main/assets/web-player.js', import.meta.url), 'utf8');
+const script = source.replace('const FROZEN_RELOAD_MS = 20000;', 'const FROZEN_RELOAD_MS = 1500;');
 const pages = new Map();
+const loads = new Map();
 const servers = [];
 let chrome, profile, cdp, first, second;
 
@@ -23,6 +26,14 @@ wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
 wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28);
 wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36);
 wav.writeUInt32LE(wav.length - 44, 40);
+
+// The start of a half-minute 48 kHz stereo stream: two seconds of it.
+const stall = Buffer.alloc(44 + 192000 * 2);
+stall.write('RIFF', 0); stall.writeUInt32LE(36 + 192000 * 30, 4); stall.write('WAVEfmt ', 8);
+stall.writeUInt32LE(16, 16); stall.writeUInt16LE(1, 20); stall.writeUInt16LE(2, 22);
+stall.writeUInt32LE(48000, 24); stall.writeUInt32LE(192000, 28);
+stall.writeUInt16LE(4, 32); stall.writeUInt16LE(16, 34); stall.write('data', 36);
+stall.writeUInt32LE(192000 * 30, 40);
 
 class CDP {
   pending = new Map();
@@ -56,8 +67,8 @@ class CDP {
   }
 }
 
-async function until(check, message) {
-  const deadline = Date.now() + 8000;
+async function until(check, message, ms = 8000) {
+  const deadline = Date.now() + ms;
   let last;
   while (Date.now() < deadline) {
     try { const value = await check(); if (value) return value; } catch (error) { last = error; }
@@ -71,6 +82,14 @@ async function server() {
     if (request.url === '/sample.wav') {
       response.writeHead(200, { 'Content-Type': 'audio/wav' }); response.end(wav); return;
     }
+    if (request.url === '/stall.wav') {
+      // Two seconds of a half-minute stream, then nothing: a live feed
+      // that stops while the connection stays open.
+      response.writeHead(200, { 'Content-Type': 'audio/wav' });
+      response.write(stall);
+      return;
+    }
+    loads.set(request.url, (loads.get(request.url) || 0) + 1);
     const html = pages.get(request.url);
     response.writeHead(html ? 200 : 404, { 'Content-Type': 'text/html' }); response.end(html || 'Missing fixture');
   });
@@ -136,7 +155,7 @@ before(async () => {
 after(async () => {
   if (cdp) { await cdp.send('Browser.close').catch(() => {}); cdp.socket.close(); }
   if (chrome && chrome.exitCode === null) chrome.kill();
-  for (const s of servers) await new Promise(resolve => s.close(resolve));
+  for (const s of servers) { s.closeAllConnections(); await new Promise(resolve => s.close(resolve)); }
   if (profile) await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
@@ -240,6 +259,82 @@ test('OK starts a player waiting behind its hidden poster, then pauses it', asyn
     { starts: 1, shared: false, left: false });
   await tapCentre();
   assert.equal(await cdp.evaluate('game.paused'), true);
+});
+
+// A live player's buffer bar can grow to several times its track, inside
+// the page's hidden controls. On a TV's web view, anything laid out past the
+// screen's edge widens the page, and the video centred in a wider box leaves
+// the screen: a black picture while the stream plays.
+const overflowPage = `<!doctype html><title>overflow fixture</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <div class="player" style="position:relative;width:320px;height:180px">
+    <video id="game" autoplay loop src="/sample.wav"></video>
+    <div class="media-control"><div class="bar-background" style="position:relative;width:100%;height:4px">
+      <div class="bar-fill-1" style="position:absolute;left:0;width:800%;height:4px"></div>
+    </div></div>
+  </div>
+  <script>game.addEventListener('playing', () => { window.atFirstPlay ||= true; });</script>`;
+
+test('page parts wider than the screen do not push the video off it', async () => {
+  // A TV's web view at 960x540 CSS pixels lets the page grow to its content.
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 960, height: 540, deviceScaleFactor: 2, mobile: true });
+  try {
+    await navigate('/overflow', overflowPage);
+    await until(() => cdp.evaluate('window.atFirstPlay'), 'Video did not start');
+    await delay(300);
+    const result = await cdp.evaluate(`(() => { const r = game.getBoundingClientRect();
+      return {inner: innerWidth + 'x' + innerHeight, page: document.documentElement.scrollWidth,
+        video: r.x + ',' + r.y + ' ' + r.width + 'x' + r.height}; })()`);
+    assert.deepEqual(result, { inner: '960x540', page: 960, video: '0,0 960x540' });
+  } finally {
+    await cdp.send('Emulation.clearDeviceMetricsOverride');
+  }
+});
+
+// A live feed can stop while its player waits for it forever: the picture
+// freezes until the page is opened again. The web player does that itself.
+const frozenPage = `<!doctype html><title>frozen fixture</title>
+  <video id="game" src="/stall.wav"></video>
+  <script>game.addEventListener('playing', () => { window.atFirstPlay ||= true; }); game.play().catch(() => {});</script>`;
+
+test('the frozen-video wait is the one the tests shorten', () => {
+  assert.notEqual(script, source);
+});
+
+// Tests share one tab, and so one session's reload count.
+const freshReloads = () => cdp.evaluate(`sessionStorage.removeItem('rvah-reloads')`);
+
+test('a video whose feed stops reloads its page', async () => {
+  await navigate('/frozen', frozenPage);
+  await freshReloads();
+  await until(() => loads.get('/frozen') >= 2, 'Frozen video did not reload its page');
+});
+
+test('a frozen video reloads its page at most three times in a row', async () => {
+  await navigate('/frozen-cap', frozenPage);
+  await freshReloads();
+  await until(() => loads.get('/frozen-cap') === 4, 'Frozen video did not reload three times', 20000);
+  await delay(4000);
+  assert.equal(loads.get('/frozen-cap'), 4);
+});
+
+test('a video paused with OK is never reloaded, even with no data', async () => {
+  await navigate('/frozen-paused', frozenPage);
+  await freshReloads();
+  await until(() => cdp.evaluate('window.atFirstPlay'), 'Video did not start');
+  await tapCentre();
+  assert.equal(await cdp.evaluate('game.paused'), true);
+  await delay(4000);
+  assert.equal(loads.get('/frozen-paused'), 1);
+});
+
+test('steady playback earns the reloads back', async () => {
+  await navigate('/steady', videoPage);
+  await cdp.evaluate(`sessionStorage.setItem('rvah-reloads', '3')`);
+  await until(() => cdp.evaluate('window.atFirstPlay'), 'Video did not start');
+  await delay(5000);
+  await cdp.evaluate(`game.loop = false; game.src = '/stall.wav'; game.play().catch(() => {})`);
+  await until(() => loads.get('/steady') >= 2, 'Frozen video did not reload after steady playback');
 });
 
 // Amazon's WebView (Fire OS) shows a page's video only in the page's own
