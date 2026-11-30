@@ -22,18 +22,18 @@ vendored; every other arti crate is still taken from crates.io, and must stay
 at the same version (0.47) as these two. The licence texts are in arti's
 repository; the published crates do not include them.
 
-The two arti crates are not workspace members (`exclude` in `../Cargo.toml`):
-as members, their test-only and optional dependencies would enter the lock
-file. Their tests run from their own directory, against the lock file they
-were published with:
+Like librqbit, they are workspace members, so their tests run with `-p`:
 
 ```sh
-cargo test --lib --manifest-path vendor/tor-proto/Cargo.toml
-cargo test --lib --manifest-path vendor/tor-proto/Cargo.toml --features conflux,circ-padding,hs-common
+cargo test -p tor-proto --lib
+cargo test -p tor-proto --lib --features conflux,circ-padding,hs-common
+cargo test -p tor-rtcompat --lib
 ```
 
 (`conflux` without `hs-common` does not compile in arti 0.47.0: a closure's
-error type is inferred only from an `hs-common` arm.)
+error type is inferred only from an `hs-common` arm.) Their test-only and
+optional dependencies are in the lock file because they are members; nothing
+here builds them otherwise.
 
 ## Pristine at the first commit
 
