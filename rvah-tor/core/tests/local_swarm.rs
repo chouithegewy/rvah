@@ -35,13 +35,7 @@ async fn bare_hash_becomes_ready_from_a_local_seeder() {
     assert_eq!(st.tor_progress, 100);
     assert_eq!(st.cache_cap_bytes, 256 << 20);
     assert!(st.cache_bytes > 0);
-    let expected = rvah_tor::pool::default_pool(
-        std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4),
-    )
-    .start;
-    assert_eq!(st.tunnels, expected);
+    assert_eq!(st.tunnels, rvah_tor::pool::default_pool().start);
     assert_eq!((st.swaps, st.wasted_bytes), (0, 0));
     assert_eq!(st.dead_reason, None);
 

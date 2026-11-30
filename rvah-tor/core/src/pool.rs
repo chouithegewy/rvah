@@ -7,8 +7,11 @@ pub struct PoolConfig {
     pub min_active: u32,
     pub max: u32,
 }
-pub fn default_pool(cores: usize) -> PoolConfig {
-    let n = if cores <= 4 { 8 } else { 16 };
+/// 32 tunnels on every device. On a four-core TV (with the faster relay
+/// crypto), 32 delivered a fifth more than 8 and cost no more CPU per MiB:
+/// docs/measurements/2026-11-shield-circuits.md.
+pub fn default_pool() -> PoolConfig {
+    let n = 32;
     PoolConfig {
         start: n,
         min_active: 4,
@@ -390,13 +393,14 @@ mod tests {
         }
     }
     #[test]
-    fn opens_the_pool_and_uses_device_defaults() {
+    fn opens_the_pool_and_defaults_to_32_on_every_device() {
         let mut p = Pool::new(cfg(8, 8));
         assert_eq!(
             tick(&mut p, Instant::now(), 0, &[], 0., 0, false),
             vec![Action::Open(8)]
         );
-        assert_eq!((default_pool(4).start, default_pool(8).start), (8, 16));
+        let d = default_pool();
+        assert_eq!((d.start, d.min_active, d.max), (32, 4, 32));
     }
     #[test]
     fn startup_zeros_are_ejected_once_at_ready_or_fifteen_seconds() {

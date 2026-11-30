@@ -261,8 +261,8 @@ below are the owner's answer.
   Tor isolation group, so its own circuits and usually its own exit. Tunnels
   share one piece store and one window.
 - **A pool opens at once.** The pool size is a power of two: 8, 16, 32, and
-  so on *(setting; call: default 8 on devices with four cores or fewer, 16
-  elsewhere)*. Every tunnel in it asks the trackers and starts fetching the
+  so on *(setting; default 32 on every device, decided by the owner on
+  2026-11-30)*. Every tunnel in it asks the trackers and starts fetching the
   first pieces the player needs from the first second. There is no rating
   phase before playback: rating happens while they deliver.
 - **At least four tunnels work on the window at all times.** The pieces the
@@ -674,6 +674,10 @@ player's normal buffering state.
   replaces the anti-goal "many Tor clients or circuits used to multiply
   speed or to appear as many peers", which the owner first kept and then
   dropped the same day.
+- **32 tunnels by default on every device** (2026-11-30). On the Shield 32
+  pulled a fifth more than 8, with no more CPU per MiB. It had been a call
+  of this design: 8 on devices with four cores or fewer, 16 elsewhere. See
+  `rvah-tor/docs/measurements/2026-11-shield-circuits.md`.
 - The server does the pre-fetching (later project).
 
 ## Calls made in this design (open to change)
@@ -681,10 +685,9 @@ player's normal buffering state.
 - **The focus defaults:** the urgency steps, the duplicate limits, focus
   before doubling, and "keep playing and offer a smaller release" when the
   swarm itself is too slow.
-- **The pool defaults:** 8 tunnels on small devices and 16 elsewhere, at
-  least 4 kept, start-up ejection at first buffer or 15 s, the quarter-of-
-  the-median rule over 30 s, shrinking after a minute of full read-ahead,
-  doubling when behind.
+- **The pool defaults:** at least 4 tunnels kept, start-up ejection at
+  first buffer or 15 s, the quarter-of-the-median rule over 30 s,
+  shrinking after a minute of full read-ahead, doubling when behind.
 - **The window defaults:** 30 s read-ahead (at least 8 MiB), about 30 s kept
   behind, 10 s to become ready.
 - **One engine, several identities per torrent.** The test ran one torrent

@@ -281,6 +281,12 @@ Measured through Tor (see [high bitrate](measurements/2026-11-high-bitrate.md),
 - **Fire TV, command line** (`8356621`): two minutes of each film and of
   the larger at three times its bitrate, nine runs, none stalled; the
   stick kept 0.5, 1.3 and 2.3 to 2.7 of its four cores busy.
+- **Shield, top speed** (`49fd398`, 56 runs, see
+  [circuits and read-ahead](measurements/2026-11-shield-circuits.md)):
+  32 circuits pulled 6.4 MiB/s against 5.4 for 8, every paired block in
+  favour, at no more CPU per MiB; a 448 MiB read-ahead pulled 5.4 against
+  4.7 for 240 MiB. The relay crypto in hardware cut CPU per MiB by 62 %,
+  to about one of the four cores.
 
 Peer audit on the final build, on this desktop, with the smaller film
 (about 1.2 Mbit/s), 90 s played through the player model, the desktop's

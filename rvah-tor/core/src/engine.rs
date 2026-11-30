@@ -398,21 +398,9 @@ impl Engine {
             low_storage: std::sync::atomic::AtomicBool::new(false),
             applied: Mutex::new(None),
             folder: self.cache_dir.join(&id.0),
-            pool_start: {
-                let n = self.pool_start.load(Ordering::Relaxed);
-                if n == 0 {
-                    if std::thread::available_parallelism()
-                        .map(usize::from)
-                        .unwrap_or(4)
-                        <= 4
-                    {
-                        8
-                    } else {
-                        16
-                    }
-                } else {
-                    n
-                }
+            pool_start: match self.pool_start.load(Ordering::Relaxed) {
+                0 => crate::pool::default_pool().start,
+                n => n,
             },
             extra_peers: lock(&self.extra_peers).clone(),
             read_ahead_s: AtomicU32::new(0),
