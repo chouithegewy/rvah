@@ -48,6 +48,7 @@
     }
     surface = node;
     userPaused = false;
+    document.documentElement.setAttribute('data-rvah-shown', '');
     if (node instanceof HTMLVideoElement) setTimeout(() => start(node), START_AFTER_MS);
     node.setAttribute('data-rvah-surface', '');
     for (let parent = node.parentElement; parent; parent = parent.parentElement) {
@@ -103,6 +104,13 @@
       height: 100% !important; overflow: hidden !important; background: #000 !important;
       cursor: none !important; }
     html body, html body * { visibility: hidden !important; cursor: none !important; }
+    /* Hidden parts still take space, and on a TV's web view a page wider
+       than the screen grows to fit (a live player's buffer bar can be many
+       screens wide), moving the video off the screen. Once the video is
+       shown, the rest of the page takes none. Other videos keep their box,
+       so that a replacement stream can still be found. */
+    html[data-rvah-shown] body *:not([data-rvah-path]):not([data-rvah-surface]):not(video) {
+      display: none !important; }
     [data-rvah-path] { display: block !important; position: static !important;
       transform: none !important; filter: none !important; perspective: none !important;
       contain: none !important; overflow: visible !important; clip-path: none !important;
@@ -190,6 +198,49 @@
     if (surface instanceof HTMLVideoElement && surface.readyState < 2) return;
     surface.requestFullscreen().catch(() => {});
   }, true);
+
+  // A live feed can stop while the page's player waits for it forever: the
+  // picture freezes, not paused, until the page is opened again. A shown
+  // video that should be playing but has had nothing to play for this long
+  // reloads its own frame, at most MAX_RELOADS times in a row; a minute of
+  // steady playback earns them back. A video paused (with OK or by its page)
+  // is never frozen. Without session storage, nothing is reloaded.
+  const FROZEN_RELOAD_MS = 20000;
+  const STEADY_MS = 3 * FROZEN_RELOAD_MS;
+  const MAX_RELOADS = 3;
+  const RELOADS = 'rvah-reloads';
+  const WATCH_MS = 500;
+  let frozenFor = 0;
+  let steadyFor = 0;
+
+  function reloads() {
+    try { return Number(sessionStorage.getItem(RELOADS)) || 0; } catch (e) { return MAX_RELOADS; }
+  }
+  function setReloads(count) {
+    try {
+      if (count) sessionStorage.setItem(RELOADS, String(count));
+      else sessionStorage.removeItem(RELOADS);
+    } catch (e) { /* nothing to count with: no reloads */ }
+  }
+
+  setInterval(() => {
+    const video = surface instanceof HTMLVideoElement && surface.isConnected ? surface : null;
+    if (!video || video.paused || userPaused) { frozenFor = 0; steadyFor = 0; return; }
+    if (video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+      frozenFor = 0;
+      steadyFor += WATCH_MS;
+      if (steadyFor >= STEADY_MS && reloads()) setReloads(0);
+      return;
+    }
+    steadyFor = 0;
+    frozenFor += WATCH_MS;
+    if (frozenFor < FROZEN_RELOAD_MS) return;
+    frozenFor = 0;
+    const done = reloads();
+    if (done >= MAX_RELOADS) return;
+    setReloads(done + 1);
+    location.reload();
+  }, WATCH_MS);
 
   scan();
 })();
