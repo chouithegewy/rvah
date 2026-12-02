@@ -46,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -1522,13 +1523,29 @@ private fun DiagnosticsScreen(core: AndroidCore, onExit: () -> Unit) {
         when {
             loaded == null -> Body("Loading…")
             loaded.isEmpty() -> Body("No diagnostic events.")
+            // Each event takes focus: on a TV a list scrolls by moving the
+            // focus through it, and plain text gave the D-pad nothing to
+            // move to below Refresh.
             else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(loaded) { event ->
                     val source = event.addonId?.let { " · $it" }.orEmpty()
-                    Body(
-                        "${event.level}$source · ${event.code}: ${event.message}",
-                        if (event.level == "error") ErrorText else Secondary,
-                    )
+                    var focused by remember { mutableStateOf(false) }
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { focused = it.isFocused }
+                            .focusable()
+                            .background(
+                                if (focused) Color.White.copy(alpha = 0.12f) else Color.Transparent,
+                                RoundedCornerShape(6.dp),
+                            )
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Body(
+                            "${event.level}$source · ${event.code}: ${event.message}",
+                            if (event.level == "error") ErrorText else Secondary,
+                        )
+                    }
                 }
             }
         }
