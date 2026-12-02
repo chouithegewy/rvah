@@ -18,7 +18,6 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
@@ -106,17 +105,7 @@ class RvahPlayerOwner(
     }
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-        .setLoadControl(
-            DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    bufferPlan.minBufferMs,
-                    bufferPlan.maxBufferMs,
-                    bufferPlan.startMs,
-                    bufferPlan.restartMs,
-                )
-                .setTargetBufferBytes(bufferPlan.targetBytes)
-                .build(),
-        )
+        .setLoadControl(RvahLoadControl(bufferPlan) { active?.url })
         .build()
         .also {
             it.trackSelectionParameters = it.trackSelectionParameters.withLanguageDefaults()
@@ -124,6 +113,9 @@ class RvahPlayerOwner(
         }
     private val mediaSession = MediaSession.Builder(context, player).build()
     @Volatile private var active: PlaybackSpec? = null
+
+    /** The read-ahead budget of what plays, in bytes. */
+    val bufferBytes: Int get() = bufferPlan.bytesFor(active?.url)
     private var progressJob: Job? = null
     /** What scrobbling add-ons hear about, for a title they can name; else null. */
     private var scrobbleTarget: ScrobbleTarget? = null

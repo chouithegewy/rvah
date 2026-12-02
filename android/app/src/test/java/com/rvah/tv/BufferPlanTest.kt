@@ -43,8 +43,27 @@ class BufferPlanTest {
         }
     }
 
+    @Test fun aCompanionStreamGetsAQuarterOfTheBudget() {
+        // The companion keeps the read-ahead on disk, and is itself in memory.
+        assertEquals(64 * mib, bufferPlan(512 * mib, 2 * gib, lowRamDevice = false).companionBytes.toLong())
+        assertEquals(24 * mib, bufferPlan(192 * mib, 2 * gib, lowRamDevice = false).companionBytes.toLong())
+        // Never under the smallest budget there is.
+        assertEquals(16 * mib, bufferPlan(256 * mib, 1 * gib, lowRamDevice = true).companionBytes.toLong())
+        assertEquals(16 * mib, bufferPlan(48 * mib, 1 * gib, lowRamDevice = false).companionBytes.toLong())
+    }
+
+    @Test fun theBudgetGoesByWhereTheStreamComesFrom() {
+        val plan = bufferPlan(512 * mib, 2 * gib, lowRamDevice = false)
+        assertEquals(plan.companionBytes, plan.bytesFor("content://com.rvah.tor.stream/stream/0123456789abcdef"))
+        assertEquals(plan.targetBytes, plan.bytesFor("https://cdn.example/film.mkv"))
+        // Another app's provider is not the companion.
+        assertEquals(plan.targetBytes, plan.bytesFor("content://com.example.other/stream/0123456789abcdef"))
+        assertEquals(plan.targetBytes, plan.bytesFor(null))
+    }
+
     @Test fun debugLineShowsSecondsAheadAndBudget() {
         val plan = bufferPlan(512 * mib, 2 * gib, lowRamDevice = false)
-        assertEquals("Buffered 42 s ahead · budget 256 MiB", bufferLine(42_400, plan))
+        assertEquals("Buffered 42 s ahead · budget 256 MiB", bufferLine(42_400, plan.targetBytes))
+        assertEquals("Buffered 3 s ahead · budget 64 MiB", bufferLine(3_900, plan.companionBytes))
     }
 }

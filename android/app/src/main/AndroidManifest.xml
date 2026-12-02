@@ -20,7 +20,8 @@
     </queries>
 
     <!-- largeHeap: ExoPlayer's read-ahead lives on the Java heap; BufferPlan
-         takes half of it (at most 256 MiB) for high-bitrate streams. -->
+         takes half of it (at most 256 MiB) for high-bitrate streams, and a
+         quarter of that for a stream the companion app serves. -->
     <application
         android:allowBackup="false"
         android:largeHeap="true"

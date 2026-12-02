@@ -13,9 +13,19 @@ package com.rvah.tv
  * There is no back buffer: ExoPlayer counts it against the same byte budget,
  * so for a 4K remux ten seconds behind the playhead would take about half of
  * the read-ahead. Rewinding re-fetches instead, which costs about a second.
+ *
+ * A stream of the companion app's is the exception. The companion keeps the
+ * read-ahead itself, on disk, thirty seconds and more, and it runs on the
+ * same device: its memory and the video decoder's come on top of this app's.
+ * Such a stream gets [companionBytes], a quarter of the budget. On a 2 GB
+ * TV a 4K film read through the companion filled this app's heap, the
+ * device ran out of memory, and reading from the companion slowed to a
+ * crawl.
  */
 data class BufferPlan(
     val targetBytes: Int,
+    /** The byte budget for a stream read from the companion app. */
+    val companionBytes: Int,
     val minBufferMs: Int,
     val maxBufferMs: Int,
     /** Buffered media needed to start playing. */
@@ -34,6 +44,7 @@ fun bufferPlan(maxHeapBytes: Long, totalRamBytes: Long, lowRamDevice: Boolean): 
     }
     return BufferPlan(
         targetBytes = budget.toInt(),
+        companionBytes = (budget / 4).coerceIn(16 * MIB, 64 * MIB).toInt(),
         // Equal min and max: top up continuously rather than in bursts.
         minBufferMs = 120_000,
         maxBufferMs = 120_000,
@@ -44,6 +55,10 @@ fun bufferPlan(maxHeapBytes: Long, totalRamBytes: Long, lowRamDevice: Boolean): 
     )
 }
 
+/** The byte budget for the stream at [url]; null when nothing plays. */
+fun BufferPlan.bytesFor(url: String?): Int =
+    if (url != null && isCompanionStream(url)) companionBytes else targetBytes
+
 /** Debug builds show this on the player screen. */
-fun bufferLine(bufferedAheadMs: Long, plan: BufferPlan): String =
-    "Buffered ${bufferedAheadMs / 1000} s ahead · budget ${formatBytes(plan.targetBytes.toLong())}"
+fun bufferLine(bufferedAheadMs: Long, budgetBytes: Int): String =
+    "Buffered ${bufferedAheadMs / 1000} s ahead · budget ${formatBytes(budgetBytes.toLong())}"
