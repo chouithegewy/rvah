@@ -1690,7 +1690,15 @@ impl PeerHandler {
 
         // Drop ownership before retrying, and do not retain a tunnel slot during backoff.
         drop(lease);
-        let release = pe.value_mut().release.take();
+        // The mark counts only if the connection ended because we closed it.
+        // It is set when the address connects, before any handshake: a peer
+        // that then hangs up, or fails the handshake, has failed like any
+        // other and is not one known to answer.
+        let release = pe
+            .value_mut()
+            .release
+            .take()
+            .filter(|_| matches!(error, None | Some(Error::Disconnect)));
         if removed {
             pe.value_mut().set_state(PeerState::Queued, peers);
             drop(pe);

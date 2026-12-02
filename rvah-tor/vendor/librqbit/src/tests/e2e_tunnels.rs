@@ -265,6 +265,8 @@ async fn four_tunnels_download_announce_and_remove() -> anyhow::Result<()> {
 #[derive(Clone)]
 struct Routes {
     to: Arc<std::collections::HashMap<SocketAddr, SocketAddr>>,
+    /// Addresses that are connected only after a wait.
+    slow: Arc<std::collections::HashMap<SocketAddr, Duration>>,
     calls: Arc<Mutex<std::collections::HashMap<SocketAddr, usize>>>,
 }
 impl PeerConnector for Routes {
@@ -274,8 +276,12 @@ impl PeerConnector for Routes {
     ) -> futures::future::BoxFuture<'static, std::io::Result<BoxPeerStream>> {
         *self.calls.lock().unwrap().entry(addr).or_default() += 1;
         let seed = self.to.get(&addr).copied();
+        let wait = self.slow.get(&addr).copied();
         async move {
             let seed = seed.ok_or_else(|| std::io::Error::other("no such test peer"))?;
+            if let Some(wait) = wait {
+                tokio::time::sleep(wait).await;
+            }
             Ok(Box::new(tokio::net::TcpStream::connect(seed).await?) as BoxPeerStream)
         }
         .boxed()
@@ -292,9 +298,17 @@ fn idle_but_alive() -> crate::PeerConnectionOptions {
     }
 }
 
-/// Two seeds of one torrent, each behind its own address, and a client
-/// with one tunnel that holds one peer and tries many addresses at once:
-/// one seed's answer is turned away.
+/// What stands behind the second address.
+enum Second {
+    /// Another seed of the torrent.
+    Seed,
+    /// Something that accepts the connection, half a second after the seed
+    /// is connected, and hangs up without a handshake.
+    HangsUp,
+}
+
+/// Two addresses for one torrent, and a client with one tunnel that holds
+/// one peer and tries many addresses at once: one answer is turned away.
 struct TurnAway {
     client: Arc<Session>,
     seeds: Vec<Arc<Session>>,
@@ -302,9 +316,13 @@ struct TurnAway {
     routes: Routes,
     addrs: [SocketAddr; 2],
     _dirs: Vec<tempfile::TempDir>,
+    _hangs_up: Option<tokio::task::JoinHandle<()>>,
 }
 impl TurnAway {
     async fn start() -> anyhow::Result<TurnAway> {
+        TurnAway::start_with(Second::Seed).await
+    }
+    async fn start_with(second: Second) -> anyhow::Result<TurnAway> {
         let data: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
         let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir()).collect::<Result<_, _>>()?;
         for dir in &dirs[..2] {
@@ -322,7 +340,11 @@ impl TurnAway {
         )
         .await?;
         let mut seeds = Vec::new();
-        for dir in &dirs[..2] {
+        let seeding = match second {
+            Second::Seed => 2,
+            Second::HangsUp => 1,
+        };
+        for dir in &dirs[..seeding] {
             let seed = Session::new_with_opts(
                 dir.path().into(),
                 SessionOptions {
@@ -356,14 +378,26 @@ impl TurnAway {
             (Ipv4Addr::LOCALHOST, 1).into(),
             (Ipv4Addr::LOCALHOST, 2).into(),
         ];
+        let mut to: std::collections::HashMap<SocketAddr, SocketAddr> = addrs
+            .iter()
+            .zip(&seeds)
+            .map(|(a, s)| (*a, s.listen_addr().unwrap()))
+            .collect();
+        let mut slow = std::collections::HashMap::new();
+        let mut hangs_up = None;
+        if let Second::HangsUp = second {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            to.insert(addrs[1], listener.local_addr()?);
+            slow.insert(addrs[1], Duration::from_millis(500));
+            hangs_up = Some(tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    drop(stream);
+                }
+            }));
+        }
         let routes = Routes {
-            to: Arc::new(
-                addrs
-                    .iter()
-                    .zip(&seeds)
-                    .map(|(a, s)| (*a, s.listen_addr().unwrap()))
-                    .collect(),
-            ),
+            to: Arc::new(to),
+            slow: Arc::new(slow),
             calls: Default::default(),
         };
         let client = Session::new_with_opts(
@@ -413,6 +447,7 @@ impl TurnAway {
             routes,
             addrs,
             _dirs: dirs,
+            _hangs_up: hangs_up,
         })
     }
     fn live(&self) -> u32 {
@@ -480,6 +515,42 @@ async fn an_answer_is_not_redialled_while_no_place_is_free() -> anyhow::Result<(
     assert_eq!(t.handle.peer_policy_stats().answers_dialled_again, 0);
     let calls = t.routes.calls.lock().unwrap().clone();
     assert_eq!(calls.values().sum::<usize>(), 2, "each address dialled once: {calls:?}");
+    assert_eq!(t.live(), 1);
+    t.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_after_a_turn_away_is_still_an_error() -> anyhow::Result<()> {
+    // The second address connects while the tunnel is full, so it is turned
+    // away; then it hangs up before any handshake. That is a failure like
+    // any other: counted, and not an address known to answer.
+    let t = TurnAway::start_with(Second::HangsUp).await?;
+    assert!(
+        t.until(Duration::from_secs(10), |t| t.live() == 1
+            && t.handle.peer_policy_stats().answers_turned_away == 1)
+            .await,
+        "the seed live and the other answer turned away: {} live, {:?}",
+        t.live(),
+        t.handle.peer_policy_stats()
+    );
+    let live = t.handle.live().unwrap();
+    let hung_up = t.addrs[1];
+    assert!(
+        t.until(Duration::from_secs(5), |_| live.peer_errors(hung_up) == Some(1))
+            .await,
+        "the hang-up is counted as an error: {:?}",
+        live.peer_errors(hung_up)
+    );
+    // A place frees. Were the address known to answer, it would take it
+    // after the fixed wait.
+    t.handle.add_tunnel(TunnelSpec {
+        peer_id: librqbit_core::hash_id::Id20::new([b'B'; 20]),
+        connector: Arc::new(t.routes.clone()),
+        tracker_fetch: None,
+    })?;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(t.handle.peer_policy_stats().answers_dialled_again, 0);
     assert_eq!(t.live(), 1);
     t.stop().await;
     Ok(())
