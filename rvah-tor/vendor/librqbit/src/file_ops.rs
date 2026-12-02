@@ -262,6 +262,11 @@ impl<'a> FileOps<'a> {
 
     /// Reads a whole piece back from storage and checks it against the
     /// torrent's hash. The caller makes sure the piece is held and stays so.
+    /// The SHA-1 of each 16 KiB block of a piece as it is stored now.
+    pub fn block_digests(&self, piece_index: ValidPieceIndex) -> anyhow::Result<Vec<[u8; 20]>> {
+        Ok(crate::smart_ban::digests_of(&self.read_piece(piece_index)?))
+    }
+
     pub fn read_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<Vec<u8>> {
         let lengths = self.torrent.lengths();
         let mut piece = vec![0u8; lengths.piece_length(piece_index) as usize];

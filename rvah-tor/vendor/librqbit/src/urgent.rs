@@ -217,6 +217,14 @@ pub(crate) struct BlockKey {
     pub piece: u32,
     pub block: u32,
 }
+/// Who sent a block of a piece that failed its check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlockSender {
+    pub block: u32,
+    pub peer: PeerHandle,
+    /// The tunnel the block came through, where that is known.
+    pub tunnel: Option<TunnelId>,
+}
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Arrival {
     Keep(Vec<PeerHandle>),
@@ -258,6 +266,8 @@ struct Block {
     size: u32,
     have: bool,
     winner: Option<PeerHandle>,
+    /// The tunnel the winner's copy came through, where that is known.
+    winner_tunnel: Option<TunnelId>,
     attempts: HashMap<PeerHandle, Attempt>,
     raced: bool,
 }
@@ -427,6 +437,7 @@ impl Urgent {
                                 size,
                                 have: false,
                                 winner: None,
+                                winner_tunnel: None,
                                 attempts: HashMap::new(),
                                 raced: false,
                             })
@@ -1256,7 +1267,8 @@ impl Urgent {
                     && let Some(b) = block
                 {
                     if !b.have {
-                        return Arrival::Keep(self.won(peer, key, now));
+                        // Its request was retired, and its tunnel with it.
+                        return Arrival::Keep(self.won(peer, key, None, now));
                     }
                     another_won = true;
                 }
@@ -1287,11 +1299,17 @@ impl Urgent {
             let took = now.saturating_duration_since(attempt.since);
             self.speeds.entry(peer).or_default().answered_in(took);
         }
-        Arrival::Keep(self.won(peer, key, now))
+        Arrival::Keep(self.won(peer, key, Some(attempt.tunnel), now))
     }
     /// `peer`'s copy of the block is the one that is kept. Returns the
     /// peers whose requests for it are now to be cancelled.
-    fn won(&mut self, peer: PeerHandle, key: BlockKey, now: Instant) -> Vec<PeerHandle> {
+    fn won(
+        &mut self,
+        peer: PeerHandle,
+        key: BlockKey,
+        tunnel: Option<TunnelId>,
+        now: Instant,
+    ) -> Vec<PeerHandle> {
         let Some(b) = self
             .pieces
             .get_mut(&key.piece)
@@ -1302,6 +1320,7 @@ impl Urgent {
         b.attempts.remove(&peer);
         b.have = true;
         b.winner = Some(peer);
+        b.winner_tunnel = tunnel;
         let size = b.size;
         let mut cancel: Vec<_> = b.attempts.drain().map(|(peer, _)| peer).collect();
         cancel.sort();
@@ -1379,7 +1398,10 @@ impl Urgent {
         }
         self.first_open = 0;
     }
-    pub fn hash_failed(&mut self, id: u32) {
+    /// The piece failed its check: every block of it is wanted again.
+    /// Returns who sent each block of the failed copy, in block order.
+    pub fn hash_failed(&mut self, id: u32) -> Vec<BlockSender> {
+        let mut senders = Vec::new();
         if let Some(p) = self.pieces.get_mut(&id) {
             p.generation = p.generation.wrapping_add(1);
             p.used.clear();
@@ -1388,8 +1410,14 @@ impl Urgent {
             p.started = Some(now);
             p.first_free = 0;
             for (block, b) in p.blocks.iter_mut().enumerate() {
+                let tunnel = b.winner_tunnel.take();
                 if let Some(peer) = b.winner.take() {
                     p.bad.insert(peer);
+                    senders.push(BlockSender {
+                        block: u32::try_from(block).expect("piece block index fits the protocol"),
+                        peer,
+                        tunnel,
+                    });
                 }
                 for (peer, _) in b.attempts.drain() {
                     self.retired.insert(
@@ -1414,6 +1442,7 @@ impl Urgent {
             }
             self.first_open = 0;
         }
+        senders
     }
 }
 
@@ -1895,6 +1924,32 @@ mod tests {
         for inflight in 0..64 {
             assert!(ask(&mut u, 2, 1, inflight, t).is_some());
         }
+    }
+    #[test]
+    fn hash_failed_reports_each_blocks_sender_and_tunnel() {
+        let mut u = book(&[7], 1, Calm, 1, 2);
+        let t = Instant::now();
+        teach(&mut u, 1, 64 * MIB, t);
+        teach(&mut u, 2, 64 * MIB, t);
+        // Peer 1 on tunnel 1 and peer 2 on tunnel 2 each deliver one block.
+        let first = ask(&mut u, 1, 1, 0, t).unwrap();
+        let second = ask(&mut u, 2, 2, 0, t).unwrap();
+        assert_ne!(first.block, second.block);
+        assert!(matches!(u.arrive(peer(1), first, 16384, t), Arrival::Keep(_)));
+        assert!(matches!(u.arrive(peer(2), second, 16384, t), Arrival::Keep(_)));
+        let senders: Vec<_> = u
+            .hash_failed(7)
+            .into_iter()
+            .map(|s| (s.block, s.peer, s.tunnel))
+            .collect();
+        let mut want = vec![
+            (first.block, peer(1), Some(TunnelId(1))),
+            (second.block, peer(2), Some(TunnelId(2))),
+        ];
+        want.sort();
+        assert_eq!(senders, want);
+        // The copy is gone: nobody is reported for it twice.
+        assert!(u.hash_failed(7).is_empty());
     }
     #[test]
     fn the_earliest_piece_is_served_first() {

@@ -135,6 +135,7 @@ pub use urgent::{Urgency, UrgentConfig, UrgentStats};
 
 mod known_queue;
 mod peer_policy;
+mod smart_ban;
 mod trim;
 
 pub use peer_policy::PeerPolicyStats;
