@@ -259,7 +259,9 @@ with the costs above. Phase 1 below would ease its slow start.
 4. **A second strike is a ban.** A sender that has sent bad blocks through
    two circuits is banned:
    - disconnected;
-   - its IP never dialled again for this torrent while the process lives;
+   - its IP never dialled again for this torrent while it is in the
+     session (the engine adds the torrent anew for each stream, so a second
+     viewing starts clean);
    - counted.
 
    This holds even for the only holder of a piece: its copy of that piece
@@ -273,7 +275,10 @@ with the costs above. Phase 1 below would ease its slow start.
    - A remembered piece keeps its place until it passes, as long as it is
      still being fetched.
    - A ninth failed piece takes the place of the oldest that the player has
-     moved away from. With none such, it is fetched again without being
+     moved away from. With none such, it takes the place of the remembered
+     piece that is fetched last of all, if it comes before that one: the
+     piece the player waits for is the one that has to pass (after the
+     review of phase 3). Otherwise it is fetched again without being
      remembered, and nobody is named for it.
 
    (First designed as "the oldest piece dropped first". With more than
@@ -310,16 +315,21 @@ So a failed copy already says what it can:
    timeout (5 s). A big piece on slow circuits takes longer than that, and
    the sender of the bad blocks would then spoil the end of the copy. So
    every block of the piece that arrives from the others starts the wait
-   again; when they stop delivering, anyone may help after 5 s.
+   again; when they stop delivering, anyone may help after 5 s. A block
+   from one who was let in then does not start the wait again.
 4. **After four failed copies, one sender fetches the next alone.** Four
    are as many as are kept, and by then the comparison is not getting
    anywhere: with two senders only, nothing can settle which is right; and
    peers that agree on bad data clear each other.
    - The sender of most of the last copy is chosen, among those the
-     copies do not point at.
+     copies do not point at; where they point at every sender, among all.
+     It must still be connected and not banned, or the next in that order
+     is taken; with none left the piece is left to nobody.
    - Its copy passes, and the copies kept are compared with it; or it
      fails, and rule 1 names it.
-   - The others wait for as long as it delivers (rule 3).
+   - The others wait for as long as it delivers (rule 3). If it leaves or
+     is banned, the piece is anybody's at once.
+   - Every failed copy after the fourth is handled the same way.
 
 Nobody is struck by rules 2 to 4: comparing failed copies proves nothing,
 it only chooses who fetches the next one. Strikes still come only from a
@@ -483,6 +493,14 @@ Each phase gets a fresh review before merging, as before.
    - after a second failed copy the piece comes from the senders not
      doubted only, which can be the slower half;
    - after a fourth, it waits on one peer.
+5. **No limit on how long a piece is left to one peer** (from the review
+   of phase 3). It keeps the piece for as long as it delivers a block
+   every five seconds. A hostile peer in a swarm of two could hold the
+   piece the player waits for by trickling, and stopping short of the last
+   block. A limit would also cut off an honest slow peer; which is worse
+   is the owner's call. The reviewer's other idea: give a suspect peer
+   whole pieces of its own further on, so that the piece the player waits
+   for is never reserved (libtorrent's "parole", not checked).
 
 ## Decided by the owner
 
