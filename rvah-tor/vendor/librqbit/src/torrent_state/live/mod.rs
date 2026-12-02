@@ -1290,6 +1290,7 @@ impl TorrentStateLive {
                 );
                 self.shared.peer_policy.add_peers_banned();
                 self.known.remove_ip(peer.ip());
+                self.shared.urgent.lock().banned(peer);
             }
             // A peer struck through a tunnel went, or goes now, with that
             // tunnel. One that is banned, or whose tunnel is not known, is
@@ -2672,41 +2673,66 @@ impl PeerHandler {
                         .lock_write("mark_piece_broken")
                         .get_pieces_mut()?
                         .mark_piece_hash_failed(chunk_info.piece_index);
-                    let mut senders = state
-                        .shared
-                        .urgent
-                        .lock()
-                        .hash_failed(chunk_info.piece_index.get());
-                    if senders.is_empty() && urgent_receipt.is_none() {
-                        // Fetched whole, outside the schedule: every block
-                        // came from this peer.
-                        let tunnel = state.shared.tunnels.owner(addr);
-                        senders = (0..digests.len() as u32)
-                            .map(|block| crate::urgent::BlockSender {
-                                block,
-                                peer: addr,
-                                tunnel,
+                    // A piece fetched whole, outside the schedule, came from
+                    // this peer alone.
+                    let whole = urgent_receipt
+                        .is_none()
+                        .then(|| state.shared.tunnels.owner(addr));
+                    let advice = {
+                        // The schedule is held from the moment the piece is
+                        // wanted again until what its failed copies say is in
+                        // force: no peer that is to be passed over takes a
+                        // block of it in between.
+                        let mut urgent = state.shared.urgent.lock();
+                        let mut senders = urgent.hash_failed(chunk_info.piece_index.get());
+                        if let (true, Some(tunnel)) = (senders.is_empty(), whole) {
+                            senders = (0..digests.len() as u32)
+                                .map(|block| crate::urgent::BlockSender {
+                                    block,
+                                    peer: addr,
+                                    tunnel,
+                                })
+                                .collect();
+                        }
+                        let records = senders
+                            .into_iter()
+                            .filter_map(|sender| {
+                                let digest = *digests.get(sender.block as usize)?;
+                                Some(crate::smart_ban::Record {
+                                    block: sender.block,
+                                    digest,
+                                    peer: sender.peer,
+                                    tunnel: sender.tunnel,
+                                })
                             })
                             .collect();
-                    }
-                    let records = senders
-                        .into_iter()
-                        .filter_map(|sender| {
-                            let digest = *digests.get(sender.block as usize)?;
-                            Some(crate::smart_ban::Record {
-                                block: sender.block,
-                                digest,
-                                peer: sender.peer,
-                                tunnel: sender.tunnel,
-                            })
-                        })
-                        .collect();
-                    state.shared.suspects.lock().failed(index, records);
+                        let advice = state
+                            .shared
+                            .suspects
+                            .lock()
+                            .failed(index, records, |piece| urgent.contains(piece));
+                        // Where the failed copies point at some of the
+                        // piece's senders, only those are passed over for
+                        // the next one; where the piece has failed too
+                        // often, one sender fetches it alone.
+                        let now = std::time::Instant::now();
+                        if !advice.pass_over.is_empty() {
+                            urgent.doubt(index, &advice.pass_over, now);
+                        }
+                        if let Some(peer) = advice.alone {
+                            urgent.leave_to(index, peer, now);
+                        }
+                        advice
+                    };
                     state.new_pieces_notify.notify_waiters();
                     // The peer whose block completed the piece is not
                     // disconnected for it: with blocks from many peers it is
                     // mostly not the one that sent the bad block. The
                     // comparison, once the piece passes, names that one.
+                    // Only a copy that came whole from one sender names it
+                    // at once.
+                    drop(disk);
+                    state.blame(advice.proven.into_iter().collect());
                 }
             };
             Ok(())

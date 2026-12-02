@@ -277,6 +277,12 @@ struct Piece {
     used: HashSet<TunnelId>,
     assigned: HashMap<TunnelId, usize>,
     bad: HashSet<PeerHandle>,
+    /// The failed copies of the piece point at `bad` in particular, or the
+    /// piece is left to `only`: since when, or since the last block of it
+    /// that arrived from a peer not passed over.
+    pointed: Option<Instant>,
+    /// The one peer that fetches the piece while `pointed` holds.
+    only: Option<PeerHandle>,
     generation: u64,
     /// Every block before this one is held or has been asked for.
     first_free: usize,
@@ -446,6 +452,8 @@ impl Urgent {
                         used: HashSet::new(),
                         assigned: HashMap::new(),
                         bad: HashSet::new(),
+                        pointed: None,
+                        only: None,
                         generation: 0,
                         first_free: 0,
                     },
@@ -851,11 +859,32 @@ impl Urgent {
 
     /// A peer that sent a bad block of this piece is passed over for a while,
     /// as long as others can do the work.
-    fn avoids(&self, p: &Piece, peer: PeerHandle, available: usize, now: Instant) -> bool {
+    ///
+    /// After a failed check that is every sender of the failed copy, for
+    /// the block timeout: nothing says which of them it was, and they are
+    /// mostly not to blame. Once the failed copies point at some of them
+    /// (`doubt`), or the piece is left to one peer (`leave_to`), it lasts
+    /// for as long as the others keep delivering blocks of the piece: let
+    /// back in after the timeout, the sender of the bad blocks would spoil
+    /// the end of a copy that takes longer than that.
+    fn avoids(
+        p: &Piece,
+        peer: PeerHandle,
+        available: usize,
+        now: Instant,
+        timeout: Duration,
+    ) -> bool {
+        let within = |since: Option<Instant>| {
+            since.is_some_and(|s| now.saturating_duration_since(s) < timeout)
+        };
+        if within(p.pointed)
+            && let Some(only) = p.only
+        {
+            return peer != only;
+        }
         p.bad.contains(&peer)
             && available > p.bad.len()
-            && p.started
-                .is_some_and(|s| now.saturating_duration_since(s) < self.cfg.block_timeout)
+            && (within(p.pointed) || within(p.started))
     }
 
     /// What one request has come to: whether it is old (due), late,
@@ -1044,7 +1073,9 @@ impl Urgent {
                 if b.attempts.contains_key(&peer) {
                     continue;
                 }
-                if !*usable.get_or_insert_with(|| has(id) && !self.avoids(p, peer, available, now)) {
+                if !*usable.get_or_insert_with(|| {
+                    has(id) && !Self::avoids(p, peer, available, now, self.cfg.block_timeout)
+                }) {
                     break;
                 }
                 let same_tunnel = b.attempts.values().any(|a| a.tunnel == tunnel);
@@ -1174,11 +1205,10 @@ impl Urgent {
             if (near && !room.near) || !has(id) {
                 continue;
             }
-            let age = p.started.map(|s| now.saturating_duration_since(s));
-            if p.bad.contains(&peer) && available > p.bad.len() && age.is_some_and(|a| a < timeout)
-            {
+            if Self::avoids(p, peer, available, now, timeout) {
                 continue;
             }
+            let age = p.started.map(|s| now.saturating_duration_since(s));
             // Shared across tunnels: until enough of them have taken part, no
             // tunnel takes more than its share of a near piece. It moves on to
             // the next piece instead of waiting, and after a short wait for
@@ -1310,11 +1340,14 @@ impl Urgent {
         tunnel: Option<TunnelId>,
         now: Instant,
     ) -> Vec<PeerHandle> {
-        let Some(b) = self
-            .pieces
-            .get_mut(&key.piece)
-            .and_then(|p| p.blocks.get_mut(key.block as usize))
-        else {
+        let Some(p) = self.pieces.get_mut(&key.piece) else {
+            return Vec::new();
+        };
+        // The peers not passed over are delivering: the others keep waiting.
+        if p.pointed.is_some() {
+            p.pointed = Some(now);
+        }
+        let Some(b) = p.blocks.get_mut(key.block as usize) else {
             return Vec::new();
         };
         b.attempts.remove(&peer);
@@ -1398,6 +1431,34 @@ impl Urgent {
         }
         self.first_open = 0;
     }
+    /// The failed copies of the piece point at these of its senders, and
+    /// not at all of them: only they are passed over while it is fetched
+    /// again.
+    pub fn doubt(&mut self, id: u32, peers: &[PeerHandle], now: Instant) {
+        if let Some(p) = self.pieces.get_mut(&id) {
+            p.bad = peers.iter().copied().collect();
+            p.pointed = Some(now);
+            p.only = None;
+        }
+    }
+    /// The failed copies of the piece do not say whose blocks are bad: the
+    /// next copy is `peer`'s alone, so that it shows by itself. The others
+    /// wait for as long as it delivers.
+    pub fn leave_to(&mut self, id: u32, peer: PeerHandle, now: Instant) {
+        if let Some(p) = self.pieces.get_mut(&id) {
+            p.pointed = Some(now);
+            p.only = Some(peer);
+        }
+    }
+    /// `peer` is banned and will not be back: what was left to it is
+    /// anybody's at once.
+    pub fn banned(&mut self, peer: PeerHandle) {
+        for p in self.pieces.values_mut() {
+            if p.only == Some(peer) {
+                p.only = None;
+            }
+        }
+    }
     /// The piece failed its check: every block of it is wanted again.
     /// Returns who sent each block of the failed copy, in block order.
     pub fn hash_failed(&mut self, id: u32) -> Vec<BlockSender> {
@@ -1406,6 +1467,9 @@ impl Urgent {
             p.generation = p.generation.wrapping_add(1);
             p.used.clear();
             p.assigned.clear();
+            // What the copies before said is decided afresh for this one.
+            p.pointed = None;
+            p.only = None;
             let now = Instant::now();
             p.started = Some(now);
             p.first_free = 0;
@@ -1924,6 +1988,115 @@ mod tests {
         for inflight in 0..64 {
             assert!(ask(&mut u, 2, 1, inflight, t).is_some());
         }
+    }
+    #[test]
+    fn only_the_doubted_senders_of_a_failed_piece_are_passed_over() {
+        // Four peers on four tunnels (`ask` says four have live peers), and
+        // each delivers one block of the piece.
+        let mut u = book(&[7], 1, Calm, 1, 4);
+        let t = Instant::now();
+        for p in 1..=4u16 {
+            teach(&mut u, p, 64 * MIB, t);
+        }
+        for p in 1..=4u16 {
+            let b = ask(&mut u, p, u32::from(p), 0, t).unwrap();
+            assert!(matches!(u.arrive(peer(p), b, 16384, t), Arrival::Keep(_)));
+        }
+        // All four had a hand in the failed copy: passing all of them over
+        // would leave nobody. The copies point at peer 3.
+        u.hash_failed(7);
+        u.doubt(7, &[peer(3)], t);
+        assert!(ask(&mut u, 3, 3, 0, t).is_none(), "the doubted sender waits");
+        assert!(ask(&mut u, 1, 1, 0, t).is_some(), "the others fetch it again");
+        // Not for ever: once the block timeout (five seconds here) has
+        // passed, anyone may help.
+        assert!(ask(&mut u, 3, 3, 0, t + Duration::from_secs(6)).is_some());
+    }
+    #[test]
+    fn the_doubted_stay_passed_over_while_the_others_deliver() {
+        let mut u = book(&[7], 1, Calm, 1, 8);
+        let t = Instant::now();
+        for p in 1..=4u16 {
+            teach(&mut u, p, 64 * MIB, t);
+        }
+        for p in 1..=4u16 {
+            let b = ask(&mut u, p, u32::from(p), 0, t).unwrap();
+            assert!(matches!(u.arrive(peer(p), b, 16384, t), Arrival::Keep(_)));
+        }
+        u.hash_failed(7);
+        u.doubt(7, &[peer(3)], t);
+        // Peer 1 fetches the piece again, and a block of it arrives after
+        // four seconds: a big piece on slow tunnels.
+        let b = ask(&mut u, 1, 1, 0, t).unwrap();
+        let late = t + Duration::from_secs(4);
+        assert!(matches!(u.arrive(peer(1), b, 16384, late), Arrival::Keep(_)));
+        // Six seconds after the failure, past the block timeout of five,
+        // the others are still at it: the doubted sender keeps waiting, or
+        // it would spoil the end of the copy.
+        assert!(ask(&mut u, 3, 3, 0, t + Duration::from_secs(6)).is_none());
+        // Nothing more arrives: five seconds after the last block anyone
+        // may help.
+        assert!(ask(&mut u, 3, 3, 0, t + Duration::from_secs(10)).is_some());
+    }
+    #[test]
+    fn a_piece_left_to_one_peer_is_fetched_by_that_peer_alone() {
+        let mut u = book(&[7], 1, Calm, 1, 8);
+        let t = Instant::now();
+        for p in 1..=2u16 {
+            teach(&mut u, p, 64 * MIB, t);
+            let b = ask(&mut u, p, u32::from(p), 0, t).unwrap();
+            assert!(matches!(u.arrive(peer(p), b, 16384, t), Arrival::Keep(_)));
+        }
+        // Both had a hand in the failed copies and nothing tells them
+        // apart: the next copy is peer 2's alone.
+        u.hash_failed(7);
+        u.leave_to(7, peer(2), t);
+        assert!(ask(&mut u, 1, 1, 0, t).is_none(), "the other waits");
+        let b = ask(&mut u, 2, 2, 0, t).unwrap();
+        let late = t + Duration::from_secs(4);
+        assert!(matches!(u.arrive(peer(2), b, 16384, late), Arrival::Keep(_)));
+        assert!(
+            ask(&mut u, 1, 1, 0, t + Duration::from_secs(6)).is_none(),
+            "for as long as it delivers"
+        );
+        // It has stopped delivering: the piece is anybody's again.
+        assert!(ask(&mut u, 1, 1, 0, t + Duration::from_secs(10)).is_some());
+    }
+    #[test]
+    fn a_piece_left_to_a_peer_that_is_banned_is_anybodys_at_once() {
+        let mut u = book(&[7], 1, Calm, 1, 8);
+        let t = Instant::now();
+        for p in 1..=2u16 {
+            teach(&mut u, p, 64 * MIB, t);
+        }
+        u.hash_failed(7);
+        u.leave_to(7, peer(2), t);
+        // The peer's own copy of another piece failed through a second
+        // tunnel, and it is banned: nobody else has to wait five seconds
+        // for a peer that will not be back. One tunnel has a live peer.
+        u.banned(peer(2));
+        assert!(
+            u.next_block(peer(1), TunnelId(1), |_| true, 1, 0, t)
+                .is_some()
+        );
+    }
+    #[test]
+    fn a_piece_that_fails_again_is_no_longer_left_to_one_peer() {
+        let mut u = book(&[7], 1, Calm, 1, 8);
+        let t = Instant::now();
+        for p in 1..=2u16 {
+            teach(&mut u, p, 64 * MIB, t);
+        }
+        u.hash_failed(7);
+        u.leave_to(7, peer(2), t);
+        // Two tunnels have live peers (`ask` would say four).
+        let ask_of_two = |u: &mut Urgent, p: u16| {
+            u.next_block(peer(p), TunnelId(u32::from(p)), |_| true, 2, 0, t)
+        };
+        assert!(ask_of_two(&mut u, 1).is_none());
+        // Its copy failed as well: what is decided next starts afresh.
+        u.hash_failed(7);
+        assert!(ask_of_two(&mut u, 1).is_some());
     }
     #[test]
     fn hash_failed_reports_each_blocks_sender_and_tunnel() {

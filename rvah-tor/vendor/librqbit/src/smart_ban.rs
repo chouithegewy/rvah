@@ -11,17 +11,26 @@
 //! bytes only as far as the exit relay. So the tunnel is replaced at once,
 //! and the sender gets a strike; a second strike through another tunnel is
 //! the peer's own, and it is banned.
+//!
+//! All that needs the piece to pass once. A sender that spoils every
+//! block has a hand in every copy of a piece that all peers share in, and
+//! then none passes. So a failed copy also says what it can at once
+//! ([`Advice`]): a copy from one sender names it; several failed copies,
+//! compared with each other, say whom to pass over for the next; and
+//! after as many as are kept, one sender fetches the next alone.
 use crate::{tunnels::TunnelId, type_aliases::PeerHandle};
 use librqbit_core::constants::CHUNK_SIZE;
 use sha1w::{ISha1, Sha1};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     net::IpAddr,
 };
 
-/// Failed pieces whose blocks are remembered: the oldest goes first.
+/// Failed pieces whose blocks are remembered at one time.
 pub(crate) const MAX_FAILED_PIECES: usize = 8;
-/// Failed copies remembered of one piece: the oldest goes first.
+/// Failed copies remembered of one piece: the oldest goes first. After
+/// as many, the next copy is left to one sender.
 const MAX_COPIES: usize = 4;
 
 /// The SHA-1 of each block of a piece; the last may be short.
@@ -46,25 +55,88 @@ pub(crate) struct Record {
     pub tunnel: Option<TunnelId>,
 }
 
+/// What a failed copy says at once, before its piece has passed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Advice {
+    /// The whole copy came from this sender through this tunnel: one of
+    /// its blocks was bad, whichever. It is named now, and the copy is not
+    /// kept.
+    pub proven: Option<(PeerHandle, Option<TunnelId>)>,
+    /// The senders to pass over while the piece is fetched again, where
+    /// the failed copies point at some of their senders and not at all.
+    /// In address order.
+    pub pass_over: Vec<PeerHandle>,
+    /// The piece has failed as often as copies of it are kept: the next
+    /// copy is this sender's alone, so that it shows by itself.
+    pub alone: Option<PeerHandle>,
+}
+
 /// The failed copies of pieces not yet fetched again and found good.
 #[derive(Default)]
 pub(crate) struct Suspects {
     pieces: VecDeque<(u32, Vec<Vec<Record>>)>,
 }
 impl Suspects {
-    /// A copy of `piece` failed its check: remember its blocks.
-    pub fn failed(&mut self, piece: u32, records: Vec<Record>) {
+    /// A copy of `piece` failed its check: remember its blocks, and say
+    /// what they tell already.
+    ///
+    /// A remembered piece keeps its place until it passes, as long as it
+    /// is `still_fetched`. With every place taken by such a piece, a new
+    /// one is not remembered: it is fetched again all the same, and nobody
+    /// is named for it. (Were the oldest dropped instead, more failing
+    /// pieces than places would each lose their first copy before the
+    /// second came, and none could ever be compared.)
+    pub fn failed(
+        &mut self,
+        piece: u32,
+        records: Vec<Record>,
+        still_fetched: impl Fn(u32) -> bool,
+    ) -> Advice {
+        let Some(first) = records.first() else {
+            return Advice::default();
+        };
+        // One sender through one tunnel: nothing to compare, it sent the
+        // bad block.
+        let sender = (first.peer, first.tunnel);
+        if records.iter().all(|r| (r.peer, r.tunnel) == sender) {
+            return Advice {
+                proven: Some(sender),
+                // The next copy is for somebody else, if there is anybody.
+                pass_over: vec![sender.0],
+                alone: None,
+            };
+        }
         if let Some((_, copies)) = self.pieces.iter_mut().find(|(p, _)| *p == piece) {
             copies.push(records);
             if copies.len() > MAX_COPIES {
                 copies.remove(0);
             }
-            return;
+            let pass_over = pointed_at(copies);
+            // As many failed copies as are kept, and the piece still does
+            // not pass: the comparison is not getting anywhere (two senders
+            // only, peers that agree on bad data, a sender let back in too
+            // soon). One sender fetches the next copy alone: it passes, and
+            // the copies kept are compared with it; or it fails, and that
+            // sender is named at once.
+            let alone = match copies.last() {
+                Some(latest) if copies.len() >= MAX_COPIES => left_to(latest, &pass_over),
+                _ => None,
+            };
+            return Advice {
+                proven: None,
+                pass_over,
+                alone,
+            };
+        }
+        if self.pieces.len() >= MAX_FAILED_PIECES {
+            // The oldest that the player has moved away from makes room.
+            let Some(gone) = self.pieces.iter().position(|(p, _)| !still_fetched(*p)) else {
+                return Advice::default();
+            };
+            self.pieces.remove(gone);
         }
         self.pieces.push_back((piece, vec![records]));
-        if self.pieces.len() > MAX_FAILED_PIECES {
-            self.pieces.pop_front();
-        }
+        Advice::default()
     }
     pub fn contains(&self, piece: u32) -> bool {
         self.pieces.iter().any(|(p, _)| *p == piece)
@@ -97,6 +169,84 @@ impl Suspects {
         }
         named
     }
+}
+
+/// The senders that the failed copies of one piece point at.
+///
+/// Every failed copy holds a bad block, and a piece that every peer had a
+/// hand in cannot pass while the sender of its bad blocks keeps sending
+/// them: passing over all the senders leaves nobody, and passing over
+/// none lets it spoil the next copy too. But the copies can be compared
+/// with each other, block by block:
+///
+/// - Two senders whose versions of a block differ: one of them sent a bad
+///   one. Both are doubted.
+/// - A version that two peers sent alike is taken as good, and a sender
+///   of another version of that block as contradicted: the others are
+///   cleared of it.
+///
+/// Where anybody is contradicted, the contradicted are passed over;
+/// otherwise the doubted. This proves nothing (peers that agree on bad
+/// data would clear each other), so nobody is struck for it: it only
+/// decides who fetches the next copy, and the comparison with the copy
+/// that passes names the sender.
+fn pointed_at(copies: &[Vec<Record>]) -> Vec<PeerHandle> {
+    // For each block, its versions and who sent each.
+    let mut blocks: HashMap<u32, Vec<([u8; 20], Vec<PeerHandle>)>> = HashMap::new();
+    for record in copies.iter().flatten() {
+        let versions = blocks.entry(record.block).or_default();
+        let at = versions
+            .iter()
+            .position(|(digest, _)| *digest == record.digest)
+            .unwrap_or_else(|| {
+                versions.push((record.digest, Vec::new()));
+                versions.len() - 1
+            });
+        let senders = &mut versions[at].1;
+        if !senders.contains(&record.peer) {
+            senders.push(record.peer);
+        }
+    }
+    let (mut contradicted, mut doubted) = (BTreeSet::new(), BTreeSet::new());
+    for versions in blocks.values() {
+        if versions.len() < 2 {
+            continue;
+        }
+        let settled = versions.iter().any(|(_, senders)| senders.len() > 1);
+        for (_, senders) in versions {
+            if let [alone] = senders[..] {
+                if settled {
+                    contradicted.insert(alone);
+                } else {
+                    doubted.insert(alone);
+                }
+            }
+        }
+    }
+    if contradicted.is_empty() {
+        doubted.into_iter().collect()
+    } else {
+        contradicted.into_iter().collect()
+    }
+}
+
+/// The sender that fetches the next copy alone: the one that sent most of
+/// the latest, so that it has the piece and is the quickest with it, among
+/// those the copies do not point at; among all, where they point at every
+/// one. Of two that sent as much, the first in address order.
+fn left_to(latest: &[Record], pass_over: &[PeerHandle]) -> Option<PeerHandle> {
+    let mut blocks: BTreeMap<PeerHandle, usize> = BTreeMap::new();
+    for record in latest {
+        *blocks.entry(record.peer).or_default() += 1;
+    }
+    let most = |pointed_at_too: bool| {
+        blocks
+            .iter()
+            .filter(|(peer, _)| pointed_at_too || !pass_over.contains(peer))
+            .max_by_key(|(peer, count)| (**count, Reverse(**peer)))
+            .map(|(peer, _)| *peer)
+    };
+    most(false).or_else(|| most(true))
 }
 
 /// What a strike came to.
@@ -148,6 +298,10 @@ mod tests {
     fn digest(fill: u8) -> [u8; 20] {
         [fill; 20]
     }
+    /// Every remembered piece is still being fetched.
+    fn fetched(_piece: u32) -> bool {
+        true
+    }
     fn record(block: u32, fill: u8, peer: u16, tunnel: u32) -> Record {
         Record {
             block,
@@ -161,7 +315,7 @@ mod tests {
     fn a_block_that_differs_names_its_sender() {
         let mut s = Suspects::default();
         // The first block came from peer 1, the second from peer 2.
-        s.failed(7, vec![record(0, 1, 1, 10), record(1, 9, 2, 20)]);
+        s.failed(7, vec![record(0, 1, 1, 10), record(1, 9, 2, 20)], fetched);
         assert!(s.contains(7));
         // The good copy: the second block is not what peer 2 sent.
         let named = s.passed(7, &[digest(1), digest(2)]);
@@ -172,7 +326,7 @@ mod tests {
     #[test]
     fn a_block_that_matches_clears_its_sender() {
         let mut s = Suspects::default();
-        s.failed(7, vec![record(0, 1, 1, 10), record(1, 2, 2, 20)]);
+        s.failed(7, vec![record(0, 1, 1, 10), record(1, 2, 2, 20)], fetched);
         // Both blocks were good: the failure was in blocks not recorded.
         assert!(s.passed(7, &[digest(1), digest(2)]).is_empty());
     }
@@ -183,6 +337,7 @@ mod tests {
         s.failed(
             7,
             vec![record(0, 8, 1, 10), record(1, 9, 1, 10), record(2, 3, 2, 20)],
+            fetched,
         );
         // Peer 1 sent two bad blocks of the one copy.
         let named = s.passed(7, &[digest(1), digest(2), digest(3)]);
@@ -194,8 +349,8 @@ mod tests {
         let mut s = Suspects::default();
         // The piece failed twice before it passed: peer 1's block was bad
         // in the first copy, peer 2's in the second.
-        s.failed(7, vec![record(0, 9, 1, 10), record(1, 2, 3, 30)]);
-        s.failed(7, vec![record(0, 1, 3, 30), record(1, 9, 2, 20)]);
+        s.failed(7, vec![record(0, 9, 1, 10), record(1, 2, 3, 30)], fetched);
+        s.failed(7, vec![record(0, 1, 3, 30), record(1, 9, 2, 20)], fetched);
         let mut named = s.passed(7, &[digest(1), digest(2)]);
         named.sort();
         assert_eq!(
@@ -205,27 +360,187 @@ mod tests {
     }
 
     #[test]
-    fn the_ninth_failed_piece_drops_the_oldest() {
+    fn a_ninth_failed_piece_is_not_remembered_while_the_eight_are_fetched() {
         let mut s = Suspects::default();
-        for piece in 0..=MAX_FAILED_PIECES as u32 {
-            s.failed(piece, vec![record(0, 9, 1, 10)]);
+        let ninth = MAX_FAILED_PIECES as u32;
+        for piece in 0..=ninth {
+            s.failed(piece, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], fetched);
         }
-        assert!(!s.contains(0));
-        assert!(s.contains(1) && s.contains(MAX_FAILED_PIECES as u32));
-        // Forgotten: nobody is named for it.
-        assert!(s.passed(0, &[digest(1)]).is_empty());
+        // The eight keep their place: a piece that lost its first copy to a
+        // newer piece could never be compared with its second.
+        assert!((0..ninth).all(|piece| s.contains(piece)));
+        assert!(!s.contains(ninth));
+        // Nobody is named for the ninth.
+        assert!(s.passed(ninth, &[digest(1), digest(2)]).is_empty());
+        // Once one of the eight has passed, there is room again.
+        s.passed(3, &[digest(1), digest(2)]);
+        s.failed(ninth, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], fetched);
+        assert!(s.contains(ninth));
+    }
+
+    #[test]
+    fn a_ninth_failed_piece_takes_the_place_of_the_oldest_no_longer_fetched() {
+        let mut s = Suspects::default();
+        let ninth = MAX_FAILED_PIECES as u32;
+        for piece in 0..ninth {
+            s.failed(piece, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], fetched);
+        }
+        // The player has moved on: pieces 2 and 5 are no longer fetched.
+        let moved_on = |piece: u32| piece != 2 && piece != 5;
+        s.failed(ninth, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], moved_on);
+        assert!(!s.contains(2), "the oldest of the two goes");
+        assert!(s.contains(5) && s.contains(ninth));
+        assert!(s.contains(0), "a piece still fetched stays, however old");
     }
 
     #[test]
     fn a_piece_that_keeps_failing_keeps_its_latest_copies() {
         let mut s = Suspects::default();
         for copy in 0..=MAX_COPIES as u16 {
-            s.failed(7, vec![record(0, 9, copy + 1, 10)]);
+            s.failed(7, vec![record(0, 9, copy + 1, 10), record(1, 2, 100, 20)], fetched);
         }
         // The first copy's sender is forgotten; the later ones are named.
-        let named = s.passed(7, &[digest(1)]);
+        let named = s.passed(7, &[digest(1), digest(2)]);
         assert_eq!(named.len(), MAX_COPIES);
         assert!(!named.contains(&(addr(1), Some(TunnelId(10)))));
+    }
+
+    #[test]
+    fn a_copy_from_one_sender_through_one_tunnel_names_it_at_once() {
+        let mut s = Suspects::default();
+        // Every block of the copy came from peer 1 through tunnel 10: one
+        // of them was bad, whichever, and nobody else had a hand in it.
+        let advice = s.failed(7, vec![record(0, 1, 1, 10), record(1, 9, 1, 10)], fetched);
+        assert_eq!(advice.proven, Some((addr(1), Some(TunnelId(10)))));
+        // The next copy is for somebody else, if there is anybody.
+        assert_eq!(advice.pass_over, vec![addr(1)]);
+        // Nothing is kept to compare: it would name the same sender again.
+        assert!(!s.contains(7));
+    }
+
+    #[test]
+    fn a_copy_from_one_peer_through_two_tunnels_waits_for_the_comparison() {
+        let mut s = Suspects::default();
+        // The peer came back through another tunnel half way: which
+        // tunnel's block was bad is not known yet.
+        let advice = s.failed(7, vec![record(0, 1, 1, 10), record(1, 9, 1, 11)], fetched);
+        assert_eq!(advice, Advice::default());
+        assert_eq!(
+            s.passed(7, &[digest(1), digest(2)]),
+            vec![(addr(1), Some(TunnelId(11)))]
+        );
+    }
+
+    #[test]
+    fn a_copy_with_no_block_known_is_not_kept() {
+        let mut s = Suspects::default();
+        assert_eq!(s.failed(7, Vec::new(), fetched), Advice::default());
+        assert!(!s.contains(7));
+    }
+
+    #[test]
+    fn one_failed_copy_points_at_none_of_its_senders() {
+        let mut s = Suspects::default();
+        let advice = s.failed(7, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], fetched);
+        assert_eq!(advice, Advice::default());
+        assert!(s.contains(7));
+    }
+
+    #[test]
+    fn after_two_copies_the_senders_whose_blocks_differ_are_passed_over() {
+        let mut s = Suspects::default();
+        // Block 0 came from peer 1, then from peer 2, and differs: one of
+        // the two is bad. Block 1 is the same from peers 2 and 3, and
+        // block 2 came from peer 4 both times.
+        s.failed(
+            7,
+            vec![record(0, 9, 1, 10), record(1, 2, 2, 20), record(2, 3, 4, 40)],
+            fetched,
+        );
+        let advice = s.failed(
+            7,
+            vec![record(0, 1, 2, 20), record(1, 2, 3, 30), record(2, 3, 4, 40)],
+            fetched,
+        );
+        assert_eq!(advice.proven, None);
+        assert_eq!(advice.pass_over, vec![addr(1), addr(2)]);
+    }
+
+    #[test]
+    fn a_block_two_peers_sent_alike_clears_them_and_leaves_the_odd_one() {
+        let mut s = Suspects::default();
+        // Three copies. Peer 1's blocks are never what the others sent.
+        s.failed(
+            7,
+            vec![record(0, 9, 1, 10), record(1, 2, 2, 20), record(2, 5, 2, 20)],
+            fetched,
+        );
+        s.failed(
+            7,
+            vec![record(0, 1, 2, 20), record(1, 2, 3, 30), record(2, 6, 3, 30)],
+            fetched,
+        );
+        let advice = s.failed(
+            7,
+            vec![record(0, 1, 3, 30), record(1, 8, 1, 10), record(2, 5, 2, 20)],
+            fetched,
+        );
+        // Blocks 0 and 1: two peers sent the same, peer 1 something else.
+        // Block 2: peers 2 and 3 differ and nobody settles it, which counts
+        // for nothing beside a sender that two others contradict.
+        assert_eq!(advice.pass_over, vec![addr(1)]);
+    }
+
+    #[test]
+    fn the_same_block_twice_from_one_peer_proves_nothing() {
+        let mut s = Suspects::default();
+        s.failed(7, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], fetched);
+        // Peer 1 sent block 0 again, the same: nobody else has sent it.
+        let advice = s.failed(7, vec![record(0, 9, 1, 10), record(1, 2, 3, 30)], fetched);
+        assert_eq!(advice, Advice::default());
+    }
+
+    #[test]
+    fn the_fourth_failed_copy_leaves_the_next_to_the_sender_of_most_of_it() {
+        let mut s = Suspects::default();
+        // Two peers only: wherever both have sent a block, the two differ,
+        // and nobody can say which of them is right.
+        let block = |n: u32, peer: u16| record(n, 10 * (n as u8 + 1) + peer as u8, peer, 10);
+        let mixed = |first: u16, second: u16| vec![block(0, first), block(1, second), block(2, first)];
+        for (first, second) in [(1, 2), (2, 1), (1, 2)] {
+            let advice = s.failed(7, mixed(first, second), fetched);
+            assert_eq!(advice.alone, None, "the comparison has its turn first");
+        }
+        // As many failed copies as are kept. Peer 2 sent two of the three
+        // blocks of the last.
+        let advice = s.failed(7, mixed(2, 1), fetched);
+        assert_eq!(advice.pass_over, vec![addr(1), addr(2)]);
+        assert_eq!(advice.alone, Some(addr(2)));
+    }
+
+    #[test]
+    fn the_copy_is_left_to_a_sender_the_copies_do_not_point_at() {
+        let mut s = Suspects::default();
+        // Peer 1's blocks are never what peers 2 and 3 send alike.
+        let copies = [
+            [(1, 9), (2, 2), (2, 3), (3, 4)],
+            [(2, 1), (3, 2), (1, 8), (3, 4)],
+            [(3, 1), (1, 7), (3, 3), (2, 4)],
+            // Peer 1 sent half of the last copy, the others a block each.
+            [(1, 9), (1, 7), (2, 3), (3, 4)],
+        ];
+        let mut last = Advice::default();
+        for copy in copies {
+            let records = copy
+                .iter()
+                .enumerate()
+                .map(|(block, (peer, fill))| record(block as u32, *fill, *peer, 10))
+                .collect();
+            last = s.failed(7, records, fetched);
+        }
+        assert_eq!(last.pass_over, vec![addr(1)]);
+        // Not peer 1, although it sent most: of the others, the first.
+        assert_eq!(last.alone, Some(addr(2)));
     }
 
     #[test]
