@@ -645,3 +645,67 @@ async fn peers_of_a_tunnel_just_removed_do_not_count_in_the_trim() -> anyhow::Re
     t.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_block_moves_its_sender_and_a_second_circuit_bans_it() -> anyhow::Result<()> {
+    // One seed and three tunnels.
+    let t = TurnAway::with(1, 3, 6, Second::Seed).await?;
+    let seed = t.addrs[0];
+    assert!(t.until(Duration::from_secs(10), |t| t.live() == 1).await);
+    let live = t.handle.live().expect("the torrent is live");
+    let tunnel_of_the_seed = |t: &TurnAway| {
+        t.handle
+            .tunnel_stats()
+            .iter()
+            .find(|s| s.live_peers == 1)
+            .map(|s| s.id)
+    };
+    let first = tunnel_of_the_seed(&t).expect("the seed is on a tunnel");
+
+    // A bad block from the seed through its tunnel: the tunnel goes, and
+    // the seed comes back through another.
+    live.blame(vec![(seed, Some(first))]);
+    assert_eq!(t.handle.take_replaced_circuits(), 1);
+    assert!(
+        t.until(Duration::from_secs(10), |t| {
+            tunnel_of_the_seed(t).is_some_and(|now| now != first)
+        })
+        .await,
+        "the seed is dialled again through another tunnel"
+    );
+    let second = tunnel_of_the_seed(&t).unwrap();
+    let stats = t.handle.peer_policy_stats();
+    assert_eq!(
+        (stats.peers_struck, stats.circuits_replaced, stats.peers_banned),
+        (1, 1, 0)
+    );
+
+    // Another bad block traced to the tunnel that is already gone (an older
+    // copy of a piece, compared later): a strike, and nothing more. The
+    // seed was moved for that tunnel's sake already.
+    live.blame(vec![(seed, Some(first))]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(tunnel_of_the_seed(&t), Some(second), "the seed stays");
+    assert_eq!(live.peer_errors(seed), Some(0));
+    let stats = t.handle.peer_policy_stats();
+    assert_eq!(
+        (stats.peers_struck, stats.circuits_replaced, stats.peers_banned),
+        (2, 1, 0)
+    );
+    assert_eq!(t.handle.take_replaced_circuits(), 0);
+
+    // A bad block through the second tunnel: its own doing. Banned, and
+    // not dialled again although the third tunnel has room.
+    live.blame(vec![(seed, Some(second))]);
+    let stats = t.handle.peer_policy_stats();
+    assert_eq!(
+        (stats.peers_struck, stats.circuits_replaced, stats.peers_banned),
+        (3, 2, 1)
+    );
+    assert!(t.until(Duration::from_secs(5), |t| t.live() == 0).await);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(t.live(), 0, "a banned peer is not dialled again");
+    assert_eq!(t.handle.tunnel_stats().len(), 1);
+    t.stop().await;
+    Ok(())
+}

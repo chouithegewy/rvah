@@ -104,7 +104,8 @@ impl Suspects {
 pub(crate) enum Verdict {
     /// Counted. The bad block may have been the tunnel's doing.
     Struck,
-    /// Bad blocks through two tunnels: the peer's own doing.
+    /// Bad blocks through two tunnels: the peer's own doing. It is banned
+    /// from now on; this is said once.
     Banned,
 }
 
@@ -124,8 +125,8 @@ impl Strikes {
         // doing. A strike whose tunnel is not known proves nothing more.
         let banned = tunnel.is_some_and(|now| through.iter().any(|earlier| *earlier != now));
         through.extend(tunnel);
-        if banned {
-            self.banned.insert(ip);
+        // Reported once: later strikes against a banned host are strikes.
+        if banned && self.banned.insert(ip) {
             Verdict::Banned
         } else {
             Verdict::Struck
@@ -233,6 +234,17 @@ mod tests {
         assert_eq!(s.strike(addr(1), Some(TunnelId(10))), Verdict::Struck);
         assert!(!s.is_banned(addr(1).ip()));
         assert_eq!(s.strike(addr(1), Some(TunnelId(11))), Verdict::Banned);
+        assert!(s.is_banned(addr(1).ip()));
+    }
+
+    #[test]
+    fn a_ban_is_reported_once() {
+        let mut s = Strikes::default();
+        s.strike(addr(1), Some(TunnelId(10)));
+        assert_eq!(s.strike(addr(1), Some(TunnelId(11))), Verdict::Banned);
+        // Bad blocks traced to it afterwards are strikes, not new bans.
+        assert_eq!(s.strike(addr(1), Some(TunnelId(12))), Verdict::Struck);
+        assert_eq!(s.strike(addr(1), None), Verdict::Struck);
         assert!(s.is_banned(addr(1).ip()));
     }
 

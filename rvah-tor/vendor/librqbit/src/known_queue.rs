@@ -46,6 +46,12 @@ impl KnownQueue {
         let inner = self.inner.lock();
         inner.turned_away.is_empty() && inner.let_go.is_empty()
     }
+    /// Drops every address of a host that is no longer to be dialled.
+    pub fn remove_ip(&self, ip: std::net::IpAddr) {
+        let mut inner = self.inner.lock();
+        inner.turned_away.retain(|addr| addr.ip() != ip);
+        inner.let_go.retain(|addr| addr.ip() != ip);
+    }
 }
 
 #[cfg(test)]
@@ -63,6 +69,17 @@ mod tests {
         q.push(addr(4), Release::TurnedAway);
         let order: Vec<_> = std::iter::from_fn(|| q.pop()).map(|(a, _)| a.port()).collect();
         assert_eq!(order, [2, 4, 1, 3]);
+        assert!(q.is_empty());
+    }
+    #[test]
+    fn a_banned_host_leaves_the_queue_with_all_its_addresses() {
+        let q = KnownQueue::default();
+        let other: SocketAddr = (std::net::Ipv4Addr::new(127, 0, 0, 2), 5).into();
+        q.push(addr(1), Release::TurnedAway);
+        q.push(other, Release::TurnedAway);
+        q.push(addr(2), Release::LetGo);
+        q.remove_ip(addr(1).ip());
+        assert_eq!(q.pop().map(|(a, _)| a), Some(other));
         assert!(q.is_empty());
     }
     #[test]

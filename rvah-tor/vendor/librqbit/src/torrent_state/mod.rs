@@ -200,6 +200,15 @@ pub struct ManagedTorrentShared {
     pub(crate) urgent: parking_lot::Mutex<crate::urgent::Urgent>,
     /// What was done about peers, for the stream's status.
     pub(crate) peer_policy: crate::peer_policy::PeerPolicyCounters,
+    /// The failed copies of pieces not yet found good again, block by
+    /// block, with who sent each.
+    pub(crate) suspects: parking_lot::Mutex<crate::smart_ban::Suspects>,
+    /// Strikes against the senders of bad blocks, and those banned, for as
+    /// long as the torrent is in this session.
+    pub(crate) strikes: parking_lot::Mutex<crate::smart_ban::Strikes>,
+    /// Tunnels removed because a bad block came through them, not yet
+    /// replaced by whoever opens the tunnels.
+    pub(crate) replaced: std::sync::atomic::AtomicUsize,
     pub(crate) disk_writes: parking_lot::Mutex<HashSet<ValidPieceIndex>>,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
@@ -319,6 +328,14 @@ impl ManagedTorrent {
     /// The stream has a limit of live peers and holds that many.
     pub fn peers_full(&self) -> bool {
         self.shared.tunnels.full()
+    }
+    /// How many tunnels were removed, since the last call, because a bad
+    /// block came through them. The caller opens as many new ones: the
+    /// exit of such a tunnel may have changed the block.
+    pub fn take_replaced_circuits(&self) -> usize {
+        self.shared
+            .replaced
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn id(&self) -> TorrentId {

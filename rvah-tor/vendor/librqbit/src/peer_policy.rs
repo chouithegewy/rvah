@@ -46,6 +46,18 @@ impl PeerPolicyCounters {
     pub fn add_peers_let_go(&self) {
         self.peers_let_go.fetch_add(1, Relaxed);
     }
+    pub fn add_failed_checks(&self) {
+        self.failed_checks.fetch_add(1, Relaxed);
+    }
+    pub fn add_peers_struck(&self) {
+        self.peers_struck.fetch_add(1, Relaxed);
+    }
+    pub fn add_peers_banned(&self) {
+        self.peers_banned.fetch_add(1, Relaxed);
+    }
+    pub fn add_circuits_replaced(&self) {
+        self.circuits_replaced.fetch_add(1, Relaxed);
+    }
     pub fn snapshot(&self) -> PeerPolicyStats {
         PeerPolicyStats {
             answers_turned_away: self.answers_turned_away.load(Relaxed),

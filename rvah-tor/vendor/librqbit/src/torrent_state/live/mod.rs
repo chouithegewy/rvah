@@ -753,6 +753,11 @@ impl TorrentStateLive {
                 state.peers.mark_peer_not_needed(addr);
                 continue;
             }
+            if state.shared.strikes.lock().is_banned(addr.ip()) {
+                debug!(?addr, "not dialling a peer banned for bad blocks");
+                state.peers.mark_peer_not_needed(addr);
+                continue;
+            }
 
             let session = state
                 .shared
@@ -839,7 +844,9 @@ impl TorrentStateLive {
     /// them, one each. Returns whether some are left waiting for a place.
     async fn dial_known(self: &Arc<Self>) -> crate::Result<bool> {
         while let Some((addr, why)) = self.known.pop() {
-            if self.shared.options.disable_upload() && self.is_finished_and_no_active_streams() {
+            if (self.shared.options.disable_upload() && self.is_finished_and_no_active_streams())
+                || self.shared.strikes.lock().is_banned(addr.ip())
+            {
                 self.peers.mark_peer_not_needed(addr);
                 continue;
             }
@@ -1251,6 +1258,52 @@ impl TorrentStateLive {
             .map(|socket_addr| self.peer_queue_tx.send(socket_addr))
             .take_while(|r| r.is_ok())
             .last();
+    }
+
+    /// Blocks of a piece that failed its check were traced to these senders,
+    /// and to the tunnels they came through.
+    ///
+    /// The tunnel goes first: its exit may have changed the block. Every
+    /// peer on it is cut, and dialled again through another. The sender gets
+    /// a strike; a second one through another tunnel is its own doing, and
+    /// it is banned: closed, and not dialled again.
+    ///
+    /// Failed copies are compared when their piece passes, which may be
+    /// after the tunnel they name has gone, for an earlier bad block or as
+    /// a weak one. The sender was moved to another tunnel then, and is not
+    /// closed a second time for the same tunnel's sake.
+    pub(crate) fn blame(&self, named: Vec<(PeerHandle, Option<crate::tunnels::TunnelId>)>) {
+        use crate::smart_ban::Verdict;
+        for (peer, tunnel) in named {
+            self.shared.peer_policy.add_peers_struck();
+            let verdict = self.shared.strikes.lock().strike(peer, tunnel);
+            let cut = tunnel.is_some_and(|tunnel| self.shared.tunnels.remove(tunnel).is_ok());
+            if cut {
+                self.shared.peer_policy.add_circuits_replaced();
+                self.shared.replaced.fetch_add(1, Ordering::Relaxed);
+            }
+            if verdict == Verdict::Banned {
+                warn!(
+                    id = self.shared.id,
+                    ?peer,
+                    "banned: bad blocks through two tunnels"
+                );
+                self.shared.peer_policy.add_peers_banned();
+                self.known.remove_ip(peer.ip());
+            }
+            // A peer struck through a tunnel went, or goes now, with that
+            // tunnel. One that is banned, or whose tunnel is not known, is
+            // closed here.
+            if verdict == Verdict::Banned || tunnel.is_none() {
+                self.peers.with_peer_mut(peer, "bad_block", |p| {
+                    if let PeerState::Live(l) = p.get_state() {
+                        let _ = l.tx.send(WriterRequest::Disconnect(Err(anyhow::anyhow!(
+                            "it sent a bad block"
+                        ))));
+                    }
+                });
+            }
+        }
     }
 
     /// Brings the stream down to its limit of live peers, if it has one and
@@ -2537,6 +2590,21 @@ impl PeerHandler {
                 .with_context(|| format!("error checking piece={index}"))?
             {
                 true => {
+                    // A copy of this piece failed its check before: every
+                    // block that differs from this good one names its
+                    // sender. Read now, while the piece is still ours.
+                    let named = if state.shared.suspects.lock().contains(index) {
+                        let digests = state
+                            .file_ops()
+                            .block_digests(chunk_info.piece_index)
+                            .unwrap_or_else(|e| {
+                                warn!("the good piece={index} could not be read back: {e:#}");
+                                Vec::new()
+                            });
+                        state.shared.suspects.lock().passed(index, &digests)
+                    } else {
+                        Vec::new()
+                    };
                     {
                         let mut g = state.lock_write("mark_piece_downloaded");
                         g.get_pieces_mut()?
@@ -2572,6 +2640,7 @@ impl PeerHandler {
                     counters.on_piece_completed(piece_len, full_piece_download_time);
                     drop(disk);
                     state.peers.reset_peer_backoff(addr);
+                    state.blame(named);
 
                     trace!(piece = index, "successfully downloaded and verified");
 
@@ -2586,15 +2655,58 @@ impl PeerHandler {
                         id = state.shared.id,
                         info_hash = ?state.shared.info_hash,
                         ?addr,
-                        "checksum for piece={} did not validate. disconnecting peer.", index
+                        "checksum for piece={} did not validate", index
                     );
+                    state.shared.peer_policy.add_failed_checks();
+                    // The blocks as they are stored now, before the piece is
+                    // asked for again: the lock on block writes is held, so
+                    // none of them is overwritten meanwhile.
+                    let digests = state
+                        .file_ops()
+                        .block_digests(chunk_info.piece_index)
+                        .unwrap_or_else(|e| {
+                            warn!("the failed piece={index} could not be read back: {e:#}");
+                            Vec::new()
+                        });
                     state
                         .lock_write("mark_piece_broken")
                         .get_pieces_mut()?
                         .mark_piece_hash_failed(chunk_info.piece_index);
-                    state.shared.urgent.lock().hash_failed(chunk_info.piece_index.get());
+                    let mut senders = state
+                        .shared
+                        .urgent
+                        .lock()
+                        .hash_failed(chunk_info.piece_index.get());
+                    if senders.is_empty() && urgent_receipt.is_none() {
+                        // Fetched whole, outside the schedule: every block
+                        // came from this peer.
+                        let tunnel = state.shared.tunnels.owner(addr);
+                        senders = (0..digests.len() as u32)
+                            .map(|block| crate::urgent::BlockSender {
+                                block,
+                                peer: addr,
+                                tunnel,
+                            })
+                            .collect();
+                    }
+                    let records = senders
+                        .into_iter()
+                        .filter_map(|sender| {
+                            let digest = *digests.get(sender.block as usize)?;
+                            Some(crate::smart_ban::Record {
+                                block: sender.block,
+                                digest,
+                                peer: sender.peer,
+                                tunnel: sender.tunnel,
+                            })
+                        })
+                        .collect();
+                    state.shared.suspects.lock().failed(index, records);
                     state.new_pieces_notify.notify_waiters();
-                    anyhow::bail!("i am probably a bogus peer. dying.")
+                    // The peer whose block completed the piece is not
+                    // disconnected for it: with blocks from many peers it is
+                    // mostly not the one that sent the bad block. The
+                    // comparison, once the piece passes, names that one.
                 }
             };
             Ok(())

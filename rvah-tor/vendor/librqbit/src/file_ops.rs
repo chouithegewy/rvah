@@ -262,12 +262,17 @@ impl<'a> FileOps<'a> {
 
     /// Reads a whole piece back from storage and checks it against the
     /// torrent's hash. The caller makes sure the piece is held and stays so.
-    /// The SHA-1 of each 16 KiB block of a piece as it is stored now.
+    /// The SHA-1 of each 16 KiB block of a piece as it is stored now,
+    /// whether or not the piece passes its check: this is how the blocks of
+    /// a failed copy are remembered.
     pub fn block_digests(&self, piece_index: ValidPieceIndex) -> anyhow::Result<Vec<[u8; 20]>> {
-        Ok(crate::smart_ban::digests_of(&self.read_piece(piece_index)?))
+        Ok(crate::smart_ban::digests_of(
+            &self.read_piece_unchecked(piece_index)?,
+        ))
     }
 
-    pub fn read_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<Vec<u8>> {
+    /// The piece as it is stored now, checked or not.
+    fn read_piece_unchecked(&self, piece_index: ValidPieceIndex) -> anyhow::Result<Vec<u8>> {
         let lengths = self.torrent.lengths();
         let mut piece = vec![0u8; lengths.piece_length(piece_index) as usize];
         let nobody: PeerHandle = (std::net::Ipv4Addr::UNSPECIFIED, 0).into();
@@ -276,6 +281,11 @@ impl<'a> FileOps<'a> {
             let end = start + chunk.size as usize;
             self.read_chunk(nobody, &chunk, &mut piece[start..end])?;
         }
+        Ok(piece)
+    }
+
+    pub fn read_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<Vec<u8>> {
+        let piece = self.read_piece_unchecked(piece_index)?;
         let mut hash = Sha1::new();
         hash.update(&piece);
         match self.torrent.info().compare_hash(piece_index.get(), hash.finish()) {
