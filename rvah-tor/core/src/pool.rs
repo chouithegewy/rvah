@@ -117,6 +117,7 @@ impl Pool {
         bitrate_bps: u64,
         ready: bool,
         spare_work: bool,
+        peers_full: bool,
     ) -> Vec<Action> {
         let Some(start) = self.start else {
             self.start = Some(now);
@@ -294,7 +295,10 @@ impl Pool {
         let behind = player_buffer_s < read_ahead_target_s / 2.0
             || (player_buffer_s < read_ahead_target_s
                 && u128::from(arrival_bps) * 2 < u128::from(bitrate_bps) * 3);
-        if behind && !self.growth_stopped {
+        // A stream that holds all the peers it may gains nothing from more
+        // tunnels: they could take no peer, the step would be judged
+        // useless, and growth would stop for the rest of the stream.
+        if behind && !self.growth_stopped && !peers_full {
             let since = self.behind_since.get_or_insert(now);
             if now.duration_since(*since) >= Duration::from_secs(15)
                 && self.growth.is_none()
@@ -355,6 +359,7 @@ mod tests {
             1_000_000,
             ready,
             false,
+            false,
         )
     }
     #[test]
@@ -387,7 +392,7 @@ mod tests {
         for t in 1..40 {
             let at = b + Duration::from_secs(t);
             assert!(
-                p.tick(at, &s, 2., 40., 30., 1_000_000, 1_000_000, true, false)
+                p.tick(at, &s, 2., 40., 30., 1_000_000, 1_000_000, true, false, false)
                     .is_empty()
             );
         }
@@ -520,7 +525,7 @@ mod tests {
         // The read-ahead is full, but the tunnels are fetching for the cache.
         for t in 1..200 {
             let at = b + Duration::from_secs(t);
-            let actions = p.tick(at, &s, 30., 30., 30., 2_000_000, 1_000_000, true, true);
+            let actions = p.tick(at, &s, 30., 30., 30., 2_000_000, 1_000_000, true, true, false);
             assert!(actions.is_empty(), "{actions:?} at {t}");
         }
         // Without it they would have been closed after a minute.
@@ -534,10 +539,46 @@ mod tests {
                 2_000_000,
                 1_000_000,
                 true,
+                false,
                 false
             ),
             vec![Action::Eject(vec![0, 1, 2, 3])]
         );
+    }
+    #[test]
+    fn a_full_stream_does_not_grow_the_pool() {
+        // Four tunnels, and the player behind for fifteen seconds: the pool
+        // would double. While the stream holds all the peers it may, new
+        // tunnels could take none, so it does not; nor is that a growth
+        // that failed, which would stop growth for good.
+        let b = Instant::now();
+        let s = samples(4, 30., 100);
+        let behind = |p: &mut Pool, t: u64, peers_full: bool| {
+            p.tick(
+                b + Duration::from_secs(t),
+                &s,
+                5.,
+                5.,
+                30.,
+                1_000_000,
+                1_000_000,
+                true,
+                false,
+                peers_full,
+            )
+        };
+        let mut full = Pool::new(cfg(4, 16));
+        tick(&mut full, b, 0, &[], 0., 0, false);
+        assert!(behind(&mut full, 1, true).is_empty());
+        assert!(behind(&mut full, 16, true).is_empty());
+        // Room again: after fifteen seconds behind, it grows.
+        assert!(behind(&mut full, 17, false).is_empty());
+        assert_eq!(behind(&mut full, 32, false), vec![Action::Open(4)]);
+        // The same without a full stream grows at once.
+        let mut roomy = Pool::new(cfg(4, 16));
+        tick(&mut roomy, b, 0, &[], 0., 0, false);
+        assert!(behind(&mut roomy, 1, false).is_empty());
+        assert_eq!(behind(&mut roomy, 16, false), vec![Action::Open(4)]);
     }
     #[test]
     fn doubles_and_undoes_unhelpful_growth() {

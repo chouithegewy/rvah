@@ -98,8 +98,19 @@ const CLIENT_NAME_AND_VERSION: &str = "qBittorrent/5.0.4";
 const PEER_ID_CLIENT: [u8; 2] = *b"qB";
 const PEER_ID_VERSION: (u8, u8, u8, u8) = (5, 0, 4, 0);
 
-/// The most peers a tunnel holds.
+/// The most peers a tunnel holds until the stream is ready.
 const PEERS_PER_TUNNEL: usize = 6;
+/// The most live peers a stream holds once it is ready. On a swarm of
+/// hundreds of seeders, about 32 live peers pulled two and a half times
+/// what about 200 did: docs/measurements/2026-11-shield-many-peers.md.
+const STREAM_PEERS: usize = 32;
+
+/// How many of a ready stream's `limit` peers one tunnel takes: its share
+/// of them, and never more than two. Two peers to a tunnel delivered what
+/// one did; about three did not.
+fn peer_share(limit: usize, circuits: usize) -> usize {
+    limit.div_ceil(circuits.max(1)).clamp(1, 2)
+}
 /// The most addresses a tunnel tries at a time. Most addresses a tracker
 /// names never answer (through Tor only those that accept connections can
 /// be reached at all), and an address that does not answer keeps its place
@@ -129,6 +140,9 @@ pub struct Engine {
     cache: Arc<Cache>,
     clearing: std::sync::atomic::AtomicBool,
     pool_start: AtomicU32,
+    /// The limit of live peers for streams prepared from now on; 0 for
+    /// `STREAM_PEERS`.
+    stream_peers: AtomicU32,
     /// Peer addresses added to every stream prepared from now on; empty
     /// outside the leak audit.
     extra_peers: Mutex<Vec<std::net::SocketAddr>>,
@@ -198,6 +212,8 @@ struct Stream {
     applied: Mutex<Option<Applied>>,
     folder: PathBuf,
     pool_start: u32,
+    /// The most live peers this stream holds once it is ready.
+    stream_peers: usize,
     /// Peers to try beside those the trackers name; see `set_extra_peers`.
     extra_peers: Vec<std::net::SocketAddr>,
     /// The read-ahead of the plan last applied, in seconds (an `f32`'s bits).
@@ -320,6 +336,7 @@ impl Engine {
             cache: Arc::new(Cache::new(cache_dir.clone(), budget)),
             clearing: std::sync::atomic::AtomicBool::new(false),
             pool_start: AtomicU32::new(0),
+            stream_peers: AtomicU32::new(0),
             extra_peers: Mutex::default(),
             cache_sink: Mutex::default(),
             // Fetching for the cache costs a small device about one core per
@@ -403,6 +420,10 @@ impl Engine {
             pool_start: match self.pool_start.load(Ordering::Relaxed) {
                 0 => crate::pool::default_pool().start,
                 n => n,
+            },
+            stream_peers: match self.stream_peers.load(Ordering::Relaxed) {
+                0 => STREAM_PEERS,
+                n => n as usize,
             },
             extra_peers: lock(&self.extra_peers).clone(),
             read_ahead_s: AtomicU32::new(0),
@@ -683,6 +704,12 @@ impl Engine {
                 .unwrap_or(0),
             Ordering::Relaxed,
         );
+    }
+    /// Sets the most live peers a stream holds once it is ready, for streams
+    /// prepared from now on; `None` for the default of 32.
+    pub fn set_stream_peers(&self, peers: Option<u32>) {
+        self.stream_peers
+            .store(peers.unwrap_or(0), Ordering::Relaxed);
     }
     pub fn set_budget(&self, bytes: Option<u64>) {
         self.cache.set(bytes);
@@ -1094,7 +1121,11 @@ impl StreamTask {
             chosen.bitrate_bps,
             false,
             false,
+            false,
         );
+        // The number of tunnels the peer limits were last set for; `None`
+        // until the stream is ready, when they are first set.
+        let mut limits_for: Option<usize> = None;
         let mut history: HashMap<u32, VecDeque<(Instant, u64)>> = HashMap::new();
         // Hands verified pieces to the cache for as long as the stream lives.
         let _hand_off = self.stream.duty.clone().map(|duty| {
@@ -1219,6 +1250,7 @@ impl StreamTask {
                 rate,
                 ready,
                 spare_work,
+                limits_for.is_some() && chosen.handle.peers_full(),
             );
             for action in actions {
                 match action {
@@ -1255,6 +1287,29 @@ impl StreamTask {
                 }
             }
             self.stream.ejected.store(pool.ejected(), Ordering::Relaxed);
+            // From ready on the stream holds at most its limit of live
+            // peers, each tunnel its share of them. The first time, those
+            // beyond the limit are let go, each tunnel keeping its fastest;
+            // afterwards the share follows the number of tunnels, for new
+            // peers only.
+            if ready {
+                let circuits = chosen.handle.tunnel_stats().len();
+                if limits_for != Some(circuits) {
+                    let limit = self.stream.stream_peers;
+                    chosen
+                        .handle
+                        .set_peer_limits(Some(peer_share(limit, circuits)), Some(limit));
+                    if limits_for.is_none() {
+                        let live = chosen
+                            .handle
+                            .live()
+                            .map_or(0, |live| live.stats_snapshot().peer_stats.live);
+                        self.stream.peers_at_ready.store(live, Ordering::Relaxed);
+                        chosen.handle.trim_peers();
+                    }
+                    limits_for = Some(circuits);
+                }
+            }
         }
     }
 
@@ -1829,6 +1884,20 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_share_is_one_at_32_circuits_and_two_at_16_or_fewer() {
+        assert_eq!(peer_share(32, 32), 1);
+        assert_eq!(peer_share(32, 16), 2);
+        // Never more than two, though 20 circuits of two would hold 40:
+        // the stream's own limit keeps the total at 32.
+        assert_eq!(peer_share(32, 20), 2);
+        assert_eq!(peer_share(32, 4), 2);
+        assert_eq!(peer_share(32, 0), 2);
+        // A limit below the number of circuits: one each.
+        assert_eq!(peer_share(1, 2), 1);
+        assert_eq!(STREAM_PEERS, 32);
+    }
 
     #[test]
     fn info_hashes_are_40_hex_in_any_case() {

@@ -1269,3 +1269,68 @@ async fn a_film_of_unknown_length_waits_for_the_ten_seconds() {
     let st = support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
     assert!(st.buffered_s >= 10.0, "{st:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_swarm_loses_no_peer_at_ready() {
+    let swarm = support::Swarm::new(32 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(
+        &engine,
+        &id,
+        |s| s.state == State::Ready && s.peers_at_ready > 0,
+        WAIT,
+    )
+    .await;
+    assert_eq!(st.peers_at_ready, 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let st = engine.status(&id).unwrap();
+    assert_eq!((st.peers_live, st.peers_let_go), (1, 0), "{st:?}");
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stream_holds_its_limit_after_ready() {
+    use sha2::{Digest, Sha256};
+    let swarm = support::Swarm::new(32 << 20).await;
+    let second = swarm.add_seeder().await;
+    let transport = support::LoopbackTransport::naming(vec![swarm.seeder_addr(), second]);
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    // One peer for the whole stream, where two seeders answer.
+    engine.set_stream_peers(Some(1));
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(
+        &engine,
+        &id,
+        |s| s.state == State::Ready && s.peers_at_ready > 0,
+        WAIT,
+    )
+    .await;
+    // The second seeder was let go at ready, or turned away just after.
+    let st = support::wait_for(&engine, &id, |s| s.peers_live <= 1, Duration::from_secs(2)).await;
+    assert!(st.peers_let_go + st.answers_turned_away >= 1, "{st:?}");
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(5) {
+        let st = engine.status(&id).unwrap();
+        assert!(st.peers_live <= 1, "more than the stream may hold: {st:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // And the film still arrives whole.
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    let mut read = 0u64;
+    while read < 32 << 20 {
+        let n = reader.read(&mut buf).await.unwrap();
+        assert!(n > 0, "the stream ended at {read}");
+        hasher.update(&buf[..n]);
+        read += n as u64;
+    }
+    let hash: [u8; 32] = hasher.finalize().into();
+    assert_eq!(hash, swarm.sha256());
+    engine.clear_cache().await;
+}

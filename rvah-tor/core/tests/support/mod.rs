@@ -52,6 +52,10 @@ pub struct Swarm {
     info_hash: String,
     /// In the torrent's file order.
     files: Vec<SeedFile>,
+    /// What the torrent was made from: the file, or the folder of files.
+    source: PathBuf,
+    /// Further seeders of the same torrent; see `add_seeder`.
+    more: std::sync::Mutex<Vec<Arc<Session>>>,
 }
 
 impl Swarm {
@@ -149,7 +153,55 @@ impl Swarm {
             addr,
             info_hash: torrent.info_hash().as_string(),
             files: ordered,
+            source,
+            more: Default::default(),
         }
+    }
+
+    /// One more seeder of the same torrent, serving the same files, on its
+    /// own loopback address.
+    pub async fn add_seeder(&self) -> SocketAddr {
+        let n = self.more.lock().unwrap().len();
+        let seeder = Session::new_with_opts(
+            self.dir.path().join(format!("seeder-{n}")),
+            SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                    enable_upnp_port_forwarding: false,
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                persistence: None,
+                tracker_fetch: None,
+                disable_upload: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = seeder.listen_addr().expect("the seeder listens");
+        let (torrent, handle) = seeder
+            .create_and_serve_torrent(
+                &self.source,
+                CreateTorrentOptions {
+                    piece_length: Some(PIECE_LENGTH),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle.wait_until_initialized().await.unwrap();
+        assert!(handle.stats().finished, "the seeder holds every piece");
+        assert_eq!(
+            torrent.info_hash().as_string(),
+            self.info_hash,
+            "the same torrent"
+        );
+        self.more.lock().unwrap().push(seeder);
+        addr
     }
 
     /// The seeder's loopback address.
@@ -212,6 +264,9 @@ impl Swarm {
 impl Drop for Swarm {
     fn drop(&mut self) {
         self.seeder.cancellation_token().cancel();
+        for seeder in self.more.lock().unwrap().iter() {
+            seeder.cancellation_token().cancel();
+        }
     }
 }
 
