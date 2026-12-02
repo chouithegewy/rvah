@@ -68,7 +68,7 @@ Three things stand in the way:
 - The rules for copies of late blocks. Fewer peers already cut the waste;
   look again after measuring.
 - The number of circuits (32, decided 2026-11-30) and the pool's rules,
-  apart from one change to growth (below).
+  apart from two changes (below).
 - Keeping the fastest peers over time beyond what the pool's rotation of
   weak circuits already does.
 - A file too heavy for the read-ahead (in the measurements note): separate.
@@ -171,12 +171,17 @@ with the costs above. Phase 1 below would ease its slow start.
      each): the 32 pulled a fifth more (see
      [circuits and read-ahead](../../../rvah-tor/docs/measurements/2026-11-shield-circuits.md)).
 4. **The trim, once, at ready, and only if more than 32 peers are live.**
-   - Each circuit keeps its fastest peers, up to its share. Speed is the
+   - Each circuit keeps its best peers, up to its share. A peer with the
+     whole file comes before one with part of it; then the faster, by the
      scheduler's measured speed (`peer_speed` in
      `vendor/librqbit/src/urgent.rs`); peers of unknown speed rank last.
    - The rest are let go.
-   - A peer is never let go while it holds a piece of the read-ahead that
-     none of the kept peers has.
+   - No piece of the read-ahead is left without a holder: where none of the
+     kept peers has it, its best holder stays too, whatever the limit. The
+     stream is full afterwards and dials nobody, so such a piece would not
+     arrive.
+   - A peer whose circuit the pool has just removed is not counted: it is
+     on its way out.
    - A circuit left without a peer takes one under rule 5.
    - A small swarm, with 32 peers or fewer, loses none, however they are
      spread.
@@ -197,16 +202,24 @@ with the costs above. Phase 1 below would ease its slow start.
 6. **Refill as today.** A new peer goes to the circuit with the fewest. So
    a circuit the pool opens or replaces after ready gets an address known
    to answer, often one the trim let go.
-7. **One change to the pool:** after ready it does not grow while the
-   stream holds all the peers it may.
-   - New circuits could then take no peers, so the step would be judged
-     useless.
-   - A useless step stops growth for the rest of the stream
-     (`growth_stopped` in `core/src/pool.rs`), and the next shrink after a
-     full minute would then leave it stuck with four circuits.
-   - Shrinking and rotation are unchanged. At one peer per circuit, the
-     rotation of weak circuits also replaces slow peers, as it did in the
-     measured runs (18 to 48 circuits replaced a run at 32 × 1).
+7. **Two changes to the pool,** both from ready on.
+   - **It does not grow where more circuits would add no peer:** while the
+     stream holds all the peers it may, or while its circuits already have
+     a place for every one of them (sixteen circuits of two).
+     - New circuits could then take no peers, so the step would be judged
+       useless.
+     - A useless step stops growth for the rest of the stream
+       (`growth_stopped` in `core/src/pool.rs`), and the next shrink after
+       a full minute would then leave it stuck with four circuits.
+     - So after its first shrink the pool lives between four and sixteen
+       circuits, with two peers each.
+   - **A circuit that holds no peer while the stream is full is not
+     rated.** It can get no peer, so its silence says nothing about it.
+     Replaced as weak, its replacement would do no better, and after four
+     such replacements the pool stops replacing weak circuits altogether.
+   - Shrinking and the rest of rotation are unchanged. At one peer per
+     circuit, the rotation of weak circuits also replaces slow peers, as it
+     did in the measured runs (18 to 48 circuits replaced a run at 32 × 1).
 
 ### Blame for a bad block
 
@@ -333,14 +346,28 @@ Each phase gets a fresh review before merging, as before.
 - **32:** the best measured on the Shield. 24 and 48 were not tried.
 - **The limit is for the stream, and the trim acts only above it** (after
   the builder check). A circuit's share (one at 32 circuits, at most two)
-  keeps peers spread, so no circuit sits empty and is rotated for nothing.
+  keeps new peers spread. Peers that came before ready stay where they
+  are, so a circuit can still sit empty in a full stream; the pool does not
+  rate such a circuit (after the review of phase 2).
 - **Ready is the moment to trim, all at once.** If the measurements show a
   dip just after ready, it can go in steps.
 - **Peers set aside wait a fixed 10 s, not a growing one,** and get one
   try per free place (after the builder check). The order is turned away,
   then let go, then never tried.
-- **No growth after ready while the stream is full** (after the builder
-  check), so that the pool cannot get stuck small.
+- **No growth after ready where it would add no peer** (after the builder
+  check and the review of phase 2), so that the pool cannot get stuck
+  small.
+- **After a shrink to four circuits the stream holds eight peers,** two a
+  circuit, until the pool grows again; before, four circuits held up to
+  24. This sits against "fewer peers on a small swarm" for the time after
+  a shrink. It stands for now: at four circuits the circuits set the
+  speed, more than two peers a circuit did not deliver more in the
+  measurements, and with two a circuit every growth step brings peers
+  with it. The owner may want it otherwise; the ten-minute runs will show
+  what it costs.
+- **A seeder is kept before a faster peer with part of the file** (after
+  the review of phase 2): the stream dials nobody while it is full, and
+  what the player needs later only the seeders have.
 - **The first bad block moves a peer, the second bans it** (after the
   builder check). The circuit takes the blame first, since an exit can
   change blocks.

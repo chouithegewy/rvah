@@ -574,8 +574,12 @@ No code. Every result goes into
   (set back at the end), with the Ubuntu ISO's hash and the test films'
   hashes on the command line only:
   - top speed, 180 s, 3 rounds;
-  - playback at 40 Mbit/s (120 s behind a 30 s buffer), 3 rounds;
-  - playback at 25 Mbit/s for 10 minutes, 1 round;
+  - playback at 40 Mbit/s (120 s behind a 30 s buffer), 3 rounds, noting
+    the seconds just after ready (the trim drops what about 170 peers had
+    in flight);
+  - playback at 25 Mbit/s and at 40 Mbit/s for 10 minutes each, 1 round:
+    the pool shrinks and grows again, which the review of phase 2 found
+    could leave a stream on eight peers;
   - Tears of Steel and Sintel, 5 rounds each.
 
   Expected, from the design's Measuring:
