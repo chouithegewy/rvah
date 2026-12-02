@@ -24,12 +24,27 @@ pub(crate) type InflightRequest = ChunkInfo;
 pub(crate) type PeerRx = UnboundedReceiver<WriterRequest>;
 pub(crate) type PeerTx = UnboundedSender<WriterRequest>;
 
+/// Why a peer that answered was closed by us, when it was not for anything
+/// it did: it is known to answer, and is dialled again before addresses
+/// never tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Release {
+    /// Its tunnel, or the stream, already held all the peers it may.
+    TurnedAway,
+    /// It was slower than the peers kept when the stream came down to its
+    /// limit.
+    LetGo,
+}
+
 #[derive(Debug)]
 pub(crate) struct Peer {
     pub addr: SocketAddr,
     state: PeerState,
     pub stats: stats::atomic::PeerStats,
     pub outgoing_address: Option<SocketAddr>,
+    /// Set when we close the connection for want of room or as slower:
+    /// its end is then no error.
+    pub release: Option<Release>,
 }
 
 impl Peer {
@@ -49,6 +64,7 @@ impl Peer {
             state,
             stats: Default::default(),
             outgoing_address: None,
+            release: None,
         }
     }
 
@@ -58,6 +74,7 @@ impl Peer {
             outgoing_address: Some(addr),
             stats: Default::default(),
             state: Default::default(),
+            release: None,
         }
     }
 

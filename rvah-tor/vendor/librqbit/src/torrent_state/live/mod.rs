@@ -173,6 +173,10 @@ impl TorrentStateLocked {
 
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 
+/// How long an address known to answer waits before it is dialled again:
+/// a fixed pause, not the growing wait an error earns.
+const KNOWN_WAIT: Duration = Duration::from_secs(10);
+
 pub enum AddIncomingPeerResult {
     Added,
     AlreadyActive,
@@ -198,6 +202,10 @@ pub struct TorrentStateLive {
     // The queue for peer manager to connect to them.
     peer_queue_tx: UnboundedSender<SocketAddr>,
 
+    /// Addresses known to answer, closed by us for want of room or as
+    /// slower: dialled again before the queue above, one per free place.
+    known: crate::known_queue::KnownQueue,
+
     finished_notify: Notify,
     new_pieces_notify: Notify,
 
@@ -221,6 +229,12 @@ impl TorrentStateLive {
     /// Peers that had nothing to ask for look again.
     pub(crate) fn wake_requesters(&self) {
         self.new_pieces_notify.notify_waiters();
+    }
+    /// How many times a peer's connection ended in an error.
+    #[cfg(test)]
+    pub(crate) fn peer_errors(&self, addr: SocketAddr) -> Option<u32> {
+        self.peers
+            .with_peer(addr, |p| p.stats.counters.errors.load(Ordering::Relaxed))
     }
     pub(crate) fn set_urgent(&self, cfg: crate::UrgentConfig) -> anyhow::Result<()> {
         // A player's every read hands its schedule over again. With the same
@@ -378,6 +392,7 @@ impl TorrentStateLive {
             )),
             new_pieces_notify: Notify::new(),
             peer_queue_tx,
+            known: Default::default(),
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
@@ -715,7 +730,24 @@ impl TorrentStateLive {
     ) -> crate::Result<()> {
         let state = self;
         loop {
-            let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
+            let changed = state.shared.tunnels.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            // Addresses known to answer first, each in a place kept for it.
+            if state.dial_known().await? {
+                // Some wait for a place: no address never tried goes first.
+                tokio::select! {
+                    biased;
+                    _ = state.known.notify.notified() => {}
+                    _ = &mut changed => {}
+                }
+                continue;
+            }
+            let addr = tokio::select! {
+                biased;
+                _ = state.known.notify.notified() => continue,
+                addr = peer_queue_rx.recv() => addr.ok_or(Error::TorrentIsNotLive)?,
+            };
             if state.shared.options.disable_upload() && state.is_finished_and_no_active_streams() {
                 debug!(?addr, "ignoring peer as we are finished");
                 state.peers.mark_peer_not_needed(addr);
@@ -773,7 +805,20 @@ impl TorrentStateLive {
                 if let Some(tunnel) = state.shared.tunnels.assign(addr) {
                     break Some(tunnel);
                 }
-                changed.await;
+                // An address known to answer came meanwhile: it goes first,
+                // and this one takes its turn in the queue again.
+                if !state.known.is_empty() {
+                    state
+                        .peer_queue_tx
+                        .send(addr)
+                        .map_err(|_| Error::TorrentIsNotLive)?;
+                    break None;
+                }
+                tokio::select! {
+                    biased;
+                    _ = changed => {}
+                    _ = state.known.notify.notified() => {}
+                }
             };
             let Some(tunnel) = tunnel else {
                 continue;
@@ -788,6 +833,32 @@ impl TorrentStateLive {
                 ),
             );
         }
+    }
+
+    /// Dials the addresses known to answer while there are places kept for
+    /// them, one each. Returns whether some are left waiting for a place.
+    async fn dial_known(self: &Arc<Self>) -> crate::Result<bool> {
+        while let Some((addr, why)) = self.known.pop() {
+            if self.shared.options.disable_upload() && self.is_finished_and_no_active_streams() {
+                self.peers.mark_peer_not_needed(addr);
+                continue;
+            }
+            if self.shared.tunnels.assigned(addr) {
+                continue;
+            }
+            let Some(lease) = self.shared.tunnels.assign_known(addr) else {
+                self.known.push_front(addr, why);
+                return Ok(true);
+            };
+            let permit = self.peer_semaphore.clone().acquire_owned().await?;
+            self.shared.peer_policy.add_answers_dialled_again();
+            self.spawn(
+                debug_span!(parent: self.shared.span.clone(), "manage_peer", peer = ?addr),
+                format!("[{}][addr={addr}]manage_peer", self.shared.id),
+                aframe!(self.clone().task_manage_outgoing_peer(addr, permit, lease)),
+            );
+        }
+        Ok(false)
     }
 
     pub fn torrent(&self) -> &ManagedTorrentShared {
@@ -1317,11 +1388,18 @@ struct PeerHandler {
 
 impl PeerConnectionHandler for &'_ PeerHandler {
     fn on_connected(&self, connection_time: Duration) {
-        // Its tunnel filled up while this address was being tried: one
-        // peer too many. It is let go, and stays known as one that answers.
+        // Its tunnel, or the stream, filled up while this address was being
+        // tried: one peer too many. It is let go, without counting as an
+        // error, and is dialled again as one known to answer.
         if let Some(tunnel) = &self.tunnel
             && !tunnel.lock().connected()
         {
+            self.state
+                .peers
+                .with_peer_mut(self.addr, "turned_away", |p| {
+                    p.release = Some(crate::torrent_state::live::peer::Release::TurnedAway)
+                });
+            self.state.shared.peer_policy.add_answers_turned_away();
             let _ = self.tx.send(WriterRequest::Disconnect(Ok(())));
         }
         self.counters
@@ -1612,6 +1690,7 @@ impl PeerHandler {
 
         // Drop ownership before retrying, and do not retain a tunnel slot during backoff.
         drop(lease);
+        let release = pe.value_mut().release.take();
         if removed {
             pe.value_mut().set_state(PeerState::Queued, peers);
             drop(pe);
@@ -1619,6 +1698,24 @@ impl PeerHandler {
                 .peer_queue_tx
                 .send(handle)
                 .map_err(|_| Error::TorrentIsNotLive)?;
+            return Ok(());
+        }
+        // Closed by us for want of room, or as slower than the peers kept:
+        // no error and no growing wait. After a fixed one it is dialled
+        // again, before the addresses never tried.
+        if let Some(why) = release {
+            pe.value_mut().set_state(PeerState::Queued, peers);
+            drop(pe);
+            let state = self.state.clone();
+            self.state.clone().spawn(
+                debug_span!(parent: self.state.shared.span.clone(), "known_wait", peer = ?handle),
+                format!("[{}][addr={}]known_wait", self.state.shared.id, handle),
+                async move {
+                    tokio::time::sleep(KNOWN_WAIT).await;
+                    state.known.push(handle, why);
+                    Ok::<_, Error>(())
+                },
+            );
             return Ok(());
         }
         let _error = match error {

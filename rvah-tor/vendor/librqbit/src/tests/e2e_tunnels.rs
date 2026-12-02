@@ -259,3 +259,228 @@ async fn four_tunnels_download_announce_and_remove() -> anyhow::Result<()> {
     .await??;
     Ok(())
 }
+
+/// Connects each address to the seed it stands for, and counts the connects
+/// per address.
+#[derive(Clone)]
+struct Routes {
+    to: Arc<std::collections::HashMap<SocketAddr, SocketAddr>>,
+    calls: Arc<Mutex<std::collections::HashMap<SocketAddr, usize>>>,
+}
+impl PeerConnector for Routes {
+    fn connect(
+        &self,
+        addr: SocketAddr,
+    ) -> futures::future::BoxFuture<'static, std::io::Result<BoxPeerStream>> {
+        *self.calls.lock().unwrap().entry(addr).or_default() += 1;
+        let seed = self.to.get(&addr).copied();
+        async move {
+            let seed = seed.ok_or_else(|| std::io::Error::other("no such test peer"))?;
+            Ok(Box::new(tokio::net::TcpStream::connect(seed).await?) as BoxPeerStream)
+        }
+        .boxed()
+    }
+}
+
+/// Peers with nothing to exchange stay connected through a test: the read
+/// timeout (10 s by default) is far longer than the test, since keep-alives
+/// come only every 120 s.
+fn idle_but_alive() -> crate::PeerConnectionOptions {
+    crate::PeerConnectionOptions {
+        read_write_timeout: Some(Duration::from_secs(300)),
+        ..Default::default()
+    }
+}
+
+/// Two seeds of one torrent, each behind its own address, and a client
+/// with one tunnel that holds one peer and tries many addresses at once:
+/// one seed's answer is turned away.
+struct TurnAway {
+    client: Arc<Session>,
+    seeds: Vec<Arc<Session>>,
+    handle: Arc<crate::ManagedTorrent>,
+    routes: Routes,
+    addrs: [SocketAddr; 2],
+    _dirs: Vec<tempfile::TempDir>,
+}
+impl TurnAway {
+    async fn start() -> anyhow::Result<TurnAway> {
+        let data: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir()).collect::<Result<_, _>>()?;
+        for dir in &dirs[..2] {
+            std::fs::write(dir.path().join("data"), &data)?;
+        }
+        // One single-file torrent, "data", which both seeds serve from their
+        // own copy: a torrent made from a folder is named after the folder.
+        let torrent = create_torrent(
+            &dirs[0].path().join("data"),
+            CreateTorrentOptions {
+                piece_length: Some(64 * 1024),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await?;
+        let mut seeds = Vec::new();
+        for dir in &dirs[..2] {
+            let seed = Session::new_with_opts(
+                dir.path().into(),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    disable_local_service_discovery: true,
+                    listen: Some(crate::listen::ListenerOptions {
+                        listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            seed.add_torrent(
+                AddTorrent::from_bytes(torrent.as_bytes()?),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    peer_opts: Some(idle_but_alive()),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .unwrap()
+            .wait_until_completed()
+            .await?;
+            seeds.push(seed);
+        }
+        let addrs: [SocketAddr; 2] = [
+            (Ipv4Addr::LOCALHOST, 1).into(),
+            (Ipv4Addr::LOCALHOST, 2).into(),
+        ];
+        let routes = Routes {
+            to: Arc::new(
+                addrs
+                    .iter()
+                    .zip(&seeds)
+                    .map(|(a, s)| (*a, s.listen_addr().unwrap()))
+                    .collect(),
+            ),
+            calls: Default::default(),
+        };
+        let client = Session::new_with_opts(
+            dirs[2].path().into(),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                disable_local_service_discovery: true,
+                listen: None,
+                connect: Some(ConnectionOptions {
+                    custom_connector: Some(Arc::new(Refuse)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let handle = client
+            .add_torrent(
+                AddTorrent::from_bytes(torrent.as_bytes()?),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    tunnels: vec![TunnelSpec {
+                        peer_id: librqbit_core::hash_id::Id20::new([b'A'; 20]),
+                        connector: Arc::new(routes.clone()),
+                        tracker_fetch: None,
+                    }],
+                    peers_per_tunnel: Some(1),
+                    attempts_per_tunnel: Some(32),
+                    initial_peers: Some(addrs.to_vec()),
+                    keep_peers_when_window_complete: true,
+                    peer_opts: Some(idle_but_alive()),
+                    ..Default::default()
+                }),
+            )
+            .await?
+            .into_handle()
+            .unwrap();
+        handle.wait_until_initialized().await?;
+        // Nothing is fetched: the peers only have to stay.
+        handle.set_piece_window(&[])?;
+        client.unpause(&handle).await?;
+        Ok(TurnAway {
+            client,
+            seeds,
+            handle,
+            routes,
+            addrs,
+            _dirs: dirs,
+        })
+    }
+    fn live(&self) -> u32 {
+        self.handle
+            .live()
+            .map_or(0, |l| l.stats_snapshot().peer_stats.live)
+    }
+    async fn until(&self, within: Duration, ok: impl Fn(&Self) -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            if ok(self) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ok(self)
+    }
+    async fn stop(self) {
+        self.client.stop().await;
+        for seed in self.seeds {
+            seed.stop().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_turned_away_is_dialled_again_once_a_place_frees() -> anyhow::Result<()> {
+    let t = TurnAway::start().await?;
+    assert!(
+        t.until(Duration::from_secs(10), |t| t.live() == 1
+            && t.handle.peer_policy_stats().answers_turned_away == 1)
+            .await,
+        "one peer live and one answer turned away"
+    );
+    t.handle.add_tunnel(TunnelSpec {
+        peer_id: librqbit_core::hash_id::Id20::new([b'B'; 20]),
+        connector: Arc::new(t.routes.clone()),
+        tracker_fetch: None,
+    })?;
+    assert!(
+        t.until(Duration::from_secs(15), |t| t.live() == 2
+            && t.handle.peer_policy_stats().answers_dialled_again == 1)
+            .await,
+        "the address turned away is dialled again and live: {} live, {:?}",
+        t.live(),
+        t.handle.peer_policy_stats()
+    );
+    let live = t.handle.live().unwrap();
+    for addr in t.addrs {
+        assert_eq!(live.peer_errors(addr), Some(0), "no error counted for {addr}");
+    }
+    t.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_is_not_redialled_while_no_place_is_free() -> anyhow::Result<()> {
+    let t = TurnAway::start().await?;
+    assert!(
+        t.until(Duration::from_secs(10), |t| t.live() == 1
+            && t.handle.peer_policy_stats().answers_turned_away == 1)
+            .await
+    );
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(t.handle.peer_policy_stats().answers_dialled_again, 0);
+    let calls = t.routes.calls.lock().unwrap().clone();
+    assert_eq!(calls.values().sum::<usize>(), 2, "each address dialled once: {calls:?}");
+    assert_eq!(t.live(), 1);
+    t.stop().await;
+    Ok(())
+}

@@ -37,6 +37,12 @@ pub(crate) struct PeerPolicyCounters {
 }
 
 impl PeerPolicyCounters {
+    pub fn add_answers_turned_away(&self) {
+        self.answers_turned_away.fetch_add(1, Relaxed);
+    }
+    pub fn add_answers_dialled_again(&self) {
+        self.answers_dialled_again.fetch_add(1, Relaxed);
+    }
     pub fn snapshot(&self) -> PeerPolicyStats {
         PeerPolicyStats {
             answers_turned_away: self.answers_turned_away.load(Relaxed),

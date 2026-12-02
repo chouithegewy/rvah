@@ -133,6 +133,7 @@ pub mod urgent;
 
 pub use urgent::{Urgency, UrgentConfig, UrgentStats};
 
+mod known_queue;
 mod peer_policy;
 
 pub use peer_policy::PeerPolicyStats;
