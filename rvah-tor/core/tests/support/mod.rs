@@ -329,6 +329,8 @@ pub struct LoopbackTransport {
     /// Addresses that never answer: a connection to one neither succeeds nor
     /// fails, as through an exit whose target drops what it is sent.
     unanswering: Arc<Vec<SocketAddr>>,
+    /// A peer whose blocks arrive spoilt the first time; see [`Spoiling`].
+    spoiler: Option<SocketAddr>,
 }
 
 impl LoopbackTransport {
@@ -378,6 +380,15 @@ impl LoopbackTransport {
         LoopbackTransport::build(peers, 0, None)
     }
 
+    /// A ready transport whose trackers name `peers`. On every connection to
+    /// `spoiler`, each block arrives with a byte changed the first time it
+    /// is sent, and as it was sent after that.
+    pub fn spoiling(peers: Vec<SocketAddr>, spoiler: SocketAddr) -> Arc<LoopbackTransport> {
+        let mut transport = LoopbackTransport::build(peers, 0, None);
+        Arc::get_mut(&mut transport).unwrap().spoiler = Some(spoiler);
+        transport
+    }
+
     /// A ready transport to `seeder` that refuses every connection until
     /// `swaps` calls of `swap_group`.
     pub fn refusing_until_swaps(seeder: SocketAddr, swaps: usize) -> Arc<LoopbackTransport> {
@@ -409,6 +420,7 @@ impl LoopbackTransport {
             throttle_bps: None,
             delay: None,
             unanswering: Arc::default(),
+            spoiler: None,
         })
     }
 
@@ -444,6 +456,7 @@ struct LoopbackConnector {
     throttle_bps: Option<u64>,
     delay: Option<Duration>,
     unanswering: Arc<Vec<SocketAddr>>,
+    spoiler: Option<SocketAddr>,
 }
 
 impl PeerConnector for LoopbackConnector {
@@ -459,6 +472,7 @@ impl PeerConnector for LoopbackConnector {
         let throttle = self.throttle_bps;
         let delay = self.delay;
         let unanswering = self.unanswering.contains(&addr);
+        let spoilt = self.spoiler == Some(addr);
         async move {
             if unanswering {
                 return std::future::pending().await;
@@ -476,6 +490,9 @@ impl PeerConnector for LoopbackConnector {
                 ));
             }
             let stream = tokio::net::TcpStream::connect(addr).await?;
+            if spoilt {
+                return Ok(Box::new(Spoiling::new(stream)) as BoxPeerStream);
+            }
             if let (Some(bytes_per_s), Some(delay)) = (throttle, delay) {
                 return Ok(Box::new(far_away(stream, bytes_per_s, delay)) as BoxPeerStream);
             }
@@ -612,6 +629,109 @@ impl AsyncWrite for Cuttable {
     }
 }
 
+/// A connection on which every block the far end sends has its first byte
+/// changed, the first time that block comes on this connection: a peer that
+/// sends bad data, or an exit that tampers with it. The same block sent
+/// again arrives as it was sent.
+struct Spoiling {
+    inner: tokio::net::TcpStream,
+    /// Bytes of the peer's handshake still to pass.
+    handshake: usize,
+    /// The start of the message being read: its length, its id and, for a
+    /// piece message, the piece index and offset.
+    header: Vec<u8>,
+    /// Bytes of the current message still to pass.
+    body: usize,
+    /// The next byte is the first of a block to change.
+    spoil_next: bool,
+    /// The blocks sent so far, as (piece, offset).
+    seen: std::collections::HashSet<(u32, u32)>,
+}
+
+impl Spoiling {
+    fn new(inner: tokio::net::TcpStream) -> Spoiling {
+        Spoiling {
+            inner,
+            // The length byte, the 19-byte protocol name, 8 reserved bytes,
+            // the info hash and the peer id.
+            handshake: 68,
+            header: Vec::new(),
+            body: 0,
+            spoil_next: false,
+            seen: Default::default(),
+        }
+    }
+
+    /// One byte from the far end, in order.
+    fn pass(&mut self, byte: &mut u8) {
+        if self.handshake > 0 {
+            self.handshake -= 1;
+            return;
+        }
+        if self.body > 0 {
+            if std::mem::take(&mut self.spoil_next) {
+                *byte ^= 0xff;
+            }
+            self.body -= 1;
+            return;
+        }
+        self.header.push(*byte);
+        let word = |at: usize, h: &[u8]| u32::from_be_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
+        match self.header.len() {
+            // A keep-alive is a length of zero and nothing more.
+            4 if word(0, &self.header) == 0 => self.header.clear(),
+            // Anything but a piece message (id 7) passes as it is.
+            5 if self.header[4] != 7 => {
+                self.body = word(0, &self.header) as usize - 1;
+                self.header.clear();
+            }
+            13 => {
+                let (index, begin) = (word(5, &self.header), word(9, &self.header));
+                self.body = word(0, &self.header) as usize - 9;
+                self.spoil_next = self.body > 0 && self.seen.insert((index, begin));
+                self.header.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl AsyncRead for Spoiling {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = result {
+            for byte in &mut buf.filled_mut()[before..] {
+                this.pass(byte);
+            }
+        }
+        result
+    }
+}
+
+impl AsyncWrite for Spoiling {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// A connection that reads no faster than `bytes_per_s` (with a 16 KiB
 /// allowance), so that bytes trickle in steadily.
 struct Throttled {
@@ -682,6 +802,7 @@ impl Transport for LoopbackTransport {
             throttle_bps: self.throttle_bps,
             delay: self.delay,
             unanswering: self.unanswering.clone(),
+            spoiler: self.spoiler,
         })
     }
 

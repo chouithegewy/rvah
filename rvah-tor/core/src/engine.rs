@@ -1166,6 +1166,14 @@ impl StreamTask {
                 self.die(DeadReason::Stalled).await;
                 return;
             }
+            // A tunnel a bad block came through was removed, since its exit
+            // may have changed the block: a fresh one takes its place.
+            for _ in 0..chosen.handle.take_replaced_circuits() {
+                if chosen.handle.add_tunnel(self.tunnel_spec()).is_err() {
+                    self.die(DeadReason::Stalled).await;
+                    return;
+                }
+            }
             let now = epoch + epoch.elapsed().div_f64(self.ladder_scale.max(0.000001));
             let tunnels = chosen.handle.tunnel_stats();
             let ids: HashSet<_> = tunnels.iter().map(|t| t.id.0).collect();

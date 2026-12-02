@@ -1364,3 +1364,47 @@ async fn a_stream_at_its_limit_loses_no_peer_when_ready_ejects_silent_tunnels() 
     assert_eq!((st.peers_live, st.peers_let_go), (10, 0), "{st:?}");
     engine.clear_cache().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_spoils_blocks_is_struck_then_banned_and_the_film_arrives_whole() {
+    use sha2::{Digest, Sha256};
+    // A film twice the cache: it is fetched as it is read, so that most of
+    // it is still to come when the spoiler's first bad blocks are traced.
+    const FILM: u64 = 128 << 20;
+    let swarm = support::Swarm::new(FILM).await;
+    let honest = swarm.add_seeder().await;
+    let spoiler = swarm.add_seeder().await;
+    // Three seeders. What the third sends has a byte changed on the way,
+    // the first time each block comes on a connection: a peer that sends
+    // bad data, or an exit that tampers.
+    let transport = support::LoopbackTransport::spoiling(
+        vec![swarm.seeder_addr(), honest, spoiler],
+        spoiler,
+    );
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    let mut read = 0u64;
+    while read < FILM {
+        let n = reader.read(&mut buf).await.unwrap();
+        assert!(n > 0, "the stream ended at {read}");
+        hasher.update(&buf[..n]);
+        read += n as u64;
+    }
+    // Nothing spoilt reaches the player.
+    let hash: [u8; 32] = hasher.finalize().into();
+    assert_eq!(hash, swarm.sha256());
+    let st = engine.status(&id).unwrap();
+    assert!(st.failed_checks >= 1, "{st:?}");
+    // Its bad blocks came through one tunnel, which was replaced, and then
+    // through another: its own doing.
+    assert_eq!(st.peers_banned, 1, "{st:?}");
+    assert!(st.peers_struck >= 2, "{st:?}");
+    assert!(st.circuits_replaced_for_bad_blocks >= 2, "{st:?}");
+    engine.clear_cache().await;
+}
