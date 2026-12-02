@@ -219,6 +219,8 @@ struct Stream {
     first_buffer: std::sync::atomic::AtomicBool,
     /// The player's typical reading rate in bit/s, once one was measured.
     measured_bps: std::sync::atomic::AtomicU64,
+    /// Live peers when the stream first became ready.
+    peers_at_ready: AtomicU32,
     /// Cache duty for this stream, when a cache is attached.
     duty: Option<Arc<DutyShared>>,
 }
@@ -410,6 +412,7 @@ impl Engine {
             inflow: Mutex::default(),
             first_buffer: std::sync::atomic::AtomicBool::new(false),
             measured_bps: std::sync::atomic::AtomicU64::new(0),
+            peers_at_ready: AtomicU32::new(0),
             duty: lock(&self.cache_sink).clone().map(|sink| {
                 Arc::new(DutyShared {
                     sink,
@@ -479,6 +482,14 @@ impl Engine {
             cache_missed_pieces: 0,
             cache_fill_bytes: 0,
             cache_staged_bytes: 0,
+            peers_at_ready: stream.peers_at_ready.load(Ordering::Relaxed),
+            peers_let_go: 0,
+            answers_turned_away: 0,
+            answers_dialled_again: 0,
+            failed_checks: 0,
+            peers_struck: 0,
+            peers_banned: 0,
+            circuits_replaced_for_bad_blocks: 0,
             dead_reason: None,
         };
 
@@ -524,6 +535,14 @@ impl Engine {
                 status.repeated_blocks = waste.raced_blocks;
                 status.timed_out_blocks = waste.timed_out_blocks;
                 status.unscheduled_requests = waste.unscheduled_requests;
+                let peers = chosen.handle.peer_policy_stats();
+                status.peers_let_go = peers.peers_let_go;
+                status.answers_turned_away = peers.answers_turned_away;
+                status.answers_dialled_again = peers.answers_dialled_again;
+                status.failed_checks = peers.failed_checks;
+                status.peers_struck = peers.peers_struck;
+                status.peers_banned = peers.peers_banned;
+                status.circuits_replaced_for_bad_blocks = peers.circuits_replaced;
                 status.read_ahead_s = f32::from_bits(stream.read_ahead_s.load(Ordering::Relaxed));
                 if let Some(duty) = &stream.duty {
                     let duty = lock(&duty.state);

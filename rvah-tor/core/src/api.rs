@@ -216,6 +216,31 @@ pub struct StreamStatus {
     /// Room taken by pieces fetched for the cache and not yet handed off.
     #[serde(default)]
     pub cache_staged_bytes: u64,
+    /// Live peers when the stream first became ready.
+    #[serde(default)]
+    pub peers_at_ready: u32,
+    /// Peers let go to bring the stream down to its limit.
+    #[serde(default)]
+    pub peers_let_go: u64,
+    /// Answers closed because their circuit, or the stream, held all the
+    /// peers it may.
+    #[serde(default)]
+    pub answers_turned_away: u64,
+    /// Addresses known to answer that were dialled again.
+    #[serde(default)]
+    pub answers_dialled_again: u64,
+    /// Pieces whose check failed.
+    #[serde(default)]
+    pub failed_checks: u64,
+    /// Strikes given to the senders of bad blocks.
+    #[serde(default)]
+    pub peers_struck: u64,
+    /// Peers banned for a second strike through another circuit.
+    #[serde(default)]
+    pub peers_banned: u64,
+    /// Circuits replaced because a bad block came through them.
+    #[serde(default)]
+    pub circuits_replaced_for_bad_blocks: u64,
     pub dead_reason: Option<DeadReason>,
 }
 
@@ -261,6 +286,14 @@ mod tests {
             cache_missed_pieces: 0,
             cache_fill_bytes: 0,
             cache_staged_bytes: 0,
+            peers_at_ready: 0,
+            peers_let_go: 0,
+            answers_turned_away: 0,
+            answers_dialled_again: 0,
+            failed_checks: 0,
+            peers_struck: 0,
+            peers_banned: 0,
+            circuits_replaced_for_bad_blocks: 0,
             dead_reason: None,
         }
     }
@@ -299,6 +332,14 @@ mod tests {
             "cache_missed_pieces": 0,
             "cache_fill_bytes": 0,
             "cache_staged_bytes": 0,
+            "peers_at_ready": 0,
+            "peers_let_go": 0,
+            "answers_turned_away": 0,
+            "answers_dialled_again": 0,
+            "failed_checks": 0,
+            "peers_struck": 0,
+            "peers_banned": 0,
+            "circuits_replaced_for_bad_blocks": 0,
             "dead_reason": null
         });
         let st = status();

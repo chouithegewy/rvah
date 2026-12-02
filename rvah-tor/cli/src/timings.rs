@@ -102,6 +102,14 @@ mod tests {
             cache_missed_pieces: 0,
             cache_fill_bytes: 0,
             cache_staged_bytes: 0,
+            peers_at_ready: 0,
+            peers_let_go: 0,
+            answers_turned_away: 0,
+            answers_dialled_again: 0,
+            failed_checks: 0,
+            peers_struck: 0,
+            peers_banned: 0,
+            circuits_replaced_for_bad_blocks: 0,
             dead_reason: None,
         }
     }
