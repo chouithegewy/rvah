@@ -233,13 +233,17 @@ with the costs above. Phase 1 below would ease its slow start.
    schedule had one peer.
 2. **The peer that sent the last block is no longer disconnected for it.**
    The piece's senders are still passed over for that piece while it is
-   fetched again (`hash_failed` in `urgent.rs`, unchanged).
+   fetched again, as long as others can do the work (`hash_failed` in
+   `urgent.rs`, unchanged).
 3. **When the piece passes,** each block whose digest differs from the one
    kept was bad. It names its sender and the circuit it came through.
    - The circuit is replaced at once (ejected and a new one opened, as the
      pool does), since its exit relay may have changed the block.
    - The sender is disconnected and gets a strike. It may be dialled again,
      and then reaches the engine through another circuit.
+   - A copy compared later can name a circuit that is already gone. That
+     is a strike and nothing more: the sender was moved when the circuit
+     went, and is not closed a second time for it.
 4. **A second strike is a ban.** A sender that has sent bad blocks through
    two circuits is banned:
    - disconnected;
@@ -252,9 +256,62 @@ with the costs above. Phase 1 below would ease its slow start.
    relay. A new circuit could pick the same exit as the replaced one, and
    then a second strike would wrongly land on the peer. That is unlikely,
    and costs one peer.
-6. **Memory is bounded.** Digests are kept for at most eight failed pieces,
-   the oldest dropped first. A piece that fails twice keeps both sets until
-   it passes.
+6. **Memory is bounded.** Digests are kept for at most eight failed pieces
+   and four failed copies of each (the oldest copy dropped first).
+   - A remembered piece keeps its place until it passes, as long as it is
+     still being fetched.
+   - A ninth failed piece takes the place of the oldest that the player has
+     moved away from. With none such, it is fetched again without being
+     remembered, and nobody is named for it.
+
+   (First designed as "the oldest piece dropped first". With more than
+   eight pieces failing in turn, each then lost its first copy before its
+   second came, and none was ever compared; found by test.)
+
+#### A piece that keeps failing
+
+Added in the build of phase 3. The rules above need the piece to pass once.
+A peer that spoils every block it sends, in a piece that every peer has a
+hand in, sees to it that no copy passes: nothing is ever compared, nobody
+is named, and the film stops. (Passing over all of the piece's senders
+leaves nobody to fetch it; passing over none lets the same peer spoil the
+next copy.) Found by test: 11 000 failed checks in a minute, and no
+strike.
+
+So a failed copy already says what it can:
+
+1. **A copy that came whole from one sender through one circuit names it
+   at once.** Nobody else had a hand in it. This is the piece fetched whole
+   outside the schedule, and the peer that alone holds a piece. It is
+   passed over for the next copy, if anyone else can fetch it.
+2. **From the second failed copy on, the copies are compared with each
+   other,** block by block:
+   - two senders whose versions of a block differ: one of them sent a bad
+     one, and both are doubted;
+   - a version that two peers sent alike is taken as good, and the sender
+     of another version of that block is contradicted.
+
+   The contradicted are passed over for the next copy; where nobody is
+   contradicted, the doubted. The others fetch it.
+3. **Those passed over wait for as long as the others deliver.** The
+   scheduler's own rule lets a piece's senders back in after the block
+   timeout (5 s). A big piece on slow circuits takes longer than that, and
+   the sender of the bad blocks would then spoil the end of the copy. So
+   every block of the piece that arrives from the others starts the wait
+   again; when they stop delivering, anyone may help after 5 s.
+4. **After four failed copies, one sender fetches the next alone.** Four
+   are as many as are kept, and by then the comparison is not getting
+   anywhere: with two senders only, nothing can settle which is right; and
+   peers that agree on bad data clear each other.
+   - The sender of most of the last copy is chosen, among those the
+     copies do not point at.
+   - Its copy passes, and the copies kept are compared with it; or it
+     fails, and rule 1 names it.
+   - The others wait for as long as it delivers (rule 3).
+
+Nobody is struck by rules 2 to 4: comparing failed copies proves nothing,
+it only chooses who fetches the next one. Strikes still come only from a
+copy that passes, or from a copy with one sender.
 
 ### Counters
 
@@ -304,9 +361,23 @@ The engine's status and the command line's final line gain:
   - The comparison strikes the sender of the block that differs, not the
     sender of the last block, and replaces its circuit.
   - A second strike through another circuit bans the sender.
-  - The memory bound holds.
+  - The memory bound holds, and a remembered piece keeps its place while
+    it is fetched.
+  - A copy from one sender names it at once; two copies doubt the senders
+    that differ; a version two peers sent alike leaves the odd one out;
+    the fourth failed copy leaves the next to one sender.
+  - The scheduler passes over the doubted senders only, for as long as the
+    others deliver, and gives a piece left to one peer to that peer alone.
+- **The engine with real connections** (`e2e_tunnels`): a bad block moves
+  its sender to another circuit; one traced to the circuit already gone
+  does nothing more; one through the second circuit bans it, and it is not
+  dialled again.
 - **Local swarm** (`local_swarm`):
   - a seeder that corrupts one block among honest seeders;
+  - a seeder among three that spoils every block, every time: the film
+    arrives and it is banned;
+  - the same with two seeders only;
+  - a lone seeder that spoils everything is banned;
   - a small swarm loses no peer at ready.
 - **The leak audit** (`scripts/leakcheck.py`) and its negative control.
 
@@ -374,7 +445,17 @@ Each phase gets a fresh review before merging, as before.
 - **SHA-1 for the block digests:** it is already in the build, and nobody
   can make a bad block match a good one's digest.
 - **A ban lasts for the torrent while the process lives,** and is by IP.
-- **Eight failed pieces remembered.**
+- **Eight failed pieces remembered,** four copies of each; a piece keeps
+  its place while it is fetched (in the build of phase 3).
+- **A piece that keeps failing is narrowed down by comparing its failed
+  copies, and after four of them one sender fetches it alone** (in the
+  build of phase 3; the design had no answer to a peer that spoils
+  everything). What it costs:
+  - the copy fetched alone waits on one peer, at the front of the stream.
+    That was the reason not to fetch every failed piece that way; here it
+    comes only after four failed copies, when nothing else is left;
+  - peers that agree on the same bad data are not told apart by the
+    comparison. The copy fetched alone names them, one at a time.
 
 ## Open: for the owner
 
@@ -383,6 +464,13 @@ Each phase gets a fresh review before merging, as before.
    measured.
 3. The blame by comparison now (phase 3), or once the counters from phase 1
    show failed checks on real swarms.
+4. The rules for a piece that keeps failing were added in the build, after
+   the approval, because a test showed the film stopping for good without
+   them. They stand as built. Two of them cost speed at the front of the
+   stream, and may be wanted otherwise:
+   - after a second failed copy the piece comes from the senders not
+     doubted only, which can be the slower half;
+   - after a fourth, it waits on one peer.
 
 ## Decided by the owner
 
