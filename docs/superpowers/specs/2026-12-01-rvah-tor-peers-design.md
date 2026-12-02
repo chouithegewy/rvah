@@ -1,7 +1,8 @@
 # rvah-tor: fewer, faster peers, and the right peer blamed for a bad block
 
-**Status:** proposed 2026-12-01, for the owner's approval. Nothing is built.
-A builder check has been done (see "Calls made here").
+**Status:** approved 2026-12-01 (see "Decided by the owner"); being built
+on branch `rvah-tor-peers`. A builder check was done before approval (see
+"Calls made here").
 **Evidence:** [many peers on the Shield](../../../rvah-tor/docs/measurements/2026-11-shield-many-peers.md),
 and the code as of `39f0407`.
 
@@ -358,7 +359,10 @@ Each phase gets a fresh review before merging, as before.
 
 ## Decided by the owner
 
-Nothing yet.
+**2026-12-01:** "build it out with your recommendations".
+- **Approach:** C.
+- **The limit:** 32 on every device, until another device is measured.
+- **The blame by comparison:** built now, as phase 3.
 
 ## Left to the builder
 
