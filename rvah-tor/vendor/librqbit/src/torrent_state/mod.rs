@@ -302,6 +302,20 @@ impl ManagedTorrent {
     pub fn tunnel_stats(&self) -> Vec<crate::tunnels::TunnelStats> {
         self.shared.tunnels.stats()
     }
+    /// From now on a tunnel takes at most `share` new peers (`None`: as many
+    /// as it was made for), and the stream holds at most `stream` live peers
+    /// over all its tunnels (`None`: no such limit). Peers already live
+    /// stay; `trim_peers` lets go of those beyond the stream's limit.
+    pub fn set_peer_limits(&self, share: Option<usize>, stream: Option<usize>) {
+        self.shared.tunnels.set_limits(share, stream);
+    }
+    /// Lets go of the live peers beyond the stream's limit, keeping each
+    /// tunnel's fastest up to its share and any peer that alone holds a
+    /// piece the player needs. Returns how many were let go; they stay
+    /// known as peers that answer and are dialled again when there is room.
+    pub fn trim_peers(&self) -> usize {
+        self.live().map_or(0, |live| live.trim_peers())
+    }
 
     pub fn id(&self) -> TorrentId {
         self.shared.id

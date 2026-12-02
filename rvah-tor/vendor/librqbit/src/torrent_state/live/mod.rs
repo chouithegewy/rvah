@@ -1253,6 +1253,75 @@ impl TorrentStateLive {
             .last();
     }
 
+    /// Brings the stream down to its limit of live peers, if it has one and
+    /// holds more: each tunnel keeps its fastest, up to its share, and a
+    /// peer that alone holds a piece the player needs stays whatever the
+    /// limit. Those let go are closed without an error and stay known as
+    /// peers that answer. Returns how many were let go.
+    pub(crate) fn trim_peers(&self) -> usize {
+        let (share, Some(limit)) = self.shared.tunnels.limits() else {
+            return 0;
+        };
+        // What the player needs and is not held yet. The state lock is
+        // released before the peer table is touched: a dying peer holds its
+        // shard of the table while it takes that lock.
+        let scheduled = self.shared.urgent.lock().ids();
+        let needed: Vec<usize> = {
+            let g = self.lock_read("trim_peers");
+            let Ok(chunks) = g.get_chunks() else {
+                return 0;
+            };
+            let have = chunks.get_have_pieces().as_slice();
+            scheduled
+                .into_iter()
+                .map(|id| id as usize)
+                .filter(|id| !have.get(*id).is_some_and(|held| *held))
+                .collect()
+        };
+        let mut holders = crate::trim::Holders::new(needed);
+        let mut live: Vec<PeerHandle> = Vec::new();
+        for pe in self.peers.states.iter() {
+            let PeerState::Live(l) = pe.value().get_state() else {
+                continue;
+            };
+            live.push(*pe.key());
+            holders.see(*pe.key(), |piece| {
+                l.seeder || l.bitfield.get(piece).is_some_and(|held| *held)
+            });
+        }
+        if live.len() <= limit {
+            return 0;
+        }
+        let sole = holders.sole();
+        let peers: Vec<crate::trim::TrimPeer> = {
+            let urgent = self.shared.urgent.lock();
+            live.iter()
+                .map(|addr| crate::trim::TrimPeer {
+                    addr: *addr,
+                    tunnel: self.shared.tunnels.owner(*addr),
+                    speed: urgent.peer_speed(*addr),
+                    sole_holder: sole.contains(addr),
+                })
+                .collect()
+        };
+        let mut let_go = 0;
+        for addr in crate::trim::choose_let_go(&peers, share.unwrap_or(usize::MAX), limit) {
+            let closing = self.peers.with_peer_mut(addr, "trim_peers", |p| {
+                let tx = match p.get_state() {
+                    PeerState::Live(l) => l.tx.clone(),
+                    _ => return false,
+                };
+                p.release = Some(crate::torrent_state::live::peer::Release::LetGo);
+                tx.send(WriterRequest::Disconnect(Ok(()))).is_ok()
+            });
+            if closing == Some(true) {
+                self.shared.peer_policy.add_peers_let_go();
+                let_go += 1;
+            }
+        }
+        let_go
+    }
+
     async fn task_send_pex_to_peer(
         self: Arc<Self>,
         this_peer_addr: SocketAddr,

@@ -307,14 +307,16 @@ enum Second {
     HangsUp,
 }
 
-/// Two addresses for one torrent, and a client with one tunnel that holds
-/// one peer and tries many addresses at once: one answer is turned away.
+/// Addresses for one torrent, each with a seed behind it (or, for the last,
+/// what `Second` says), and a client with tunnels that try many addresses
+/// at once. `start` has two addresses and one tunnel that holds one peer:
+/// one answer is turned away.
 struct TurnAway {
     client: Arc<Session>,
     seeds: Vec<Arc<Session>>,
     handle: Arc<crate::ManagedTorrent>,
     routes: Routes,
-    addrs: [SocketAddr; 2],
+    addrs: Vec<SocketAddr>,
     _dirs: Vec<tempfile::TempDir>,
     _hangs_up: Option<tokio::task::JoinHandle<()>>,
 }
@@ -323,9 +325,22 @@ impl TurnAway {
         TurnAway::start_with(Second::Seed).await
     }
     async fn start_with(second: Second) -> anyhow::Result<TurnAway> {
+        TurnAway::with(2, 1, 1, second).await
+    }
+    /// `addresses` addresses, and `tunnels` tunnels that hold `room` peers
+    /// each.
+    async fn with(
+        addresses: usize,
+        tunnels: u8,
+        room: usize,
+        second: Second,
+    ) -> anyhow::Result<TurnAway> {
         let data: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
-        let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir()).collect::<Result<_, _>>()?;
-        for dir in &dirs[..2] {
+        // One folder a seed, and the last for the client.
+        let dirs: Vec<tempfile::TempDir> = (0..=addresses)
+            .map(|_| tempfile::tempdir())
+            .collect::<Result<_, _>>()?;
+        for dir in &dirs[..addresses] {
             std::fs::write(dir.path().join("data"), &data)?;
         }
         // One single-file torrent, "data", which both seeds serve from their
@@ -341,8 +356,8 @@ impl TurnAway {
         .await?;
         let mut seeds = Vec::new();
         let seeding = match second {
-            Second::Seed => 2,
-            Second::HangsUp => 1,
+            Second::Seed => addresses,
+            Second::HangsUp => addresses - 1,
         };
         for dir in &dirs[..seeding] {
             let seed = Session::new_with_opts(
@@ -374,10 +389,9 @@ impl TurnAway {
             .await?;
             seeds.push(seed);
         }
-        let addrs: [SocketAddr; 2] = [
-            (Ipv4Addr::LOCALHOST, 1).into(),
-            (Ipv4Addr::LOCALHOST, 2).into(),
-        ];
+        let addrs: Vec<SocketAddr> = (1..=addresses as u16)
+            .map(|port| (Ipv4Addr::LOCALHOST, port).into())
+            .collect();
         let mut to: std::collections::HashMap<SocketAddr, SocketAddr> = addrs
             .iter()
             .zip(&seeds)
@@ -387,8 +401,9 @@ impl TurnAway {
         let mut hangs_up = None;
         if let Second::HangsUp = second {
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            to.insert(addrs[1], listener.local_addr()?);
-            slow.insert(addrs[1], Duration::from_millis(500));
+            let last = addrs[addresses - 1];
+            to.insert(last, listener.local_addr()?);
+            slow.insert(last, Duration::from_millis(500));
             hangs_up = Some(tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     drop(stream);
@@ -401,7 +416,7 @@ impl TurnAway {
             calls: Default::default(),
         };
         let client = Session::new_with_opts(
-            dirs[2].path().into(),
+            dirs[addresses].path().into(),
             SessionOptions {
                 dht: None,
                 persistence: None,
@@ -420,14 +435,16 @@ impl TurnAway {
                 AddTorrent::from_bytes(torrent.as_bytes()?),
                 Some(AddTorrentOptions {
                     paused: true,
-                    tunnels: vec![TunnelSpec {
-                        peer_id: librqbit_core::hash_id::Id20::new([b'A'; 20]),
-                        connector: Arc::new(routes.clone()),
-                        tracker_fetch: None,
-                    }],
-                    peers_per_tunnel: Some(1),
+                    tunnels: (0..tunnels)
+                        .map(|i| TunnelSpec {
+                            peer_id: librqbit_core::hash_id::Id20::new([b'A' + i; 20]),
+                            connector: Arc::new(routes.clone()),
+                            tracker_fetch: None,
+                        })
+                        .collect(),
+                    peers_per_tunnel: Some(room),
                     attempts_per_tunnel: Some(32),
-                    initial_peers: Some(addrs.to_vec()),
+                    initial_peers: Some(addrs.clone()),
                     keep_peers_when_window_complete: true,
                     peer_opts: Some(idle_but_alive()),
                     ..Default::default()
@@ -496,8 +513,8 @@ async fn an_answer_turned_away_is_dialled_again_once_a_place_frees() -> anyhow::
         t.handle.peer_policy_stats()
     );
     let live = t.handle.live().unwrap();
-    for addr in t.addrs {
-        assert_eq!(live.peer_errors(addr), Some(0), "no error counted for {addr}");
+    for addr in &t.addrs {
+        assert_eq!(live.peer_errors(*addr), Some(0), "no error counted for {addr}");
     }
     t.stop().await;
     Ok(())
@@ -552,6 +569,47 @@ async fn a_failure_after_a_turn_away_is_still_an_error() -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert_eq!(t.handle.peer_policy_stats().answers_dialled_again, 0);
     assert_eq!(t.live(), 1);
+    t.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trimming_lets_go_of_the_slowest_and_keeps_them_waiting() -> anyhow::Result<()> {
+    // Three seeds on two tunnels with room for six each.
+    let t = TurnAway::with(3, 2, 6, Second::Seed).await?;
+    assert!(
+        t.until(Duration::from_secs(10), |t| t.live() == 3).await,
+        "three peers live: {}",
+        t.live()
+    );
+    // The stream may hold one peer, and a tunnel one.
+    t.handle.set_peer_limits(Some(1), Some(1));
+    assert_eq!(t.handle.trim_peers(), 2);
+    assert!(
+        t.until(Duration::from_secs(5), |t| t.live() == 1).await,
+        "one peer stays: {}",
+        t.live()
+    );
+    assert_eq!(t.handle.peer_policy_stats().peers_let_go, 2);
+    // The two let go are known to answer, and wait: the stream is full.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let stats = t.handle.peer_policy_stats();
+    assert_eq!(stats.answers_dialled_again, 0, "{stats:?}");
+    assert_eq!(t.live(), 1);
+    let live = t.handle.live().unwrap();
+    for addr in &t.addrs {
+        assert_eq!(live.peer_errors(*addr), Some(0), "no error counted for {addr}");
+    }
+    // A second place: one of them takes it.
+    t.handle.set_peer_limits(Some(1), Some(2));
+    assert!(
+        t.until(Duration::from_secs(5), |t| t.live() == 2
+            && t.handle.peer_policy_stats().answers_dialled_again == 1)
+            .await,
+        "one of those let go is dialled again: {} live, {:?}",
+        t.live(),
+        t.handle.peer_policy_stats()
+    );
     t.stop().await;
     Ok(())
 }

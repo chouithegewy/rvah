@@ -122,6 +122,12 @@ impl TunnelPool {
         }
         self.changed.notify_waiters();
     }
+    /// The most peers a tunnel takes now, and the most live peers the stream
+    /// may hold over all the tunnels.
+    pub fn limits(&self) -> (Option<usize>, Option<usize>) {
+        let t = self.table.lock();
+        (self.cap_now(&t), t.stream)
+    }
     /// The tunnel an address is held by.
     pub fn owner(&self, addr: SocketAddr) -> Option<TunnelId> {
         self.table.lock().owners.get(&addr).copied()
