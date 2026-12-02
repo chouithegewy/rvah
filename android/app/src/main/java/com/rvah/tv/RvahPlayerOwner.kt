@@ -26,10 +26,12 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.rvah_android.AndroidCore
 import uniffi.rvah_android.CompanionAnswer
 import uniffi.rvah_android.NativePlaybackEvent
@@ -83,6 +85,9 @@ data class TrackOption(val name: String, val selected: Boolean, val group: Track
 /** The most `files/playback.log` grows to; it is cut to its newer half then. */
 private const val PLAY_LOG_BYTES = 256 * 1024
 
+/** How long a stall's note waits for the companion to say how the stream stands. */
+private const val COMPANION_ANSWER_MS = 2_000L
+
 /**
  * Activity-scoped Media3 player. Rust prepares and validates the source;
  * this class plays it and reports session-scoped state back to the core.
@@ -130,15 +135,19 @@ class RvahPlayerOwner(
 
     /** Debug builds keep what [note] says here too: the log's buffer does not last a film. */
     private val playLog = File(context.filesDir, "playback.log")
+    private val playLogWriter = Dispatchers.IO.limitedParallelism(1)
 
     /** Debug builds: a line about what plays, for the log and for `files/playback.log`. Never the title. */
     private fun note(line: String) {
         if (!BuildConfig.DEBUG) return
         Log.i("rvah", "play: $line")
         val stamped = "${java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.ROOT).format(java.util.Date())} $line\n"
-        scope.launch(Dispatchers.IO) {
+        // One writer at a time: cutting the file and adding to it must not cross.
+        scope.launch(playLogWriter) {
             runCatching {
-                if (playLog.length() > PLAY_LOG_BYTES) playLog.writeText(playLog.readText().takeLast(PLAY_LOG_BYTES / 2))
+                if (playLog.length() > PLAY_LOG_BYTES) {
+                    playLog.writeText(playLog.readText().takeLast(PLAY_LOG_BYTES / 2).substringAfter('\n'))
+                }
                 playLog.appendText(stamped)
             }
         }
@@ -162,12 +171,20 @@ class RvahPlayerOwner(
             val read: CompanionRead? = if (stream == null || channel == null) {
                 null
             } else {
-                withContext(Dispatchers.IO) {
+                // A companion that hangs keeps its caller waiting for good:
+                // the call is left behind after two seconds, and the line
+                // says that no answer came.
+                val asked = async(Dispatchers.IO) {
                     val answer = runCatching { channel.call("status", stream) }.getOrNull()
                     (answer as? CompanionAnswer.Json)?.let { CompanionRead.parse(it.json) }
                 }
+                withTimeoutOrNull(COMPANION_ANSWER_MS) { asked.await() }
             }
-            note(stallBegan(n, StallSnapshot(position, heapUsed, runtime.maxMemory(), memory.availMem, memory.lowMemory, read)))
+            val snapshot = StallSnapshot(
+                position, heapUsed, runtime.maxMemory(), memory.availMem, memory.lowMemory,
+                fromCompanion = stream != null, companion = read,
+            )
+            note(stallBegan(n, snapshot))
         }
     }
     private var progressJob: Job? = null
@@ -238,7 +255,12 @@ class RvahPlayerOwner(
         progressJob = scope.launch {
             while (isActive) {
                 delay(1_000)
-                if (BuildConfig.DEBUG) ui = ui.copy(bufferedAheadMs = player.totalBufferedDuration)
+                if (BuildConfig.DEBUG) {
+                    ui = ui.copy(
+                        bufferedAheadMs = player.totalBufferedDuration,
+                        stalledMs = stalls.stalledMs(SystemClock.elapsedRealtime()),
+                    )
+                }
                 if (player.isPlaying) reportPlaying()
             }
         }

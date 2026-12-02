@@ -14,13 +14,13 @@ package com.rvah.tv
  * so for a 4K remux ten seconds behind the playhead would take about half of
  * the read-ahead. Rewinding re-fetches instead, which costs about a second.
  *
- * A stream of the companion app's is the exception. The companion keeps the
- * read-ahead itself, on disk, thirty seconds and more, and it runs on the
- * same device: its memory and the video decoder's come on top of this app's.
+ * A stream of the companion app's is the exception. The companion keeps a
+ * read-ahead itself, on disk (up to 256 MiB of it), and it runs on the same
+ * device: its memory and the video decoder's come on top of this app's.
  * Such a stream gets [companionBytes], a quarter of the budget. On a 2 GB
- * TV a 4K film read through the companion filled this app's heap, the
- * device ran out of memory, and reading from the companion slowed to a
- * crawl.
+ * TV a 4K film read through the companion, with the full budget in this
+ * app's heap, ran the device out of memory, and reading from the companion
+ * slowed to a crawl.
  */
 data class BufferPlan(
     val targetBytes: Int,
@@ -44,7 +44,7 @@ fun bufferPlan(maxHeapBytes: Long, totalRamBytes: Long, lowRamDevice: Boolean): 
     }
     return BufferPlan(
         targetBytes = budget.toInt(),
-        companionBytes = (budget / 4).coerceIn(16 * MIB, 64 * MIB).toInt(),
+        companionBytes = (budget / 4).coerceAtLeast(16 * MIB).toInt(),
         // Equal min and max: top up continuously rather than in bursts.
         minBufferMs = 120_000,
         maxBufferMs = 120_000,

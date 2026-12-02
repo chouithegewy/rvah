@@ -71,8 +71,8 @@ class BufferPlanTest {
             bufferLine(3_900, plan.companionBytes, stalls = 2, stalledMs = 5_000),
         )
         assertEquals(
-            "Buffered 0 s ahead · budget 64 MiB · 1 stall, 0.0 s",
-            bufferLine(0, plan.companionBytes, stalls = 1, stalledMs = 0),
+            "Buffered 0 s ahead · budget 64 MiB · 1 stall, 25.0 s",
+            bufferLine(0, plan.companionBytes, stalls = 1, stalledMs = 25_000),
         )
     }
 }
