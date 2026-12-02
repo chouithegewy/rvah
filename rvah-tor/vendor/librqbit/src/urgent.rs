@@ -566,7 +566,6 @@ impl Urgent {
         }
     }
     /// The peer's measured speed in bytes per second, once it is known.
-    #[cfg(test)]
     pub fn peer_speed(&self, peer: PeerHandle) -> Option<f64> {
         self.speeds.get(&peer).and_then(Speed::measured)
     }
