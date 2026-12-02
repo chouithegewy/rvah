@@ -287,6 +287,13 @@ Measured through Tor (see [high bitrate](measurements/2026-11-high-bitrate.md),
   favour, at no more CPU per MiB; a 448 MiB read-ahead pulled 5.4 against
   4.7 for 240 MiB. The relay crypto in hardware cut CPU per MiB by 62 %,
   to about one of the four cores.
+- **Shield, a big swarm** (`39f0407` with two temporary lines, 31 runs,
+  see [many peers](measurements/2026-11-shield-many-peers.md)): on a file
+  with about 1,200 seeders the default's six peers per circuit came to
+  about 200 live peers and 2.8 MiB/s. One peer per circuit (about 32 live)
+  pulled 6.8 MiB/s and played 40 Mbit/s with 0 and 11 s lost in 120 s;
+  the default lost 48 and 63 s at 25 Mbit/s. What to change is proposed in
+  `docs/superpowers/specs/2026-12-01-rvah-tor-peers-design.md`.
 
 Peer audit on the final build, on this desktop, with the smaller film
 (about 1.2 Mbit/s), 90 s played through the player model, the desktop's
