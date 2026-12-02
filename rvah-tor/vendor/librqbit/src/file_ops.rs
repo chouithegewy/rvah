@@ -260,8 +260,6 @@ impl<'a> FileOps<'a> {
         }
     }
 
-    /// Reads a whole piece back from storage and checks it against the
-    /// torrent's hash. The caller makes sure the piece is held and stays so.
     /// The SHA-1 of each 16 KiB block of a piece as it is stored now,
     /// whether or not the piece passes its check: this is how the blocks of
     /// a failed copy are remembered.
@@ -284,6 +282,8 @@ impl<'a> FileOps<'a> {
         Ok(piece)
     }
 
+    /// Reads a whole piece back from storage and checks it against the
+    /// torrent's hash. The caller makes sure the piece is held and stays so.
     pub fn read_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<Vec<u8>> {
         let piece = self.read_piece_unchecked(piece_index)?;
         let mut hash = Sha1::new();

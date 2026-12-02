@@ -67,8 +67,10 @@ pub(crate) struct Advice {
     /// In address order.
     pub pass_over: Vec<PeerHandle>,
     /// The piece has failed as often as copies of it are kept: the next
-    /// copy is this sender's alone, so that it shows by itself.
-    pub alone: Option<PeerHandle>,
+    /// copy is one sender's alone, so that it shows by itself. The senders
+    /// of the last copy, the one to choose first; the scheduler takes the
+    /// first that is still there. Empty: the piece is left to nobody.
+    pub alone: Vec<PeerHandle>,
 }
 
 /// The failed copies of pieces not yet fetched again and found good.
@@ -80,17 +82,19 @@ impl Suspects {
     /// A copy of `piece` failed its check: remember its blocks, and say
     /// what they tell already.
     ///
-    /// A remembered piece keeps its place until it passes, as long as it
-    /// is `still_fetched`. With every place taken by such a piece, a new
-    /// one is not remembered: it is fetched again all the same, and nobody
-    /// is named for it. (Were the oldest dropped instead, more failing
-    /// pieces than places would each lose their first copy before the
-    /// second came, and none could ever be compared.)
+    /// `place` says where a piece comes in the order things are fetched,
+    /// or `None` if it is no longer fetched. A remembered piece keeps its
+    /// place here until it passes, as long as it is fetched and no piece
+    /// that comes before all the remembered ones needs the room. A piece
+    /// that finds no room is not remembered: it is fetched again all the
+    /// same, and nobody is named for it. (Were the oldest dropped instead,
+    /// more failing pieces than places would each lose their first copy
+    /// before the second came, and none could ever be compared.)
     pub fn failed(
         &mut self,
         piece: u32,
         records: Vec<Record>,
-        still_fetched: impl Fn(u32) -> bool,
+        place: impl Fn(u32) -> Option<usize>,
     ) -> Advice {
         let Some(first) = records.first() else {
             return Advice::default();
@@ -103,7 +107,7 @@ impl Suspects {
                 proven: Some(sender),
                 // The next copy is for somebody else, if there is anybody.
                 pass_over: vec![sender.0],
-                alone: None,
+                alone: Vec::new(),
             };
         }
         if let Some((_, copies)) = self.pieces.iter_mut().find(|(p, _)| *p == piece) {
@@ -120,7 +124,7 @@ impl Suspects {
             // sender is named at once.
             let alone = match copies.last() {
                 Some(latest) if copies.len() >= MAX_COPIES => left_to(latest, &pass_over),
-                _ => None,
+                _ => Vec::new(),
             };
             return Advice {
                 proven: None,
@@ -130,7 +134,26 @@ impl Suspects {
         }
         if self.pieces.len() >= MAX_FAILED_PIECES {
             // The oldest that the player has moved away from makes room.
-            let Some(gone) = self.pieces.iter().position(|(p, _)| !still_fetched(*p)) else {
+            // Failing that, the one fetched last of all, if this piece
+            // comes before it: the piece the player waits for is the one
+            // that has to pass, and pieces further on (the far end of the
+            // read-ahead, spare work) are not even asked for while the
+            // stream is short.
+            let gone = self
+                .pieces
+                .iter()
+                .position(|(p, _)| place(*p).is_none())
+                .or_else(|| {
+                    let mine = place(piece)?;
+                    let (at, last) = self
+                        .pieces
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(at, (p, _))| Some((at, place(*p)?)))
+                        .max_by_key(|(_, place)| *place)?;
+                    (mine < last).then_some(at)
+                });
+            let Some(gone) = gone else {
                 return Advice::default();
             };
             self.pieces.remove(gone);
@@ -230,23 +253,19 @@ fn pointed_at(copies: &[Vec<Record>]) -> Vec<PeerHandle> {
     }
 }
 
-/// The sender that fetches the next copy alone: the one that sent most of
-/// the latest, so that it has the piece and is the quickest with it, among
-/// those the copies do not point at; among all, where they point at every
-/// one. Of two that sent as much, the first in address order.
-fn left_to(latest: &[Record], pass_over: &[PeerHandle]) -> Option<PeerHandle> {
+/// The senders that may fetch the next copy alone, the one to choose
+/// first: those the copies do not point at before those they do, and
+/// within each the one that sent most of the latest copy, so that it has
+/// the piece and is the quickest with it. Of two that sent as much, the
+/// first in address order.
+fn left_to(latest: &[Record], pass_over: &[PeerHandle]) -> Vec<PeerHandle> {
     let mut blocks: BTreeMap<PeerHandle, usize> = BTreeMap::new();
     for record in latest {
         *blocks.entry(record.peer).or_default() += 1;
     }
-    let most = |pointed_at_too: bool| {
-        blocks
-            .iter()
-            .filter(|(peer, _)| pointed_at_too || !pass_over.contains(peer))
-            .max_by_key(|(peer, count)| (**count, Reverse(**peer)))
-            .map(|(peer, _)| *peer)
-    };
-    most(false).or_else(|| most(true))
+    let mut order: Vec<_> = blocks.into_iter().collect();
+    order.sort_by_key(|(peer, count)| (pass_over.contains(peer), Reverse(*count), *peer));
+    order.into_iter().map(|(peer, _)| peer).collect()
 }
 
 /// What a strike came to.
@@ -298,9 +317,10 @@ mod tests {
     fn digest(fill: u8) -> [u8; 20] {
         [fill; 20]
     }
-    /// Every remembered piece is still being fetched.
-    fn fetched(_piece: u32) -> bool {
-        true
+    /// Every remembered piece is still being fetched, in the order of the
+    /// piece numbers.
+    fn fetched(piece: u32) -> Option<usize> {
+        Some(piece as usize)
     }
     fn record(block: u32, fill: u8, peer: u16, tunnel: u32) -> Record {
         Record {
@@ -379,6 +399,25 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_earlier_in_the_film_takes_the_place_of_the_latest_remembered() {
+        let mut s = Suspects::default();
+        // Eight pieces further on failed first: spare work, or the far end
+        // of the read-ahead, while the player was content.
+        for piece in 10..10 + MAX_FAILED_PIECES as u32 {
+            s.failed(piece, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], fetched);
+        }
+        // Now the piece the player waits for fails. It is the one that has
+        // to pass: it is remembered, in the place of the furthest away.
+        s.failed(3, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], fetched);
+        assert!(s.contains(3));
+        assert!(!s.contains(17), "the furthest away makes room");
+        assert!((10..17).all(|piece| s.contains(piece)));
+        // One further on than all that are remembered is still left out.
+        s.failed(40, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], fetched);
+        assert!(!s.contains(40));
+    }
+
+    #[test]
     fn a_ninth_failed_piece_takes_the_place_of_the_oldest_no_longer_fetched() {
         let mut s = Suspects::default();
         let ninth = MAX_FAILED_PIECES as u32;
@@ -386,7 +425,7 @@ mod tests {
             s.failed(piece, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], fetched);
         }
         // The player has moved on: pieces 2 and 5 are no longer fetched.
-        let moved_on = |piece: u32| piece != 2 && piece != 5;
+        let moved_on = |piece: u32| (piece != 2 && piece != 5).then_some(piece as usize);
         s.failed(ninth, vec![record(0, 9, 1, 10), record(1, 2, 2, 20)], moved_on);
         assert!(!s.contains(2), "the oldest of the two goes");
         assert!(s.contains(5) && s.contains(ninth));
@@ -509,13 +548,14 @@ mod tests {
         let mixed = |first: u16, second: u16| vec![block(0, first), block(1, second), block(2, first)];
         for (first, second) in [(1, 2), (2, 1), (1, 2)] {
             let advice = s.failed(7, mixed(first, second), fetched);
-            assert_eq!(advice.alone, None, "the comparison has its turn first");
+            assert!(advice.alone.is_empty(), "the comparison has its turn first");
         }
         // As many failed copies as are kept. Peer 2 sent two of the three
         // blocks of the last.
         let advice = s.failed(7, mixed(2, 1), fetched);
         assert_eq!(advice.pass_over, vec![addr(1), addr(2)]);
-        assert_eq!(advice.alone, Some(addr(2)));
+        // Peer 2 first; peer 1 if peer 2 has gone meanwhile.
+        assert_eq!(advice.alone, vec![addr(2), addr(1)]);
     }
 
     #[test]
@@ -539,8 +579,9 @@ mod tests {
             last = s.failed(7, records, fetched);
         }
         assert_eq!(last.pass_over, vec![addr(1)]);
-        // Not peer 1, although it sent most: of the others, the first.
-        assert_eq!(last.alone, Some(addr(2)));
+        // Not peer 1 first, although it sent most: the others, in address
+        // order as they sent as much, and peer 1 only if both are gone.
+        assert_eq!(last.alone, vec![addr(2), addr(3), addr(1)]);
     }
 
     #[test]

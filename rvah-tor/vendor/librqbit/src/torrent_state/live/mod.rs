@@ -2710,7 +2710,7 @@ impl PeerHandler {
                             .shared
                             .suspects
                             .lock()
-                            .failed(index, records, |piece| urgent.contains(piece));
+                            .failed(index, records, |piece| urgent.place(piece));
                         // Where the failed copies point at some of the
                         // piece's senders, only those are passed over for
                         // the next one; where the piece has failed too
@@ -2719,9 +2719,7 @@ impl PeerHandler {
                         if !advice.pass_over.is_empty() {
                             urgent.doubt(index, &advice.pass_over, now);
                         }
-                        if let Some(peer) = advice.alone {
-                            urgent.leave_to(index, peer, now);
-                        }
+                        urgent.leave_to(index, &advice.alone, now);
                         advice
                     };
                     state.new_pieces_notify.notify_waiters();

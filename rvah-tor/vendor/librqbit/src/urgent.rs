@@ -410,6 +410,8 @@ pub(crate) struct Urgent {
     /// Requests given up after an unchoke, for the engine to cancel at
     /// their peer.
     given_up: Vec<(PeerHandle, BlockKey)>,
+    /// Peers banned for bad blocks: no piece is left to one of them.
+    banned: HashSet<PeerHandle>,
 }
 impl Default for Urgent {
     fn default() -> Self {
@@ -466,6 +468,7 @@ impl Urgent {
             retired: HashMap::new(),
             stats: UrgentStats::default(),
             speeds: HashMap::new(),
+            banned: HashSet::new(),
             budget: BUDGET_START,
             first_open: 0,
             next_scan: None,
@@ -525,6 +528,11 @@ impl Urgent {
     }
     pub fn contains(&self, p: u32) -> bool {
         self.pieces.contains_key(&p)
+    }
+    /// Where the piece comes in the order things are fetched; `None` if it
+    /// is not fetched.
+    pub fn place(&self, p: u32) -> Option<usize> {
+        self.cfg.pieces.iter().position(|id| *id == p)
     }
     /// Nothing is scheduled.
     pub fn is_empty(&self) -> bool {
@@ -1344,7 +1352,13 @@ impl Urgent {
             return Vec::new();
         };
         // The peers not passed over are delivering: the others keep waiting.
-        if p.pointed.is_some() {
+        // A block from one that was let in after the wait says nothing of
+        // the kind, or the helper would shut itself out again.
+        let favoured = match p.only {
+            Some(only) => peer == only,
+            None => !p.bad.contains(&peer),
+        };
+        if p.pointed.is_some() && favoured {
             p.pointed = Some(now);
         }
         let Some(b) = p.blocks.get_mut(key.block as usize) else {
@@ -1371,6 +1385,11 @@ impl Urgent {
     /// Takes back everything `peer` was asked for and has not delivered.
     fn give_back(&mut self, peer: PeerHandle) {
         for p in self.pieces.values_mut() {
+            // What was left to it is anybody's: nobody waits for a peer
+            // that is gone.
+            if p.only == Some(peer) {
+                p.only = None;
+            }
             for b in &mut p.blocks {
                 if b.attempts.remove(&peer).is_some() {
                     p.first_free = 0;
@@ -1442,17 +1461,30 @@ impl Urgent {
         }
     }
     /// The failed copies of the piece do not say whose blocks are bad: the
-    /// next copy is `peer`'s alone, so that it shows by itself. The others
+    /// next copy is one peer's alone, so that it shows by itself. The others
     /// wait for as long as it delivers.
-    pub fn leave_to(&mut self, id: u32, peer: PeerHandle, now: Instant) {
-        if let Some(p) = self.pieces.get_mut(&id) {
-            p.pointed = Some(now);
-            p.only = Some(peer);
-        }
+    ///
+    /// It is the first of `candidates` that is still there: connected (a
+    /// peer that goes is forgotten here) and not banned. With none of them
+    /// left the piece is left to nobody. Returns the peer chosen.
+    pub fn leave_to(
+        &mut self,
+        id: u32,
+        candidates: &[PeerHandle],
+        now: Instant,
+    ) -> Option<PeerHandle> {
+        let peer = *candidates
+            .iter()
+            .find(|c| self.speeds.contains_key(c) && !self.banned.contains(c))?;
+        let p = self.pieces.get_mut(&id)?;
+        p.pointed = Some(now);
+        p.only = Some(peer);
+        Some(peer)
     }
     /// `peer` is banned and will not be back: what was left to it is
     /// anybody's at once.
     pub fn banned(&mut self, peer: PeerHandle) {
+        self.banned.insert(peer);
         for p in self.pieces.values_mut() {
             if p.only == Some(peer) {
                 p.only = None;
@@ -2050,7 +2082,7 @@ mod tests {
         // Both had a hand in the failed copies and nothing tells them
         // apart: the next copy is peer 2's alone.
         u.hash_failed(7);
-        u.leave_to(7, peer(2), t);
+        u.leave_to(7, &[peer(2)], t);
         assert!(ask(&mut u, 1, 1, 0, t).is_none(), "the other waits");
         let b = ask(&mut u, 2, 2, 0, t).unwrap();
         let late = t + Duration::from_secs(4);
@@ -2070,7 +2102,7 @@ mod tests {
             teach(&mut u, p, 64 * MIB, t);
         }
         u.hash_failed(7);
-        u.leave_to(7, peer(2), t);
+        u.leave_to(7, &[peer(2)], t);
         // The peer's own copy of another piece failed through a second
         // tunnel, and it is banned: nobody else has to wait five seconds
         // for a peer that will not be back. One tunnel has a live peer.
@@ -2081,6 +2113,77 @@ mod tests {
         );
     }
     #[test]
+    fn a_piece_is_left_to_the_first_candidate_that_is_still_there() {
+        let mut u = book(&[7], 1, Calm, 1, 8);
+        let t = Instant::now();
+        for p in 1..=3u16 {
+            teach(&mut u, p, 64 * MIB, t);
+        }
+        // Peer 2 sent most of the last copy, but its connection has gone
+        // since; peer 3 was banned a moment ago and is on its way out.
+        u.forget_peer(peer(2));
+        u.banned(peer(3));
+        u.hash_failed(7);
+        assert_eq!(
+            u.leave_to(7, &[peer(2), peer(3), peer(1)], t),
+            Some(peer(1))
+        );
+        assert!(ask(&mut u, 1, 1, 0, t).is_some());
+        // With nobody left to choose, the piece is left to nobody.
+        u.hash_failed(7);
+        assert_eq!(u.leave_to(7, &[peer(2), peer(3)], t), None);
+        assert!(ask(&mut u, 1, 1, 0, t).is_some(), "and anyone may fetch it");
+    }
+    #[test]
+    fn a_piece_left_to_a_peer_that_leaves_is_anybodys_at_once() {
+        let mut u = book(&[7], 1, Calm, 1, 8);
+        let t = Instant::now();
+        for p in 1..=2u16 {
+            teach(&mut u, p, 64 * MIB, t);
+        }
+        u.hash_failed(7);
+        u.leave_to(7, &[peer(2)], t);
+        assert!(ask(&mut u, 1, 1, 0, t).is_none());
+        // Its tunnel was replaced, or its connection died: not banned, but
+        // gone for now. Nobody waits five seconds for it.
+        u.forget_peer(peer(2));
+        assert!(ask(&mut u, 1, 1, 0, t + ms(100)).is_some());
+    }
+    #[test]
+    fn a_helper_let_in_after_the_wait_is_not_shut_out_by_its_own_block() {
+        let mut u = book(&[7], 1, Calm, 1, 64);
+        let t = Instant::now();
+        for p in 1..=2u16 {
+            teach(&mut u, p, 64 * MIB, t);
+        }
+        // Left to peer 2, which is there but delivers nothing.
+        u.hash_failed(7);
+        u.leave_to(7, &[peer(2)], t);
+        assert!(ask(&mut u, 1, 1, 0, t + ms(1000)).is_none());
+        // After the block timeout peer 1 may help, and its block arrives.
+        let later = t + ms(6000);
+        let b = ask(&mut u, 1, 1, 0, later).expect("anyone may help now");
+        assert!(matches!(u.arrive(peer(1), b, 16384, later + ms(10)), Arrival::Keep(_)));
+        // That block is not peer 2 delivering: the wait does not start again.
+        assert!(ask(&mut u, 1, 1, 0, later + ms(20)).is_some());
+    }
+    #[test]
+    fn a_doubted_sender_let_in_after_the_wait_is_not_shut_out_by_its_own_block() {
+        let mut u = book(&[7], 1, Calm, 1, 64);
+        let t = Instant::now();
+        for p in 1..=4u16 {
+            teach(&mut u, p, 64 * MIB, t);
+        }
+        u.hash_failed(7);
+        u.doubt(7, &[peer(3)], t);
+        assert!(ask(&mut u, 3, 3, 0, t + ms(1000)).is_none());
+        // The others deliver nothing: after the timeout it may help.
+        let later = t + ms(6000);
+        let b = ask(&mut u, 3, 3, 0, later).expect("nobody else delivers");
+        assert!(matches!(u.arrive(peer(3), b, 16384, later + ms(10)), Arrival::Keep(_)));
+        assert!(ask(&mut u, 3, 3, 0, later + ms(20)).is_some());
+    }
+    #[test]
     fn a_piece_that_fails_again_is_no_longer_left_to_one_peer() {
         let mut u = book(&[7], 1, Calm, 1, 8);
         let t = Instant::now();
@@ -2088,7 +2191,7 @@ mod tests {
             teach(&mut u, p, 64 * MIB, t);
         }
         u.hash_failed(7);
-        u.leave_to(7, peer(2), t);
+        u.leave_to(7, &[peer(2)], t);
         // Two tunnels have live peers (`ask` would say four).
         let ask_of_two = |u: &mut Urgent, p: u16| {
             u.next_block(peer(p), TunnelId(u32::from(p)), |_| true, 2, 0, t)
