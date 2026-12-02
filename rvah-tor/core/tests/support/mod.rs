@@ -329,8 +329,18 @@ pub struct LoopbackTransport {
     /// Addresses that never answer: a connection to one neither succeeds nor
     /// fails, as through an exit whose target drops what it is sent.
     unanswering: Arc<Vec<SocketAddr>>,
-    /// A peer whose blocks arrive spoilt the first time; see [`Spoiling`].
-    spoiler: Option<SocketAddr>,
+    /// A peer whose blocks arrive spoilt, and whether every time or only
+    /// the first; see [`Spoiling`].
+    spoiler: Option<(SocketAddr, Spoils)>,
+}
+
+/// How often a spoiler's blocks arrive spoilt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Spoils {
+    /// The first time each block is sent on a connection.
+    Once,
+    /// Every time, and the same way: a peer whose file is not the film.
+    Always,
 }
 
 impl LoopbackTransport {
@@ -384,8 +394,17 @@ impl LoopbackTransport {
     /// `spoiler`, each block arrives with a byte changed the first time it
     /// is sent, and as it was sent after that.
     pub fn spoiling(peers: Vec<SocketAddr>, spoiler: SocketAddr) -> Arc<LoopbackTransport> {
+        LoopbackTransport::spoiling_how(peers, spoiler, Spoils::Once)
+    }
+
+    /// As [`LoopbackTransport::spoiling`], spoiling as `how` says.
+    pub fn spoiling_how(
+        peers: Vec<SocketAddr>,
+        spoiler: SocketAddr,
+        how: Spoils,
+    ) -> Arc<LoopbackTransport> {
         let mut transport = LoopbackTransport::build(peers, 0, None);
-        Arc::get_mut(&mut transport).unwrap().spoiler = Some(spoiler);
+        Arc::get_mut(&mut transport).unwrap().spoiler = Some((spoiler, how));
         transport
     }
 
@@ -456,7 +475,7 @@ struct LoopbackConnector {
     throttle_bps: Option<u64>,
     delay: Option<Duration>,
     unanswering: Arc<Vec<SocketAddr>>,
-    spoiler: Option<SocketAddr>,
+    spoiler: Option<(SocketAddr, Spoils)>,
 }
 
 impl PeerConnector for LoopbackConnector {
@@ -472,7 +491,7 @@ impl PeerConnector for LoopbackConnector {
         let throttle = self.throttle_bps;
         let delay = self.delay;
         let unanswering = self.unanswering.contains(&addr);
-        let spoilt = self.spoiler == Some(addr);
+        let spoilt = self.spoiler.filter(|(spoiler, _)| *spoiler == addr);
         async move {
             if unanswering {
                 return std::future::pending().await;
@@ -490,8 +509,8 @@ impl PeerConnector for LoopbackConnector {
                 ));
             }
             let stream = tokio::net::TcpStream::connect(addr).await?;
-            if spoilt {
-                return Ok(Box::new(Spoiling::new(stream)) as BoxPeerStream);
+            if let Some((_, how)) = spoilt {
+                return Ok(Box::new(Spoiling::new(stream, how)) as BoxPeerStream);
             }
             if let (Some(bytes_per_s), Some(delay)) = (throttle, delay) {
                 return Ok(Box::new(far_away(stream, bytes_per_s, delay)) as BoxPeerStream);
@@ -630,11 +649,12 @@ impl AsyncWrite for Cuttable {
 }
 
 /// A connection on which every block the far end sends has its first byte
-/// changed, the first time that block comes on this connection: a peer that
-/// sends bad data, or an exit that tampers with it. The same block sent
-/// again arrives as it was sent.
+/// changed: a peer that sends bad data, or an exit that tampers with it.
+/// With [`Spoils::Once`] only the first time that block comes on this
+/// connection, and the same block sent again arrives as it was sent.
 struct Spoiling {
     inner: tokio::net::TcpStream,
+    how: Spoils,
     /// Bytes of the peer's handshake still to pass.
     handshake: usize,
     /// The start of the message being read: its length, its id and, for a
@@ -649,9 +669,10 @@ struct Spoiling {
 }
 
 impl Spoiling {
-    fn new(inner: tokio::net::TcpStream) -> Spoiling {
+    fn new(inner: tokio::net::TcpStream, how: Spoils) -> Spoiling {
         Spoiling {
             inner,
+            how,
             // The length byte, the 19-byte protocol name, 8 reserved bytes,
             // the info hash and the peer id.
             handshake: 68,
@@ -688,7 +709,8 @@ impl Spoiling {
             13 => {
                 let (index, begin) = (word(5, &self.header), word(9, &self.header));
                 self.body = word(0, &self.header) as usize - 9;
-                self.spoil_next = self.body > 0 && self.seen.insert((index, begin));
+                let first = self.seen.insert((index, begin));
+                self.spoil_next = self.body > 0 && (first || self.how == Spoils::Always);
                 self.header.clear();
             }
             _ => {}

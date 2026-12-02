@@ -1408,3 +1408,111 @@ async fn a_peer_that_spoils_blocks_is_struck_then_banned_and_the_film_arrives_wh
     assert!(st.circuits_replaced_for_bad_blocks >= 2, "{st:?}");
     engine.clear_cache().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_spoils_every_block_every_time_does_not_stop_the_film() {
+    use sha2::{Digest, Sha256};
+    const FILM: u64 = 128 << 20;
+    let swarm = support::Swarm::new(FILM).await;
+    let honest = swarm.add_seeder().await;
+    let spoiler = swarm.add_seeder().await;
+    // Three seeders, and every piece has blocks from each. What the third
+    // sends is spoilt every time, and the same way: no copy of a piece that
+    // it had a hand in can pass, and its own copies agree with each other.
+    let transport = support::LoopbackTransport::spoiling_how(
+        vec![swarm.seeder_addr(), honest, spoiler],
+        spoiler,
+        support::Spoils::Always,
+    );
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let whole = async {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0; 1 << 20];
+        let mut read = 0u64;
+        while read < FILM {
+            let n = reader.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the stream ended at {read}");
+            hasher.update(&buf[..n]);
+            read += n as u64;
+        }
+        let hash: [u8; 32] = hasher.finalize().into();
+        hash
+    };
+    let hash = tokio::time::timeout(Duration::from_secs(60), whole)
+        .await
+        .unwrap_or_else(|_| panic!("the film stopped: {:?}", engine.status(&id)));
+    assert_eq!(hash, swarm.sha256());
+    let st = engine.status(&id).unwrap();
+    assert_eq!(st.peers_banned, 1, "{st:?}");
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_seeder_that_spoils_everything_is_banned() {
+    let swarm = support::Swarm::new(32 << 20).await;
+    // The only holder of the film, and every block it sends is spoilt: no
+    // copy of any piece can pass, so there is never a good one to compare
+    // with. A copy that came whole from one sender names it all the same.
+    let transport = support::LoopbackTransport::spoiling_how(
+        vec![swarm.seeder_addr()],
+        swarm.seeder_addr(),
+        support::Spoils::Always,
+    );
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.peers_banned == 1, WAIT).await;
+    // Its copies came bad through one circuit, and then through another.
+    assert_eq!(st.circuits_replaced_for_bad_blocks, 2, "{st:?}");
+    assert!(st.failed_checks >= 2, "{st:?}");
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_seeders_one_spoils_everything_and_the_film_still_arrives() {
+    use sha2::{Digest, Sha256};
+    const FILM: u64 = 128 << 20;
+    let swarm = support::Swarm::new(FILM).await;
+    let spoiler = swarm.add_seeder().await;
+    // Two seeders only. Wherever both have sent a block the two differ,
+    // and no third peer can say which of them is right: comparing failed
+    // copies decides nothing.
+    let transport = support::LoopbackTransport::spoiling_how(
+        vec![swarm.seeder_addr(), spoiler],
+        spoiler,
+        support::Spoils::Always,
+    );
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let whole = async {
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0; 1 << 20];
+        let mut read = 0u64;
+        while read < FILM {
+            let n = reader.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the stream ended at {read}");
+            hasher.update(&buf[..n]);
+            read += n as u64;
+        }
+        let hash: [u8; 32] = hasher.finalize().into();
+        hash
+    };
+    let hash = tokio::time::timeout(Duration::from_secs(60), whole)
+        .await
+        .unwrap_or_else(|_| panic!("the film stopped: {:?}", engine.status(&id)));
+    assert_eq!(hash, swarm.sha256());
+    // One of the two fetched a copy alone, and that settled it.
+    let st = engine.status(&id).unwrap();
+    assert_eq!(st.peers_banned, 1, "{st:?}");
+    engine.clear_cache().await;
+}
