@@ -329,9 +329,16 @@ pub struct LoopbackTransport {
     /// Addresses that never answer: a connection to one neither succeeds nor
     /// fails, as through an exit whose target drops what it is sent.
     unanswering: Arc<Vec<SocketAddr>>,
-    /// A peer whose blocks arrive spoilt, and whether every time or only
+    /// Peers whose blocks arrive spoilt, and whether every time or only
     /// the first; see [`Spoiling`].
-    spoiler: Option<(SocketAddr, Spoils)>,
+    spoilers: Arc<Vec<(SocketAddr, Spoils)>>,
+}
+
+/// `addr` under a loopback address of its own, 127.0.1.`n`: the test
+/// transports reach any 127.x.y.z at 127.0.0.1. Strikes and bans go by IP
+/// address, so seeders that must be told apart need one each.
+pub fn own_ip(addr: SocketAddr, n: u8) -> SocketAddr {
+    (Ipv4Addr::new(127, 0, 1, n), addr.port()).into()
 }
 
 /// How often a spoiler's blocks arrive spoilt.
@@ -411,8 +418,20 @@ impl LoopbackTransport {
         spoiler: SocketAddr,
         how: Spoils,
     ) -> Arc<LoopbackTransport> {
+        LoopbackTransport::spoiling_many(peers, vec![spoiler], how)
+    }
+
+    /// As [`LoopbackTransport::spoiling_how`] with several spoilers. With
+    /// [`Spoils::Always`] they all spoil a block the same way: peers that
+    /// agree on the same bad data.
+    pub fn spoiling_many(
+        peers: Vec<SocketAddr>,
+        spoilers: Vec<SocketAddr>,
+        how: Spoils,
+    ) -> Arc<LoopbackTransport> {
         let mut transport = LoopbackTransport::build(peers, 0, None);
-        Arc::get_mut(&mut transport).unwrap().spoiler = Some((spoiler, how));
+        Arc::get_mut(&mut transport).unwrap().spoilers =
+            Arc::new(spoilers.into_iter().map(|s| (s, how)).collect());
         transport
     }
 
@@ -447,7 +466,7 @@ impl LoopbackTransport {
             throttle_bps: None,
             delay: None,
             unanswering: Arc::default(),
-            spoiler: None,
+            spoilers: Arc::default(),
         })
     }
 
@@ -483,7 +502,7 @@ struct LoopbackConnector {
     throttle_bps: Option<u64>,
     delay: Option<Duration>,
     unanswering: Arc<Vec<SocketAddr>>,
-    spoiler: Option<(SocketAddr, Spoils)>,
+    spoilers: Arc<Vec<(SocketAddr, Spoils)>>,
 }
 
 impl PeerConnector for LoopbackConnector {
@@ -499,12 +518,14 @@ impl PeerConnector for LoopbackConnector {
         let throttle = self.throttle_bps;
         let delay = self.delay;
         let unanswering = self.unanswering.contains(&addr);
-        let spoilt = self.spoiler.filter(|(spoiler, _)| *spoiler == addr);
+        let spoilt = self.spoilers.iter().find(|(spoiler, _)| *spoiler == addr).copied();
         async move {
             if unanswering {
                 return std::future::pending().await;
             }
-            if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            // Any 127.x.y.z stands for 127.0.0.1, so that test seeders can
+            // have addresses of their own (see `own_ip`).
+            if !addr.ip().is_loopback() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "the loopback transport only reaches 127.0.0.1",
@@ -516,7 +537,8 @@ impl PeerConnector for LoopbackConnector {
                     "refused until the group is swapped",
                 ));
             }
-            let stream = tokio::net::TcpStream::connect(addr).await?;
+            let real: SocketAddr = (Ipv4Addr::LOCALHOST, addr.port()).into();
+            let stream = tokio::net::TcpStream::connect(real).await?;
             if let Some((_, how)) = spoilt {
                 return Ok(Box::new(Spoiling::new(stream, how)) as BoxPeerStream);
             }
@@ -832,7 +854,7 @@ impl Transport for LoopbackTransport {
             throttle_bps: self.throttle_bps,
             delay: self.delay,
             unanswering: self.unanswering.clone(),
-            spoiler: self.spoiler,
+            spoilers: self.spoilers.clone(),
         })
     }
 

@@ -1365,65 +1365,39 @@ async fn a_stream_at_its_limit_loses_no_peer_when_ready_ejects_silent_tunnels() 
     engine.clear_cache().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_peer_that_spoils_blocks_is_struck_then_banned_and_the_film_arrives_whole() {
-    use sha2::{Digest, Sha256};
-    // A film twice the cache: it is fetched as it is read, so that most of
-    // it is still to come when the spoiler's first bad blocks are traced.
-    const FILM: u64 = 128 << 20;
-    let swarm = support::Swarm::new(FILM).await;
-    let honest = swarm.add_seeder().await;
-    let spoiler = swarm.add_seeder().await;
-    // Three seeders. What the third sends has a byte changed on the way,
-    // the first time each block comes on a connection: a peer that sends
-    // bad data, or an exit that tampers.
-    let transport = support::LoopbackTransport::spoiling(
-        vec![swarm.seeder_addr(), honest, spoiler],
-        spoiler,
-    );
-    let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
-        .await
-        .unwrap();
-    let id = engine.prepare(swarm.request()).await.unwrap();
-    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
-    let mut reader = engine.open(&id, 0).await.unwrap();
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0; 1 << 20];
-    let mut read = 0u64;
-    while read < FILM {
-        let n = reader.read(&mut buf).await.unwrap();
-        assert!(n > 0, "the stream ended at {read}");
-        hasher.update(&buf[..n]);
-        read += n as u64;
-    }
-    // Nothing spoilt reaches the player.
-    let hash: [u8; 32] = hasher.finalize().into();
-    assert_eq!(hash, swarm.sha256());
-    let st = engine.status(&id).unwrap();
-    assert!(st.failed_checks >= 1, "{st:?}");
-    // Its bad blocks came through one tunnel, which was replaced, and then
-    // through another: its own doing.
-    assert_eq!(st.peers_banned, 1, "{st:?}");
-    assert!(st.peers_struck >= 2, "{st:?}");
-    assert!(st.circuits_replaced_for_bad_blocks >= 2, "{st:?}");
-    engine.clear_cache().await;
-}
+/// The engine's pool of tunnels at the start of a stream.
+const POOL: u32 = 32;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_peer_that_spoils_every_block_every_time_does_not_stop_the_film() {
+/// Reads a film through the engine from `honest` honest seeders and
+/// `spoilers` that spoil their blocks as `how` says, and returns the
+/// stream's status once the film has arrived whole and things have settled:
+/// only the honest seeders are connected, and the pool has its tunnels
+/// again.
+///
+/// Every seeder has a loopback address of its own, as strikes and bans go
+/// by IP address. The film is twice the cache: it is fetched as it is read,
+/// so that most of it is still to come when the first bad blocks are
+/// traced, and a spoiler that comes back through another circuit finds
+/// something to spoil.
+async fn film_among_spoilers(
+    honest: usize,
+    spoilers: usize,
+    how: support::Spoils,
+) -> rvah_tor::api::StreamStatus {
     use sha2::{Digest, Sha256};
     const FILM: u64 = 128 << 20;
     let swarm = support::Swarm::new(FILM).await;
-    let honest = swarm.add_seeder().await;
-    let spoiler = swarm.add_seeder().await;
-    // Three seeders, and every piece has blocks from each. What the third
-    // sends is spoilt every time, and the same way: no copy of a piece that
-    // it had a hand in can pass, and its own copies agree with each other.
-    let transport = support::LoopbackTransport::spoiling_how(
-        vec![swarm.seeder_addr(), honest, spoiler],
-        spoiler,
-        support::Spoils::Always,
-    );
+    let mut seeders = vec![swarm.seeder_addr()];
+    for _ in 1..honest + spoilers {
+        seeders.push(swarm.add_seeder().await);
+    }
+    let seeders: Vec<_> = seeders
+        .into_iter()
+        .enumerate()
+        .map(|(n, addr)| support::own_ip(addr, n as u8 + 1))
+        .collect();
+    let transport =
+        support::LoopbackTransport::spoiling_many(seeders.clone(), seeders[honest..].to_vec(), how);
     let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
         .await
         .unwrap();
@@ -1446,10 +1420,64 @@ async fn a_peer_that_spoils_every_block_every_time_does_not_stop_the_film() {
     let hash = tokio::time::timeout(Duration::from_secs(60), whole)
         .await
         .unwrap_or_else(|_| panic!("the film stopped: {:?}", engine.status(&id)));
+    // Nothing spoilt reaches the player.
     assert_eq!(hash, swarm.sha256());
-    let st = engine.status(&id).unwrap();
-    assert_eq!(st.peers_banned, 1, "{st:?}");
+    let st = support::wait_for(
+        &engine,
+        &id,
+        |s| s.peers_live as usize == honest && s.tunnels == POOL,
+        Duration::from_secs(10),
+    )
+    .await;
     engine.clear_cache().await;
+    st
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_spoils_blocks_is_struck_then_banned_and_the_film_arrives_whole() {
+    // Three seeders. What the third sends has a byte changed on the way,
+    // the first time each block comes on a connection: a peer that sends
+    // bad data, or an exit that tampers.
+    let st = film_among_spoilers(2, 1, support::Spoils::Once).await;
+    assert!(st.failed_checks >= 1, "{st:?}");
+    // Its bad blocks came through one tunnel, which was replaced, and then
+    // through another: its own doing. Nobody else was banned, and each
+    // tunnel that went was opened again.
+    assert_eq!(st.peers_banned, 1, "{st:?}");
+    assert!(st.peers_struck >= 2, "{st:?}");
+    assert_eq!(st.circuits_replaced_for_bad_blocks, 2, "{st:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_spoils_every_block_every_time_does_not_stop_the_film() {
+    // Three seeders, and every piece has blocks from each. What the third
+    // sends is spoilt every time, and the same way: no copy of a piece that
+    // it had a hand in can pass, and its own copies agree with each other.
+    let st = film_among_spoilers(2, 1, support::Spoils::Always).await;
+    assert_eq!(st.peers_banned, 1, "{st:?}");
+    assert_eq!(st.circuits_replaced_for_bad_blocks, 2, "{st:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_seeders_one_spoils_everything_and_the_film_still_arrives() {
+    // Two seeders only. Wherever both have sent a block the two differ,
+    // and no third peer can say which of them is right: comparing failed
+    // copies decides nothing. One of the two fetches a copy alone, and
+    // that settles it.
+    let st = film_among_spoilers(1, 1, support::Spoils::Always).await;
+    assert_eq!(st.peers_banned, 1, "{st:?}");
+    assert_eq!(st.circuits_replaced_for_bad_blocks, 2, "{st:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_spoilers_that_agree_are_both_banned_and_the_honest_seeder_is_not() {
+    // One honest seeder and two that send the same bad data. Compared
+    // with each other, the failed copies clear the two and point at the
+    // honest one; only copies fetched alone tell them apart. And once one
+    // of the two is banned, no piece may wait for it.
+    let st = film_among_spoilers(1, 2, support::Spoils::Always).await;
+    assert_eq!(st.peers_banned, 2, "{st:?}");
+    assert_eq!(st.circuits_replaced_for_bad_blocks, 4, "{st:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1471,49 +1499,6 @@ async fn a_lone_seeder_that_spoils_everything_is_banned() {
     // Its copies came bad through one circuit, and then through another.
     assert_eq!(st.circuits_replaced_for_bad_blocks, 2, "{st:?}");
     assert!(st.failed_checks >= 2, "{st:?}");
-    engine.clear_cache().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn of_two_seeders_one_spoils_everything_and_the_film_still_arrives() {
-    use sha2::{Digest, Sha256};
-    const FILM: u64 = 128 << 20;
-    let swarm = support::Swarm::new(FILM).await;
-    let spoiler = swarm.add_seeder().await;
-    // Two seeders only. Wherever both have sent a block the two differ,
-    // and no third peer can say which of them is right: comparing failed
-    // copies decides nothing.
-    let transport = support::LoopbackTransport::spoiling_how(
-        vec![swarm.seeder_addr(), spoiler],
-        spoiler,
-        support::Spoils::Always,
-    );
-    let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
-        .await
-        .unwrap();
-    let id = engine.prepare(swarm.request()).await.unwrap();
-    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
-    let mut reader = engine.open(&id, 0).await.unwrap();
-    let whole = async {
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0; 1 << 20];
-        let mut read = 0u64;
-        while read < FILM {
-            let n = reader.read(&mut buf).await.unwrap();
-            assert!(n > 0, "the stream ended at {read}");
-            hasher.update(&buf[..n]);
-            read += n as u64;
-        }
-        let hash: [u8; 32] = hasher.finalize().into();
-        hash
-    };
-    let hash = tokio::time::timeout(Duration::from_secs(60), whole)
-        .await
-        .unwrap_or_else(|_| panic!("the film stopped: {:?}", engine.status(&id)));
-    assert_eq!(hash, swarm.sha256());
-    // One of the two fetched a copy alone, and that settled it.
-    let st = engine.status(&id).unwrap();
-    assert_eq!(st.peers_banned, 1, "{st:?}");
     engine.clear_cache().await;
 }
 
@@ -1544,4 +1529,17 @@ async fn a_stream_that_never_fills_its_first_buffer_still_gets_its_limit() {
     assert_ne!(st.state, State::Ready, "{st:?}");
     assert!(st.peers_let_go + st.answers_turned_away >= 1, "{st:?}");
     engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn among_five_seeders_a_spoiler_is_found_after_few_failed_copies() {
+    // With five seeders every piece still has blocks from each, but four
+    // of them vouch for each other: from the second failed copy on, only
+    // the spoiler and those whose blocks sat against its own are kept
+    // away, and from the third the spoiler alone.
+    let st = film_among_spoilers(4, 1, support::Spoils::Always).await;
+    assert_eq!(st.peers_banned, 1, "{st:?}");
+    // Measured on loopback: 7 to 10 failed checks with the narrower
+    // pass-over, 43 to 64 with every copy shared by all five.
+    assert!(st.failed_checks <= 25, "{st:?}");
 }
