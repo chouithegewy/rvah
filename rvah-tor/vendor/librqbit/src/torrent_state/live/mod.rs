@@ -1254,10 +1254,10 @@ impl TorrentStateLive {
     }
 
     /// Brings the stream down to its limit of live peers, if it has one and
-    /// holds more: each tunnel keeps its fastest, up to its share, and a
-    /// peer that alone holds a piece the player needs stays whatever the
-    /// limit. Those let go are closed without an error and stay known as
-    /// peers that answer. Returns how many were let go.
+    /// holds more: each tunnel keeps its best, up to its share, and no piece
+    /// the player needs is left without a holder (see `trim.rs`). Those let
+    /// go are closed without an error and stay known as peers that answer.
+    /// Returns how many were let go.
     pub(crate) fn trim_peers(&self) -> usize {
         let (share, Some(limit)) = self.shared.tunnels.limits() else {
             return 0;
@@ -1278,34 +1278,46 @@ impl TorrentStateLive {
                 .filter(|id| !have.get(*id).is_some_and(|held| *held))
                 .collect()
         };
-        let mut holders = crate::trim::Holders::new(needed);
-        let mut live: Vec<PeerHandle> = Vec::new();
+        // The live peers on the stream's tunnels. One whose tunnel has just
+        // been removed is still live for a moment and is on its way out: it
+        // takes no place, and is not counted.
+        let mut live: Vec<(PeerHandle, crate::tunnels::TunnelId, crate::trim::Holds)> = Vec::new();
         for pe in self.peers.states.iter() {
             let PeerState::Live(l) = pe.value().get_state() else {
                 continue;
             };
-            live.push(*pe.key());
-            holders.see(*pe.key(), |piece| {
-                l.seeder || l.bitfield.get(piece).is_some_and(|held| *held)
-            });
+            let Some(tunnel) = self.shared.tunnels.owner(*pe.key()) else {
+                continue;
+            };
+            let holds = if l.seeder {
+                crate::trim::Holds::Everything
+            } else {
+                crate::trim::Holds::These(
+                    needed
+                        .iter()
+                        .map(|piece| l.bitfield.get(*piece).is_some_and(|held| *held))
+                        .collect(),
+                )
+            };
+            live.push((*pe.key(), tunnel, holds));
         }
         if live.len() <= limit {
             return 0;
         }
-        let sole = holders.sole();
         let peers: Vec<crate::trim::TrimPeer> = {
             let urgent = self.shared.urgent.lock();
-            live.iter()
-                .map(|addr| crate::trim::TrimPeer {
-                    addr: *addr,
-                    tunnel: self.shared.tunnels.owner(*addr),
-                    speed: urgent.peer_speed(*addr),
-                    sole_holder: sole.contains(addr),
+            live.into_iter()
+                .map(|(addr, tunnel, holds)| crate::trim::TrimPeer {
+                    addr,
+                    tunnel,
+                    speed: urgent.peer_speed(addr),
+                    holds,
                 })
                 .collect()
         };
+        let share = share.unwrap_or(usize::MAX);
         let mut let_go = 0;
-        for addr in crate::trim::choose_let_go(&peers, share.unwrap_or(usize::MAX), limit) {
+        for addr in crate::trim::choose_let_go(&peers, needed.len(), share, limit) {
             let closing = self.peers.with_peer_mut(addr, "trim_peers", |p| {
                 let tx = match p.get_state() {
                     PeerState::Live(l) => l.tx.clone(),

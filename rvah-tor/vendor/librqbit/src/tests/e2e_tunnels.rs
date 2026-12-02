@@ -613,3 +613,35 @@ async fn trimming_lets_go_of_the_slowest_and_keeps_them_waiting() -> anyhow::Res
     t.stop().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_of_a_tunnel_just_removed_do_not_count_in_the_trim() -> anyhow::Result<()> {
+    // Three seeds on two tunnels with room for six: two on one tunnel and
+    // one on the other.
+    let t = TurnAway::with(3, 2, 6, Second::Seed).await?;
+    assert!(t.until(Duration::from_secs(10), |t| t.live() == 3).await);
+    let stats = t.handle.tunnel_stats();
+    let one = stats
+        .iter()
+        .find(|s| s.live_peers == 1)
+        .map(|s| s.id)
+        .expect("two peers on one tunnel and one on the other");
+    // As the engine does when a stream becomes ready: the pool removes a
+    // tunnel, the limits are set and the trim runs, with nothing in
+    // between. The removed tunnel's peer is still live for a moment.
+    t.handle.remove_tunnel(one)?;
+    t.handle.set_peer_limits(Some(1), Some(2));
+    // Two peers on the tunnel that stays, and the stream may hold two:
+    // nobody is to go.
+    assert_eq!(t.handle.trim_peers(), 0);
+    assert!(
+        t.until(Duration::from_secs(5), |t| t.live() == 2).await,
+        "the two stay: {}",
+        t.live()
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(t.live(), 2);
+    assert_eq!(t.handle.peer_policy_stats().peers_let_go, 0);
+    t.stop().await;
+    Ok(())
+}

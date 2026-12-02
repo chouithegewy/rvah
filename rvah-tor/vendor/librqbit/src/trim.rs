@@ -1,96 +1,105 @@
 //! Whom to let go when a stream comes down to its limit of live peers.
 //!
-//! Each tunnel keeps its fastest peers, up to its share, so that the peers
-//! kept are spread over the tunnels; of those, the stream keeps as many as
-//! it may. A peer that alone holds a piece the player needs always stays.
+//! Each tunnel keeps its best peers, up to its share, so that the peers kept
+//! are spread over the tunnels; of those, the stream keeps as many as it
+//! may. A peer that has the whole file comes before one that has part of
+//! it, and after that the faster comes first. No piece the player needs is
+//! left without a holder: where none of the peers kept has it, its best
+//! holder stays as well, whatever the limit.
 use crate::{tunnels::TunnelId, type_aliases::PeerHandle};
 
-/// A live peer, as the trim sees it.
+/// Which of the pieces the player still needs a peer holds.
+#[derive(Clone, Debug)]
+pub(crate) enum Holds {
+    /// The whole file: a seeder.
+    Everything,
+    /// One entry for each needed piece, in the order the trim counts them.
+    These(Vec<bool>),
+}
+impl Holds {
+    fn has(&self, needed: usize) -> bool {
+        match self {
+            Holds::Everything => true,
+            Holds::These(held) => held.get(needed).copied().unwrap_or(false),
+        }
+    }
+}
+
+/// A live peer on one of the stream's tunnels, as the trim sees it.
 #[derive(Clone, Debug)]
 pub(crate) struct TrimPeer {
     pub addr: PeerHandle,
-    /// The tunnel it is on. A peer on none is ranked by itself.
-    pub tunnel: Option<TunnelId>,
+    pub tunnel: TunnelId,
     /// Its measured speed in bytes a second, once it has shown one.
     pub speed: Option<f64>,
-    /// It alone, of the live peers, holds a piece the player needs.
-    pub sole_holder: bool,
+    pub holds: Holds,
 }
 
-/// Who, of the live peers, holds each piece the player still needs.
-pub(crate) struct Holders {
-    needed: Vec<usize>,
-    /// For each needed piece: how many peers hold it, and one of them.
-    held_by: Vec<(usize, Option<PeerHandle>)>,
-}
-impl Holders {
-    pub fn new(needed: Vec<usize>) -> Self {
-        let held_by = vec![(0, None); needed.len()];
-        Self { needed, held_by }
-    }
-    /// A live peer, and which pieces it holds.
-    pub fn see(&mut self, peer: PeerHandle, holds: impl Fn(usize) -> bool) {
-        for (piece, held_by) in self.needed.iter().zip(&mut self.held_by) {
-            if holds(*piece) {
-                *held_by = (held_by.0 + 1, Some(peer));
-            }
-        }
-    }
-    /// The peers that alone hold some needed piece.
-    pub fn sole(self) -> std::collections::HashSet<PeerHandle> {
-        self.held_by
-            .into_iter()
-            .filter_map(|(count, one)| one.filter(|_| count == 1))
-            .collect()
-    }
-}
-
-/// The faster peer first; one that has shown no speed after every one that
-/// has; then by address, so that the order is the same every time.
-fn faster_first(a: &TrimPeer, b: &TrimPeer) -> std::cmp::Ordering {
+/// The better peer first: one that has the whole file before one that has
+/// part of it; then the faster, one that has shown no speed after every one
+/// that has; then by address, so that the order is the same every time.
+fn better_first(a: &TrimPeer, b: &TrimPeer) -> std::cmp::Ordering {
     use std::cmp::Ordering::{Equal, Greater, Less};
-    match (a.speed, b.speed) {
-        (Some(x), Some(y)) => y.total_cmp(&x),
-        (Some(_), None) => Less,
-        (None, Some(_)) => Greater,
-        (None, None) => Equal,
-    }
-    .then(a.addr.cmp(&b.addr))
+    let whole = |p: &TrimPeer| !matches!(p.holds, Holds::Everything);
+    whole(a)
+        .cmp(&whole(b))
+        .then(match (a.speed, b.speed) {
+            (Some(x), Some(y)) => y.total_cmp(&x),
+            (Some(_), None) => Less,
+            (None, Some(_)) => Greater,
+            (None, None) => Equal,
+        })
+        .then(a.addr.cmp(&b.addr))
 }
 
 /// The peers to let go so that at most `limit` stay, each tunnel keeping its
-/// fastest, at most `share` of them. Nothing while `limit` or fewer are
-/// live.
+/// best, at most `share` of them. Nothing while `limit` or fewer are live.
 ///
-/// The peers are ranked within their tunnel, fastest first. Every tunnel's
-/// first comes before any tunnel's second, and within a rank the faster
-/// comes first: the first `limit` in that order stay, and so does every
-/// sole holder, whatever the limit.
-pub(crate) fn choose_let_go(peers: &[TrimPeer], share: usize, limit: usize) -> Vec<PeerHandle> {
+/// The peers are ranked within their tunnel, best first. Every tunnel's
+/// first comes before any tunnel's second, and within a rank the better
+/// comes first: the first `limit` in that order stay. Then, for each of the
+/// `needed` pieces that none of those holds, its best holder stays too,
+/// whatever the limit: the stream is full afterwards and dials nobody, so a
+/// piece without a holder would not arrive.
+pub(crate) fn choose_let_go(
+    peers: &[TrimPeer],
+    needed: usize,
+    share: usize,
+    limit: usize,
+) -> Vec<PeerHandle> {
     if peers.len() <= limit {
         return Vec::new();
     }
-    #[derive(PartialEq, Eq, Hash)]
-    enum Group {
-        Tunnel(TunnelId),
-        Alone(PeerHandle),
-    }
-    let mut groups: std::collections::HashMap<Group, Vec<&TrimPeer>> = Default::default();
+    let mut tunnels: std::collections::HashMap<TunnelId, Vec<&TrimPeer>> = Default::default();
     for p in peers {
-        let group = p.tunnel.map_or(Group::Alone(p.addr), Group::Tunnel);
-        groups.entry(group).or_default().push(p);
+        tunnels.entry(p.tunnel).or_default().push(p);
     }
     let mut ranked: Vec<(usize, &TrimPeer)> = Vec::new();
-    for members in groups.values_mut() {
-        members.sort_by(|a, b| faster_first(a, b));
+    for members in tunnels.values_mut() {
+        members.sort_by(|a, b| better_first(a, b));
         ranked.extend(members.iter().take(share).copied().enumerate());
     }
-    ranked.sort_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then(faster_first(a, b)));
-    let kept: std::collections::HashSet<PeerHandle> =
-        ranked.iter().take(limit).map(|(_, p)| p.addr).collect();
+    ranked.sort_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then(better_first(a, b)));
+    let mut kept: Vec<&TrimPeer> = ranked.iter().take(limit).map(|(_, p)| *p).collect();
+    // A seeder among those kept holds every piece.
+    if !kept.iter().any(|p| matches!(p.holds, Holds::Everything)) {
+        for piece in 0..needed {
+            if kept.iter().any(|p| p.holds.has(piece)) {
+                continue;
+            }
+            let holder = peers
+                .iter()
+                .filter(|p| p.holds.has(piece))
+                .min_by(|a, b| better_first(a, b));
+            if let Some(holder) = holder {
+                kept.push(holder);
+            }
+        }
+    }
+    let kept: std::collections::HashSet<PeerHandle> = kept.iter().map(|p| p.addr).collect();
     peers
         .iter()
-        .filter(|p| !p.sole_holder && !kept.contains(&p.addr))
+        .filter(|p| !kept.contains(&p.addr))
         .map(|p| p.addr)
         .collect()
 }
@@ -102,42 +111,26 @@ mod tests {
     fn addr(n: u16) -> PeerHandle {
         (std::net::Ipv4Addr::LOCALHOST, n).into()
     }
+    /// A seeder.
     fn peer(n: u16, tunnel: u32, speed: Option<f64>) -> TrimPeer {
         TrimPeer {
             addr: addr(n),
-            tunnel: Some(TunnelId(tunnel)),
+            tunnel: TunnelId(tunnel),
             speed,
-            sole_holder: false,
+            holds: Holds::Everything,
+        }
+    }
+    /// A peer with part of the file: `held[i]` says whether it has the
+    /// `i`th needed piece.
+    fn part(n: u16, tunnel: u32, speed: Option<f64>, held: &[bool]) -> TrimPeer {
+        TrimPeer {
+            holds: Holds::These(held.to_vec()),
+            ..peer(n, tunnel, speed)
         }
     }
     fn ports(mut gone: Vec<PeerHandle>) -> Vec<u16> {
         gone.sort();
         gone.iter().map(|a| a.port()).collect()
-    }
-
-    #[test]
-    fn the_only_peer_with_a_needed_piece_is_a_sole_holder() {
-        // Pieces 4 and 7 are needed. The first peer has both, the second
-        // only piece 7.
-        let mut holders = Holders::new(vec![4, 7]);
-        holders.see(addr(1), |piece| piece == 4 || piece == 7);
-        holders.see(addr(2), |piece| piece == 7);
-        assert_eq!(holders.sole(), [addr(1)].into_iter().collect());
-    }
-
-    #[test]
-    fn a_piece_two_peers_hold_names_no_one() {
-        let mut holders = Holders::new(vec![4, 7]);
-        holders.see(addr(1), |_| true);
-        holders.see(addr(2), |_| true);
-        assert!(holders.sole().is_empty());
-    }
-
-    #[test]
-    fn a_piece_nobody_holds_names_no_one() {
-        let mut holders = Holders::new(vec![4]);
-        holders.see(addr(1), |_| false);
-        assert!(holders.sole().is_empty());
     }
 
     #[test]
@@ -147,7 +140,7 @@ mod tests {
             peer(2, 0, Some(2.0)),
             peer(3, 0, None),
         ];
-        assert!(choose_let_go(&peers, 1, 3).is_empty());
+        assert!(choose_let_go(&peers, 4, 1, 3).is_empty());
     }
 
     #[test]
@@ -158,7 +151,7 @@ mod tests {
             .flat_map(|t| (1..=3u16).map(move |i| peer(t * 10 + i, u32::from(t), Some(f64::from(i)))))
             .collect();
         assert_eq!(
-            ports(choose_let_go(&peers, 1, 4)),
+            ports(choose_let_go(&peers, 4, 1, 4)),
             [1, 2, 11, 12, 21, 22, 31, 32]
         );
     }
@@ -175,7 +168,7 @@ mod tests {
         ];
         // One peer a tunnel: the faster of the second and third tunnels',
         // and one of the first's although none there has shown a speed.
-        assert_eq!(ports(choose_let_go(&peers, 1, 3)), [2, 12, 22]);
+        assert_eq!(ports(choose_let_go(&peers, 4, 1, 3)), [2, 12, 22]);
     }
 
     #[test]
@@ -183,20 +176,7 @@ mod tests {
         // Two tunnels, room for one peer in all: the peer of known speed
         // stays, whatever its address.
         let peers = [peer(1, 0, None), peer(2, 1, Some(0.5))];
-        assert_eq!(ports(choose_let_go(&peers, 1, 1)), [1]);
-    }
-
-    #[test]
-    fn a_sole_holder_is_never_let_go() {
-        let mut peers = [
-            peer(1, 0, Some(3.0)),
-            peer(2, 0, Some(2.0)),
-            peer(3, 0, Some(1.0)),
-        ];
-        peers[2].sole_holder = true;
-        // The fastest stays, and the slowest because nobody else has its
-        // piece: the limit of one gives way.
-        assert_eq!(ports(choose_let_go(&peers, 1, 1)), [2]);
+        assert_eq!(ports(choose_let_go(&peers, 4, 1, 1)), [1]);
     }
 
     #[test]
@@ -214,7 +194,7 @@ mod tests {
                 })
             })
             .collect();
-        let gone = ports(choose_let_go(&peers, 2, 32));
+        let gone = ports(choose_let_go(&peers, 4, 2, 32));
         // Kept: all 20 fastest, and the 12 fastest seconds (tunnels 8 to 19).
         let mut want: Vec<u16> = (0..20u16)
             .flat_map(|t| (1..=3u16).map(move |i| (t, i)))
@@ -227,11 +207,44 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_on_no_tunnel_is_ranked_by_itself() {
-        let mut peers = [peer(1, 0, Some(1.0)), peer(2, 0, Some(2.0))];
-        peers[0].tunnel = None;
-        peers[1].tunnel = None;
-        // Each is the first of its own group; the slower goes.
-        assert_eq!(ports(choose_let_go(&peers, 1, 1)), [1]);
+    fn a_needed_piece_keeps_its_only_holder() {
+        // Two pieces are needed. Only the slowest peer has the second.
+        let peers = [
+            part(1, 0, Some(3.0), &[true, false]),
+            part(2, 0, Some(2.0), &[true, false]),
+            part(3, 0, Some(1.0), &[true, true]),
+        ];
+        // The fastest stays, and the slowest because nobody else has its
+        // piece: the limit of one gives way.
+        assert_eq!(ports(choose_let_go(&peers, 2, 1, 1)), [2]);
+    }
+
+    #[test]
+    fn a_needed_piece_with_two_holders_keeps_the_faster_of_them() {
+        // The fastest peer lacks the one needed piece; two slower peers
+        // have it. Letting both go would leave it with nobody to ask.
+        let peers = [
+            part(1, 0, Some(3.0), &[false]),
+            part(2, 0, Some(2.0), &[true]),
+            part(3, 0, Some(1.0), &[true]),
+        ];
+        assert_eq!(ports(choose_let_go(&peers, 1, 1, 1)), [3]);
+    }
+
+    #[test]
+    fn a_piece_nobody_holds_keeps_no_one_extra() {
+        let peers = [
+            part(1, 0, Some(3.0), &[false]),
+            part(2, 0, Some(2.0), &[false]),
+        ];
+        assert_eq!(ports(choose_let_go(&peers, 1, 1, 1)), [2]);
+    }
+
+    #[test]
+    fn a_seeder_is_kept_before_a_faster_peer_with_part_of_the_file() {
+        // Both have what is needed now. The slower one has the whole file,
+        // and with it everything the player will need later.
+        let peers = [part(1, 0, Some(9.0), &[true]), peer(2, 0, Some(1.0))];
+        assert_eq!(ports(choose_let_go(&peers, 1, 1, 1)), [1]);
     }
 }
