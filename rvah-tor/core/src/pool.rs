@@ -99,6 +99,11 @@ impl Pool {
     pub fn ejected(&self) -> u32 {
         self.ejected
     }
+    /// The start-up is over: the stream became ready, or fifteen seconds
+    /// have passed since the tunnels were opened.
+    pub fn started(&self) -> bool {
+        self.startup_done
+    }
     fn eject(&mut self, ids: Vec<u32>, now: Instant, replace: bool) -> Vec<Action> {
         if ids.is_empty() {
             return vec![];

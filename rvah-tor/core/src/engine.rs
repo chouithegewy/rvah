@@ -1315,12 +1315,21 @@ impl StreamTask {
                 }
             }
             self.stream.ejected.store(pool.ejected(), Ordering::Relaxed);
-            // From ready on the stream holds at most its limit of live
-            // peers, each tunnel its share of them. The first time, those
-            // beyond the limit are let go, each tunnel keeping its fastest;
-            // afterwards the share follows the number of tunnels, for new
-            // peers only.
-            if ready {
+            // Once the start-up is over the stream holds at most its limit
+            // of live peers, each tunnel its share of them. The first time,
+            // those beyond the limit are let go, each tunnel keeping its
+            // fastest; afterwards the share follows the number of tunnels,
+            // for new peers only.
+            //
+            // The start-up ends when the stream is ready, or fifteen seconds
+            // after the tunnels were opened, whichever comes first: not at
+            // ready alone. A player that opens the stream early and plays
+            // what it gets keeps the first buffer from ever being full when
+            // the film's bitrate is more than hundreds of peers deliver, and
+            // those are slower than the limit's few: the stream would stay
+            // slow for good. After fifteen seconds the peers that deliver
+            // have a measured speed for the choice.
+            if ready || pool.started() {
                 let circuits = chosen.handle.tunnel_stats().len();
                 if limits_for != Some(circuits) {
                     let limit = self.stream.stream_peers;

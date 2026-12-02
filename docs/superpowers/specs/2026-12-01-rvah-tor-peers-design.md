@@ -159,6 +159,18 @@ with the costs above. Phase 1 below would ease its slow start.
    as they are.
 2. **Until ready, nothing changes.** Ready means the first time the
    stream's first buffer is in: `first_buffer` in the engine's pool loop.
+   - **Or fifteen seconds after the circuits open, whichever comes first**
+     (changed 2026-12-02, after the owner's first film on the Shield): the
+     moment the pool's own start-up ends and silent circuits are dropped.
+   - Ready alone was a trap. RVAH opens the stream early and plays what it
+     gets. With a film whose bitrate is above what some 190 peers deliver
+     (about 1.8 MiB/s in the paired runs), the first buffer then never
+     fills, the limit never comes, and the stream stays slow for good: the
+     film showed a picture after 35 s, played two seconds and starved.
+   - The command line's player waits for ready before it reads, so the
+     paired runs did not show it.
+   - After fifteen seconds the peers that deliver have a measured speed
+     for the choice of whom to keep.
 3. **From ready on, the stream holds at most `STREAM_PEERS` live peers.**
    A circuit holds at most its share: `clamp(ceil(STREAM_PEERS / circuits),
    1, 2)`. That is one peer at 32 circuits, and two at 16 or fewer.

@@ -357,6 +357,14 @@ impl LoopbackTransport {
         transport
     }
 
+    /// A ready transport whose trackers name `peers`, with every connection
+    /// reading at most `bytes_per_s`: a swarm slower than the film plays.
+    pub fn naming_throttled(peers: Vec<SocketAddr>, bytes_per_s: u64) -> Arc<LoopbackTransport> {
+        let mut transport = LoopbackTransport::build(peers, 0, None);
+        Arc::get_mut(&mut transport).unwrap().throttle_bps = Some(bytes_per_s);
+        transport
+    }
+
     /// A ready transport to `seeder` whose connections carry `bytes_per_s`
     /// and deliver every byte `delay` late: a circuit with a long way round.
     pub fn slow_and_far(

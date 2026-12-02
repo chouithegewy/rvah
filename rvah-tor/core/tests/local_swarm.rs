@@ -1516,3 +1516,32 @@ async fn of_two_seeders_one_spoils_everything_and_the_film_still_arrives() {
     assert_eq!(st.peers_banned, 1, "{st:?}");
     engine.clear_cache().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_never_fills_its_first_buffer_still_gets_its_limit() {
+    let swarm = support::Swarm::new(32 << 20).await;
+    let second = swarm.add_seeder().await;
+    // Two seeders at 64 KiB/s each, for a film that plays at 1 MiB/s: the
+    // first buffer of ten seconds would take over a minute, and a player
+    // that reads from the start keeps it from ever being full. The limit
+    // of peers must not wait for it: more peers were measured to be slower,
+    // so the stream would stay slow for good.
+    let transport =
+        support::LoopbackTransport::naming_throttled(vec![swarm.seeder_addr(), second], 64 << 10);
+    // The pool's start-up of fifteen seconds takes a second and a half.
+    let engine = Engine::with_ladder_scale(transport, swarm.tmp("cache"), Some(64 << 20), 0.1)
+        .await
+        .unwrap();
+    engine.set_stream_peers(Some(1));
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(
+        &engine,
+        &id,
+        |s| s.peers_at_ready > 0 && s.peers_live <= 1,
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_ne!(st.state, State::Ready, "{st:?}");
+    assert!(st.peers_let_go + st.answers_turned_away >= 1, "{st:?}");
+    engine.clear_cache().await;
+}
