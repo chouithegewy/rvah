@@ -22,6 +22,8 @@ pub struct TunnelStats {
     pub id: TunnelId,
     pub live_peers: u32,
     pub connecting_peers: u32,
+    /// Addresses known to answer, being dialled again in places kept for them.
+    pub known_peers: u32,
     pub fetched_bytes: u64,
     pub age: Duration,
     pub first_byte_after: Option<Duration>,
@@ -39,6 +41,8 @@ pub(crate) struct Tunnel {
 struct Counters {
     live: u32,
     connecting: u32,
+    /// Addresses known to answer being dialled again: each holds a place.
+    known: u32,
     bytes: u64,
     first: Option<Duration>,
 }
@@ -46,6 +50,25 @@ struct Table {
     next: u64,
     tunnels: BTreeMap<TunnelId, Arc<Tunnel>>,
     owners: HashMap<SocketAddr, TunnelId>,
+    /// The most peers a tunnel takes from now on, in place of the pool's cap.
+    share: Option<usize>,
+    /// The most live peers over all the tunnels.
+    stream: Option<usize>,
+}
+impl Table {
+    /// Live peers, and places held for addresses known to answer, over all
+    /// the tunnels.
+    fn totals(&self) -> (usize, usize) {
+        self.tunnels.values().fold((0, 0), |(live, known), t| {
+            let c = t.counters.lock();
+            (live + c.live as usize, known + c.known as usize)
+        })
+    }
+    /// Whether the stream may take one more peer.
+    fn stream_has_room(&self) -> bool {
+        let (live, known) = self.totals();
+        self.stream.is_none_or(|cap| live + known < cap)
+    }
 }
 #[derive(Clone)]
 pub(crate) struct TunnelPool {
@@ -64,21 +87,83 @@ impl TunnelPool {
                 next: 0,
                 tunnels: BTreeMap::new(),
                 owners: HashMap::new(),
+                share: None,
+                stream: None,
             })),
             cap,
             attempts,
             changed: Default::default(),
         }
     }
-    /// Whether a tunnel with these counts may try one more address.
-    fn has_room(&self, c: &Counters) -> bool {
-        let (live, connecting) = (c.live as usize, c.connecting as usize);
+    /// The most peers a tunnel takes now.
+    fn cap_now(&self, t: &Table) -> Option<usize> {
+        t.share.or(self.cap)
+    }
+    /// Whether a tunnel with these counts may try one more address never
+    /// tried. A place held for an address known to answer is not free.
+    fn has_room(&self, c: &Counters, cap: Option<usize>) -> bool {
+        let (live, connecting, known) = (c.live as usize, c.connecting as usize, c.known as usize);
         match self.attempts {
             // Most addresses a tracker names never answer: a tunnel tries
             // many at a time, and stops when it holds the peers it may.
-            Some(attempts) => self.cap.is_none_or(|cap| live < cap) && connecting < attempts,
-            None => self.cap.is_none_or(|cap| live + connecting < cap),
+            Some(attempts) => cap.is_none_or(|cap| live + known < cap) && connecting < attempts,
+            None => cap.is_none_or(|cap| live + connecting + known < cap),
         }
+    }
+    /// After the stream is ready: a tunnel takes at most `share` new peers
+    /// (`None`: the pool's cap again), and the stream at most `stream` live
+    /// peers over all the tunnels (`None`: no such cap). Peers already live
+    /// stay.
+    pub fn set_limits(&self, share: Option<usize>, stream: Option<usize>) {
+        {
+            let mut t = self.table.lock();
+            t.share = share;
+            t.stream = stream;
+        }
+        self.changed.notify_waiters();
+    }
+    /// The tunnel an address is held by.
+    pub fn owner(&self, addr: SocketAddr) -> Option<TunnelId> {
+        self.table.lock().owners.get(&addr).copied()
+    }
+    /// Live peers over all the tunnels.
+    pub fn live_total(&self) -> usize {
+        self.table.lock().totals().0
+    }
+    /// The stream has a cap and holds all the live peers it allows.
+    pub fn full(&self) -> bool {
+        let t = self.table.lock();
+        t.stream.is_some_and(|cap| t.totals().0 >= cap)
+    }
+    /// A tunnel for an address known to answer, in a free place held for it
+    /// until it answers: a tunnel qualifies while its live peers and such
+    /// places are fewer than it may hold, and the stream's likewise.
+    pub fn assign_known(&self, addr: SocketAddr) -> Option<TunnelLease> {
+        let mut t = self.table.lock();
+        if t.owners.contains_key(&addr) || !t.stream_has_room() {
+            return None;
+        }
+        let cap = self.cap_now(&t);
+        let tunnel = t
+            .tunnels
+            .values()
+            .filter_map(|t| {
+                let c = t.counters.lock();
+                let held = c.live as usize + c.known as usize;
+                let n = held + c.connecting as usize;
+                cap.is_none_or(|cap| held < cap).then(|| (n, t.clone()))
+            })
+            .min_by_key(|(n, t)| (*n, t.id))?
+            .1;
+        tunnel.counters.lock().known += 1;
+        t.owners.insert(addr, tunnel.id);
+        Some(TunnelLease {
+            pool: self.clone(),
+            addr,
+            tunnel,
+            live: false,
+            known: true,
+        })
     }
     pub fn add(&self, spec: TunnelSpec) -> anyhow::Result<TunnelId> {
         self.add_connector(
@@ -136,16 +221,17 @@ impl TunnelPool {
     }
     pub fn assign(&self, addr: SocketAddr) -> Option<TunnelLease> {
         let mut t = self.table.lock();
-        if t.owners.contains_key(&addr) {
+        if t.owners.contains_key(&addr) || !t.stream_has_room() {
             return None;
         }
+        let cap = self.cap_now(&t);
         let tunnel = t
             .tunnels
             .values()
             .filter_map(|t| {
                 let c = t.counters.lock();
-                let n = c.live as usize + c.connecting as usize;
-                self.has_room(&c).then(|| (n, t.clone()))
+                let n = c.live as usize + c.connecting as usize + c.known as usize;
+                self.has_room(&c, cap).then(|| (n, t.clone()))
             })
             .min_by_key(|(n, t)| (*n, t.id))?
             .1;
@@ -156,6 +242,7 @@ impl TunnelPool {
             addr,
             tunnel,
             live: false,
+            known: false,
         })
     }
     /// How many tunnels have at least one live peer.
@@ -176,6 +263,7 @@ impl TunnelPool {
                     id: t.id,
                     live_peers: c.live,
                     connecting_peers: c.connecting,
+                    known_peers: c.known,
                     fetched_bytes: c.bytes,
                     age: t.created.elapsed(),
                     first_byte_after: c.first,
@@ -189,6 +277,8 @@ pub(crate) struct TunnelLease {
     addr: SocketAddr,
     pub tunnel: Arc<Tunnel>,
     live: bool,
+    /// The address is known to answer and holds a place until it does.
+    known: bool,
 }
 impl std::ops::Deref for TunnelLease {
     type Target = Tunnel;
@@ -197,20 +287,29 @@ impl std::ops::Deref for TunnelLease {
     }
 }
 impl TunnelLease {
-    /// The address answered. `false` when its tunnel already holds the
-    /// peers it may: the connection is one too many and is to be closed.
-    /// (Only where a tunnel tries more addresses than it may hold peers.)
+    /// The address answered. `false` when its tunnel, or the stream, already
+    /// holds the peers it may: the connection is one too many and is to be
+    /// closed.
     #[must_use]
     pub fn connected(&mut self) -> bool {
         if self.live {
             return true;
         }
         let full = {
+            let t = self.pool.table.lock();
+            let (live_total, _) = t.totals();
+            let cap = self.pool.cap_now(&t);
             let mut c = self.tunnel.counters.lock();
-            let full = self.pool.attempts.is_some()
-                && self.pool.cap.is_some_and(|cap| c.live as usize >= cap);
+            // A place held for this answer is its own: it does not count
+            // against it.
+            let full = cap.is_some_and(|cap| c.live as usize >= cap)
+                || t.stream.is_some_and(|cap| live_total >= cap);
             if !full {
-                c.connecting -= 1;
+                if self.known {
+                    c.known -= 1;
+                } else {
+                    c.connecting -= 1;
+                }
                 c.live += 1;
                 self.live = true;
             }
@@ -239,6 +338,8 @@ impl Drop for TunnelLease {
         let mut c = self.tunnel.counters.lock();
         if self.live {
             c.live -= 1;
+        } else if self.known {
+            c.known -= 1;
         } else {
             c.connecting -= 1;
         }
@@ -366,6 +467,67 @@ mod tests {
         assert_eq!(y.id, b);
         drop(x);
         assert!(t.assign(addr(1)).is_none());
+    }
+    #[test]
+    fn a_known_address_takes_a_free_place_and_no_more() {
+        let t = TunnelPool::new(Some(2), Some(5));
+        t.add(spec()).unwrap();
+        let mut live = t.assign(addr(1)).unwrap();
+        assert!(live.connected());
+        // One place is free: one address known to answer takes it.
+        let known = t.assign_known(addr(2));
+        assert!(known.is_some());
+        assert!(t.assign_known(addr(3)).is_none());
+        assert_eq!(t.stats()[0].known_peers, 1);
+    }
+    #[test]
+    fn the_stream_cap_turns_away_an_answer_when_full() {
+        let t = TunnelPool::new(Some(6), Some(32));
+        let a = t.add(spec()).unwrap();
+        let b = t.add(spec()).unwrap();
+        t.set_limits(None, Some(1));
+        let mut x = t.assign(addr(1)).unwrap();
+        let mut y = t.assign(addr(2)).unwrap();
+        assert_eq!((x.id, y.id), (a, b));
+        assert!(x.connected());
+        // The stream holds the one peer it may: the second answer is one too many.
+        assert!(!y.connected());
+        assert!(t.assign(addr(3)).is_none());
+        assert!(t.full());
+        assert_eq!(t.live_total(), 1);
+    }
+    #[test]
+    fn a_smaller_share_limits_new_peers_only() {
+        let t = TunnelPool::new(Some(6), Some(32));
+        let a = t.add(spec()).unwrap();
+        let mut on_a: Vec<_> = (1..=3).map(|n| t.assign(addr(n)).unwrap()).collect();
+        assert!(on_a.iter_mut().all(|l| l.connected()));
+        let b = t.add(spec()).unwrap();
+        t.set_limits(Some(1), None);
+        // The three on a stay; a takes no one new.
+        let held = |id| t.stats().iter().find(|s| s.id == id).unwrap().live_peers;
+        assert_eq!(held(a), 3);
+        let mut next = t.assign(addr(4)).unwrap();
+        assert_eq!(next.id, b);
+        assert!(next.connected());
+        assert!(t.assign(addr(5)).is_none());
+        assert_eq!(t.owner(addr(4)), Some(b));
+        assert_eq!(t.owner(addr(1)), Some(a));
+        assert!(!t.full());
+    }
+    #[test]
+    fn known_leases_count_against_the_stream_cap() {
+        let t = TunnelPool::new(Some(6), Some(32));
+        t.add(spec()).unwrap();
+        t.set_limits(None, Some(2));
+        let mut live = t.assign(addr(1)).unwrap();
+        assert!(live.connected());
+        let mut known = t.assign_known(addr(2)).unwrap();
+        assert!(t.assign_known(addr(3)).is_none());
+        // Nor does an untried address get the place the known one holds.
+        assert!(t.assign(addr(4)).is_none());
+        assert!(known.connected());
+        assert!(t.full());
     }
     #[test]
     fn tunnel_ids_are_not_reused() {
