@@ -889,6 +889,31 @@ impl PerTunnelTransport {
             .collect();
         transport
     }
+    /// Eight tunnels and sixteen addresses, two to a tunnel. The first
+    /// `silent` tunnels connect their peers, which then deliver next to
+    /// nothing (a byte a second: never a whole block); the others carry
+    /// 1 MiB/s a connection.
+    pub fn two_a_tunnel(seeder: SocketAddr, silent: usize) -> Arc<Self> {
+        Arc::new(Self {
+            first: (0..8)
+                .map(|i| {
+                    if i < silent {
+                        LoopbackTransport::throttled(seeder, 1)
+                    } else {
+                        LoopbackTransport::throttled(seeder, 1 << 20)
+                    }
+                })
+                .collect(),
+            healthy: LoopbackTransport::new(seeder),
+            advertised: LoopbackTransport::naming(
+                (0..16)
+                    .map(|i| SocketAddr::from((Ipv4Addr::LOCALHOST, 50000 + i)))
+                    .collect(),
+            ),
+            actual: seeder,
+            created: AtomicUsize::new(0),
+        })
+    }
     fn redirected(&self, path: &LoopbackTransport) -> Arc<dyn PeerConnector> {
         Arc::new(RedirectedConnector {
             inner: path.connector(),
@@ -905,7 +930,7 @@ impl PeerConnector for RedirectedConnector {
         &self,
         addr: SocketAddr,
     ) -> futures::future::BoxFuture<'static, io::Result<BoxPeerStream>> {
-        if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || !(50000..50008).contains(&addr.port()) {
+        if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || !(50000..50016).contains(&addr.port()) {
             return async {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,

@@ -23,6 +23,19 @@ pub struct Sample {
     pub id: u32,
     pub age_s: f32,
     pub bytes_10s: u64,
+    /// Live peers on the tunnel.
+    pub live_peers: u32,
+}
+/// What the stream's limit of live peers leaves the pool to do. Both are
+/// false until the limit applies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerRoom {
+    /// The stream holds all the live peers it may: a tunnel without a peer
+    /// can get none.
+    pub full: bool,
+    /// The tunnels already have a place for every peer the stream may hold:
+    /// more tunnels would add none.
+    pub placed: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -117,7 +130,7 @@ impl Pool {
         bitrate_bps: u64,
         ready: bool,
         spare_work: bool,
-        peers_full: bool,
+        peers: PeerRoom,
     ) -> Vec<Action> {
         let Some(start) = self.start else {
             self.start = Some(now);
@@ -203,13 +216,18 @@ impl Pool {
         // is to the fastest peers: a tunnel that got nothing was not asked.
         // Tunnels fetching for the cache are all being offered work too.
         let wanting = spare_work || buffered_s < read_ahead_target_s * 0.9;
+        // A tunnel without a peer, in a stream that holds all the peers it
+        // may, can get none: its silence says nothing about its circuit. It
+        // is not weak, it is not what the others are measured against, and
+        // as a replacement it has not failed.
+        let idle = |s: &Sample| peers.full && s.live_peers == 0;
         for s in tunnels {
             let r = self.rated.get_mut(&s.id).expect("rated above");
             if now.duration_since(r.last_window) < Duration::from_secs(10) {
                 continue;
             }
             r.last_window = now;
-            if !wanting {
+            if !wanting || idle(s) {
                 continue;
             }
             r.history.push_back(s.bytes_10s);
@@ -230,7 +248,7 @@ impl Pool {
             }
             let mut others: Vec<_> = tunnels
                 .iter()
-                .filter(|other| other.id != s.id)
+                .filter(|other| other.id != s.id && !idle(other))
                 .map(|other| other.bytes_10s)
                 .collect();
             others.sort_unstable();
@@ -295,10 +313,11 @@ impl Pool {
         let behind = player_buffer_s < read_ahead_target_s / 2.0
             || (player_buffer_s < read_ahead_target_s
                 && u128::from(arrival_bps) * 2 < u128::from(bitrate_bps) * 3);
-        // A stream that holds all the peers it may gains nothing from more
-        // tunnels: they could take no peer, the step would be judged
-        // useless, and growth would stop for the rest of the stream.
-        if behind && !self.growth_stopped && !peers_full {
+        // A stream gains nothing from more tunnels while it holds all the
+        // peers it may, or while its tunnels already have a place for every
+        // one of them: the new tunnels could take no peer, the step would be
+        // judged useless, and growth would stop for the rest of the stream.
+        if behind && !self.growth_stopped && !peers.full && !peers.placed {
             let since = self.behind_since.get_or_insert(now);
             if now.duration_since(*since) >= Duration::from_secs(15)
                 && self.growth.is_none()
@@ -337,6 +356,7 @@ mod tests {
                 id,
                 age_s: age,
                 bytes_10s: bytes,
+                live_peers: 1,
             })
             .collect()
     }
@@ -359,7 +379,7 @@ mod tests {
             1_000_000,
             ready,
             false,
-            false,
+            PeerRoom::default(),
         )
     }
     #[test]
@@ -392,7 +412,7 @@ mod tests {
         for t in 1..40 {
             let at = b + Duration::from_secs(t);
             assert!(
-                p.tick(at, &s, 2., 40., 30., 1_000_000, 1_000_000, true, false, false)
+                p.tick(at, &s, 2., 40., 30., 1_000_000, 1_000_000, true, false, PeerRoom::default())
                     .is_empty()
             );
         }
@@ -463,6 +483,7 @@ mod tests {
                 id,
                 age_s: 20.,
                 bytes_10s: 4u64.pow(id),
+                live_peers: 1,
             })
             .collect();
         for t in [10, 20] {
@@ -525,7 +546,7 @@ mod tests {
         // The read-ahead is full, but the tunnels are fetching for the cache.
         for t in 1..200 {
             let at = b + Duration::from_secs(t);
-            let actions = p.tick(at, &s, 30., 30., 30., 2_000_000, 1_000_000, true, true, false);
+            let actions = p.tick(at, &s, 30., 30., 30., 2_000_000, 1_000_000, true, true, PeerRoom::default());
             assert!(actions.is_empty(), "{actions:?} at {t}");
         }
         // Without it they would have been closed after a minute.
@@ -540,7 +561,7 @@ mod tests {
                 1_000_000,
                 true,
                 false,
-                false
+                PeerRoom::default()
             ),
             vec![Action::Eject(vec![0, 1, 2, 3])]
         );
@@ -564,7 +585,10 @@ mod tests {
                 1_000_000,
                 true,
                 false,
-                peers_full,
+                PeerRoom {
+                    full: peers_full,
+                    placed: false,
+                },
             )
         };
         let mut full = Pool::new(cfg(4, 16));
@@ -659,12 +683,14 @@ mod tests {
                     id,
                     age_s: t as f32,
                     bytes_10s: 1000,
+                    live_peers: 1,
                 })
                 .collect();
             current.push(Sample {
                 id: weak_id,
                 age_s: (t - born) as f32,
                 bytes_10s: 100,
+                live_peers: 1,
             });
             for action in tick(&mut p, b, t, &current, 15., 2_000_000, true) {
                 if let Action::Eject(ids) = action {
@@ -676,5 +702,174 @@ mod tests {
             }
         }
         assert_eq!(p.ejected(), 4, "useless replacements must stop");
+    }
+
+    /// A pool driven a second at a time, its actions applied as the engine
+    /// applies them.
+    struct Sim {
+        pool: Pool,
+        base: Instant,
+        t: u64,
+        tunnels: Vec<Sample>,
+        next: u32,
+    }
+    impl Sim {
+        fn new(start: u32) -> Sim {
+            let base = Instant::now();
+            let mut pool = Pool::new(cfg(start, start));
+            assert_eq!(
+                tick(&mut pool, base, 0, &[], 0., 0, false),
+                vec![Action::Open(start)]
+            );
+            Sim {
+                pool,
+                base,
+                t: 0,
+                tunnels: samples(start, 0., 100),
+                next: start,
+            }
+        }
+        /// One second. A tunnel opened now delivers `new_bytes` in its ten
+        /// seconds, and holds a peer if that is more than nothing.
+        fn step(
+            &mut self,
+            buffered: f32,
+            arrival: u64,
+            peers: PeerRoom,
+            new_bytes: u64,
+        ) -> Vec<Action> {
+            self.t += 1;
+            for s in &mut self.tunnels {
+                s.age_s += 1.0;
+            }
+            let actions = self.pool.tick(
+                self.base + Duration::from_secs(self.t),
+                &self.tunnels,
+                buffered,
+                buffered,
+                30.,
+                arrival,
+                1_000_000,
+                true,
+                false,
+                peers,
+            );
+            for a in &actions {
+                match a {
+                    Action::Open(n) => {
+                        for _ in 0..*n {
+                            self.tunnels.push(Sample {
+                                id: self.next,
+                                age_s: 0.,
+                                bytes_10s: new_bytes,
+                                live_peers: u32::from(new_bytes > 0),
+                            });
+                            self.next += 1;
+                        }
+                    }
+                    Action::Eject(ids) => self.tunnels.retain(|s| !ids.contains(&s.id)),
+                    _ => {}
+                }
+            }
+            actions
+        }
+    }
+
+    #[test]
+    fn a_stream_one_peer_short_does_not_grow_into_nothing() {
+        // A film that four tunnels cannot feed. The pool shrinks to four
+        // after a minute of full read-ahead and grows back while the player
+        // is behind: eight tunnels, then sixteen, which at two peers each
+        // have a place for all 32. One of the 32 is still being dialled, so
+        // the stream is not full; but sixteen more tunnels would add no
+        // place. Opening them would be judged useless fifteen seconds later
+        // and stop growth for the rest of the stream.
+        let all_placed = PeerRoom {
+            full: false,
+            placed: true,
+        };
+        let full = PeerRoom {
+            full: true,
+            placed: true,
+        };
+        let mut sim = Sim::new(32);
+        while sim.tunnels.len() > 4 {
+            sim.step(30., 4_000_000, full, 100);
+            assert!(sim.t < 100);
+        }
+        // Behind: each doubling doubles what arrives, up to sixteen tunnels.
+        for _ in 0..120 {
+            let (arrival, peers) = match sim.tunnels.len() {
+                4 => (1_000_000, PeerRoom::default()),
+                8 => (2_000_000, PeerRoom::default()),
+                _ => (4_000_000, all_placed),
+            };
+            let actions = sim.step(5., arrival, peers, 100);
+            assert!(
+                sim.tunnels.len() <= 16,
+                "grew past sixteen tunnels at {} s: {actions:?}",
+                sim.t
+            );
+        }
+        assert_eq!(sim.tunnels.len(), 16);
+        // The read-ahead fills and stays full for a minute: four again.
+        while sim.tunnels.len() > 4 {
+            sim.step(30., 4_000_000, full, 100);
+            assert!(sim.t < 400);
+        }
+        // Behind again, with room for 24 more peers: it must still grow.
+        let mut grew = false;
+        for _ in 0..60 {
+            let actions = sim.step(5., 1_000_000, PeerRoom::default(), 100);
+            grew |= actions.iter().any(|a| matches!(a, Action::Open(_)));
+        }
+        assert!(grew, "growth had been stopped for good");
+    }
+
+    #[test]
+    fn peerless_tunnels_of_a_full_stream_are_not_rated() {
+        // 32 peers on twenty tunnels, as they came before the stream was
+        // ready, and twelve tunnels that hold none and can take none: the
+        // stream is full. Their silence says nothing about their circuits.
+        // Replaced as weak, their replacements would do no better, and after
+        // four of those the pool stops replacing weak tunnels altogether.
+        let full = PeerRoom {
+            full: true,
+            placed: true,
+        };
+        let mut sim = Sim::new(32);
+        sim.step(15., 2_000_000, full, 0);
+        for s in &mut sim.tunnels {
+            if s.id < 12 {
+                (s.bytes_10s, s.live_peers) = (0, 0);
+            } else {
+                s.bytes_10s = 1000;
+            }
+        }
+        for _ in 0..200 {
+            sim.step(15., 2_000_000, full, 0);
+        }
+        assert_eq!(
+            sim.pool.ejected(),
+            0,
+            "tunnels that could take no peer were replaced"
+        );
+        // A tunnel with a peer turns weak, a hundredth of the others: it is
+        // still replaced.
+        let weak = 12;
+        sim.tunnels
+            .iter_mut()
+            .find(|s| s.id == weak)
+            .unwrap()
+            .bytes_10s = 10;
+        let mut replaced = false;
+        for _ in 0..120 {
+            for a in sim.step(15., 2_000_000, full, 0) {
+                if let Action::Eject(ids) = a {
+                    replaced |= ids.contains(&weak);
+                }
+            }
+        }
+        assert!(replaced, "a weak tunnel with a peer was not replaced");
     }
 }

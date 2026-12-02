@@ -111,6 +111,18 @@ const STREAM_PEERS: usize = 32;
 fn peer_share(limit: usize, circuits: usize) -> usize {
     limit.div_ceil(circuits.max(1)).clamp(1, 2)
 }
+
+/// What a ready stream's limit of peers leaves the pool to do: whether the
+/// stream is `full`, and whether its `circuits` already have a place for
+/// every peer it may hold. At two peers a tunnel, sixteen tunnels have a
+/// place for all 32; more would add none, whether or not every place is
+/// taken at this moment.
+fn peer_room(limit: usize, circuits: usize, full: bool) -> crate::pool::PeerRoom {
+    crate::pool::PeerRoom {
+        full,
+        placed: circuits * peer_share(limit, circuits) >= limit,
+    }
+}
 /// The most addresses a tunnel tries at a time. Most addresses a tracker
 /// names never answer (through Tor only those that accept connections can
 /// be reached at all), and an address that does not answer keeps its place
@@ -1121,7 +1133,7 @@ impl StreamTask {
             chosen.bitrate_bps,
             false,
             false,
-            false,
+            crate::pool::PeerRoom::default(),
         );
         // The number of tunnels the peer limits were last set for; `None`
         // until the stream is ready, when they are first set.
@@ -1183,6 +1195,7 @@ impl StreamTask {
                         id: t.id.0,
                         age_s: age.as_secs_f32(),
                         bytes_10s: bytes,
+                        live_peers: t.live_peers,
                     }
                 })
                 .collect();
@@ -1250,7 +1263,14 @@ impl StreamTask {
                 rate,
                 ready,
                 spare_work,
-                limits_for.is_some() && chosen.handle.peers_full(),
+                match limits_for {
+                    Some(_) => peer_room(
+                        self.stream.stream_peers,
+                        samples.len(),
+                        chosen.handle.peers_full(),
+                    ),
+                    None => crate::pool::PeerRoom::default(),
+                },
             );
             for action in actions {
                 match action {
@@ -1300,10 +1320,14 @@ impl StreamTask {
                         .handle
                         .set_peer_limits(Some(peer_share(limit, circuits)), Some(limit));
                     if limits_for.is_none() {
+                        // Counted on the tunnels: a peer whose tunnel the
+                        // pool has just removed is on its way out.
                         let live = chosen
                             .handle
-                            .live()
-                            .map_or(0, |live| live.stats_snapshot().peer_stats.live);
+                            .tunnel_stats()
+                            .iter()
+                            .map(|t| t.live_peers)
+                            .sum();
                         self.stream.peers_at_ready.store(live, Ordering::Relaxed);
                         chosen.handle.trim_peers();
                     }
@@ -1897,6 +1921,19 @@ mod tests {
         // A limit below the number of circuits: one each.
         assert_eq!(peer_share(1, 2), 1);
         assert_eq!(STREAM_PEERS, 32);
+    }
+
+    #[test]
+    fn the_pool_stops_growing_where_every_peer_has_a_place() {
+        // Sixteen tunnels of two: a place for all 32, with 31 live or 32.
+        assert!(peer_room(32, 16, false).placed);
+        assert!(peer_room(32, 20, false).placed);
+        assert!(peer_room(32, 32, false).placed);
+        // Eight tunnels have sixteen places, four have eight: room to grow.
+        assert!(!peer_room(32, 8, false).placed);
+        assert!(!peer_room(32, 4, false).placed);
+        assert!(!peer_room(32, 4, false).full);
+        assert!(peer_room(32, 4, true).full);
     }
 
     #[test]
