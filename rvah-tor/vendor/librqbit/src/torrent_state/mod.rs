@@ -316,6 +316,10 @@ impl ManagedTorrent {
     pub fn trim_peers(&self) -> usize {
         self.live().map_or(0, |live| live.trim_peers())
     }
+    /// The stream has a limit of live peers and holds that many.
+    pub fn peers_full(&self) -> bool {
+        self.shared.tunnels.full()
+    }
 
     pub fn id(&self) -> TorrentId {
         self.shared.id

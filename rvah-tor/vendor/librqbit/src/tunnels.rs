@@ -132,10 +132,6 @@ impl TunnelPool {
     pub fn owner(&self, addr: SocketAddr) -> Option<TunnelId> {
         self.table.lock().owners.get(&addr).copied()
     }
-    /// Live peers over all the tunnels.
-    pub fn live_total(&self) -> usize {
-        self.table.lock().totals().0
-    }
     /// The stream has a cap and holds all the live peers it allows.
     pub fn full(&self) -> bool {
         let t = self.table.lock();
@@ -500,7 +496,7 @@ mod tests {
         assert!(!y.connected());
         assert!(t.assign(addr(3)).is_none());
         assert!(t.full());
-        assert_eq!(t.live_total(), 1);
+        assert_eq!(t.stats().iter().map(|s| s.live_peers).sum::<u32>(), 1);
     }
     #[test]
     fn a_smaller_share_limits_new_peers_only() {
