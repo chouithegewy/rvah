@@ -65,5 +65,14 @@ class BufferPlanTest {
         val plan = bufferPlan(512 * mib, 2 * gib, lowRamDevice = false)
         assertEquals("Buffered 42 s ahead · budget 256 MiB", bufferLine(42_400, plan.targetBytes))
         assertEquals("Buffered 3 s ahead · budget 64 MiB", bufferLine(3_900, plan.companionBytes))
+        // Stalls are named once there was one.
+        assertEquals(
+            "Buffered 3 s ahead · budget 64 MiB · 2 stalls, 5.0 s",
+            bufferLine(3_900, plan.companionBytes, stalls = 2, stalledMs = 5_000),
+        )
+        assertEquals(
+            "Buffered 0 s ahead · budget 64 MiB · 1 stall, 0.0 s",
+            bufferLine(0, plan.companionBytes, stalls = 1, stalledMs = 0),
+        )
     }
 }

@@ -21,6 +21,7 @@ import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
+import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.rvah_android.AndroidCore
+import uniffi.rvah_android.CompanionAnswer
 import uniffi.rvah_android.NativePlaybackEvent
 import uniffi.rvah_android.ScrobbleChange
 import uniffi.rvah_android.ScrobbleTarget
@@ -43,6 +45,9 @@ data class PlayerUi(
     val failure: String? = null,
     /** Media buffered ahead of the playhead; only tracked in debug builds. */
     val bufferedAheadMs: Long = 0,
+    /** How often this video stopped to buffer after it had started, and for how long in all; see [StallWatch]. */
+    val stalls: Int = 0,
+    val stalledMs: Long = 0,
     /** The file's audio tracks this device can play. */
     val audio: List<TrackOption> = emptyList(),
     /** The file's subtitle tracks this device can show, with any added from online. */
@@ -74,6 +79,9 @@ sealed interface OnlineFind {
 
 /** One track of the playing file, as the Audio or Subtitles menu offers it. */
 data class TrackOption(val name: String, val selected: Boolean, val group: TrackGroup, val index: Int)
+
+/** The most `files/playback.log` grows to; it is cut to its newer half then. */
+private const val PLAY_LOG_BYTES = 256 * 1024
 
 /**
  * Activity-scoped Media3 player. Rust prepares and validates the source;
@@ -116,6 +124,52 @@ class RvahPlayerOwner(
 
     /** The read-ahead budget of what plays, in bytes. */
     val bufferBytes: Int get() = bufferPlan.bytesFor(active?.url)
+
+    private val activities = context.getSystemService(ActivityManager::class.java)
+    private var stalls = StallWatch()
+
+    /** Debug builds keep what [note] says here too: the log's buffer does not last a film. */
+    private val playLog = File(context.filesDir, "playback.log")
+
+    /** Debug builds: a line about what plays, for the log and for `files/playback.log`. Never the title. */
+    private fun note(line: String) {
+        if (!BuildConfig.DEBUG) return
+        Log.i("rvah", "play: $line")
+        val stamped = "${java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.ROOT).format(java.util.Date())} $line\n"
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                if (playLog.length() > PLAY_LOG_BYTES) playLog.writeText(playLog.readText().takeLast(PLAY_LOG_BYTES / 2))
+                playLog.appendText(stamped)
+            }
+        }
+    }
+
+    /**
+     * Stall number [n] has begun: say what the device and the companion
+     * looked like, which tells whether Tor, the device's memory or the way
+     * between the two apps held the video up (see [stallCause]).
+     */
+    private fun noteStall(n: Int) {
+        ui = ui.copy(stalls = n)
+        if (!BuildConfig.DEBUG) return
+        val memory = ActivityManager.MemoryInfo().also { activities.getMemoryInfo(it) }
+        val runtime = Runtime.getRuntime()
+        val heapUsed = runtime.totalMemory() - runtime.freeMemory()
+        val position = player.currentPosition
+        val stream = active?.companionStream
+        val channel = companion
+        scope.launch {
+            val read: CompanionRead? = if (stream == null || channel == null) {
+                null
+            } else {
+                withContext(Dispatchers.IO) {
+                    val answer = runCatching { channel.call("status", stream) }.getOrNull()
+                    (answer as? CompanionAnswer.Json)?.let { CompanionRead.parse(it.json) }
+                }
+            }
+            note(stallBegan(n, StallSnapshot(position, heapUsed, runtime.maxMemory(), memory.availMem, memory.lowMemory, read)))
+        }
+    }
     private var progressJob: Job? = null
     /** What scrobbling add-ons hear about, for a title they can name; else null. */
     private var scrobbleTarget: ScrobbleTarget? = null
@@ -169,6 +223,8 @@ class RvahPlayerOwner(
         finder = online
         checkedForEnglish = false
         pendingOnline = null
+        stalls = StallWatch()
+        note("playing ${if (spec.companionStream != null) "a companion stream" else "a ${spec.protocol} stream"}, budget ${formatBytes(bufferPlan.bytesFor(spec.url).toLong())}")
         ui = PlayerUi(status = "Buffering…", online = if (online != null) OnlineFind.NotYet else OnlineFind.Unavailable)
         requestHeaders.set(spec.headers)
         // Each video starts from the language defaults, whatever was picked for the last.
@@ -242,6 +298,8 @@ class RvahPlayerOwner(
         val withFile = spec.copy(subtitles = spec.subtitles.filterNot { it.url == previous } + file)
         active = withFile
         pendingOnline = file
+        // Preparing again buffers again, which is no stall.
+        stalls.seeked()
         ui = ui.copy(onlineInUse = file.url, subtitleCues = emptyList())
         val resumeAt = player.currentPosition
         val keepPlaying = player.playWhenReady
@@ -288,8 +346,14 @@ class RvahPlayerOwner(
             Player.STATE_BUFFERING -> {
                 ui = ui.copy(status = "Buffering…")
                 report(NativePlaybackEvent.Buffering)
+                // A video that waits while paused keeps nobody waiting.
+                if (player.playWhenReady && stalls.buffering(SystemClock.elapsedRealtime())) noteStall(stalls.count)
             }
             Player.STATE_READY -> {
+                stalls.ready(SystemClock.elapsedRealtime())?.let { lasted ->
+                    ui = ui.copy(stalls = stalls.count, stalledMs = stalls.totalMs)
+                    note(stallEnded(stalls.count, lasted, stalls.count, stalls.totalMs))
+                }
                 ui = ui.copy(ready = true, status = if (player.isPlaying) "" else "Paused")
                 if (player.isPlaying) reportPlaying() else reportPaused()
             }
@@ -299,6 +363,10 @@ class RvahPlayerOwner(
                 report(NativePlaybackEvent.Ended(player.currentPosition.toULong(), durationMs()))
             }
         }
+    }
+
+    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+        if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) stalls.seeked()
     }
 
     override fun onRenderedFirstFrame() {

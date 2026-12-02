@@ -1079,7 +1079,7 @@ private fun PlayerScreen(
                 else -> starting ?: ui.status
             }
             if (status.isNotEmpty()) Text(status, color = if (failure != null) ErrorText else Secondary)
-            if (BuildConfig.DEBUG && started) Text(bufferLine(ui.bufferedAheadMs, owner.bufferBytes), color = Secondary)
+            if (BuildConfig.DEBUG && started) Text(bufferLine(ui.bufferedAheadMs, owner.bufferBytes, ui.stalls, ui.stalledMs), color = Secondary)
             Spacer(Modifier.height(12.dp))
             menu?.let { open ->
                 TrackMenuList(open, trackMenuRows(open, ui, owner, open = { menu = it }, close = closeMenu))

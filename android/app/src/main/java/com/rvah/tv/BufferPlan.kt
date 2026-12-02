@@ -59,6 +59,10 @@ fun bufferPlan(maxHeapBytes: Long, totalRamBytes: Long, lowRamDevice: Boolean): 
 fun BufferPlan.bytesFor(url: String?): Int =
     if (url != null && isCompanionStream(url)) companionBytes else targetBytes
 
-/** Debug builds show this on the player screen. */
-fun bufferLine(bufferedAheadMs: Long, budgetBytes: Int): String =
-    "Buffered ${bufferedAheadMs / 1000} s ahead · budget ${formatBytes(budgetBytes.toLong())}"
+/** Debug builds show this on the player screen: the buffer, and the video's stalls once there was one (see [StallWatch]). */
+fun bufferLine(bufferedAheadMs: Long, budgetBytes: Int, stalls: Int = 0, stalledMs: Long = 0): String {
+    val buffer = "Buffered ${bufferedAheadMs / 1000} s ahead · budget ${formatBytes(budgetBytes.toLong())}"
+    if (stalls == 0) return buffer
+    val seconds = String.format(java.util.Locale.ROOT, "%.1f", stalledMs / 1000.0)
+    return "$buffer · $stalls ${if (stalls == 1) "stall" else "stalls"}, $seconds s"
+}
