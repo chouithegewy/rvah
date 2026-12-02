@@ -132,3 +132,7 @@ pub use tunnels::{TunnelId, TunnelSpec, TunnelStats};
 pub mod urgent;
 
 pub use urgent::{Urgency, UrgentConfig, UrgentStats};
+
+mod peer_policy;
+
+pub use peer_policy::PeerPolicyStats;

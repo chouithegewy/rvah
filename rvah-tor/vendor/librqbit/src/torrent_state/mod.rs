@@ -198,6 +198,8 @@ pub struct ManagedTorrentShared {
     pub(crate) tunnels: crate::tunnels::TunnelPool,
     pub(crate) requests: parking_lot::RwLock<()>,
     pub(crate) urgent: parking_lot::Mutex<crate::urgent::Urgent>,
+    /// What was done about peers, for the stream's status.
+    pub(crate) peer_policy: crate::peer_policy::PeerPolicyCounters,
     pub(crate) disk_writes: parking_lot::Mutex<HashSet<ValidPieceIndex>>,
     pub(crate) storage_factory: BoxStorageFactory,
     pub(crate) session: Weak<Session>,
@@ -269,6 +271,11 @@ impl ManagedTorrent {
         self.set_urgent(cfg)
     }
     pub fn urgent_stats(&self) -> crate::UrgentStats { self.shared.urgent.lock().stats() }
+    /// Answers turned away and dialled again, peers let go, failed checks,
+    /// strikes, bans and circuits replaced, so far.
+    pub fn peer_policy_stats(&self) -> crate::PeerPolicyStats {
+        self.shared.peer_policy.snapshot()
+    }
     /// How short the scheduler was last told the stream is.
     pub fn urgency(&self) -> crate::Urgency {
         self.shared.urgent.lock().urgency()

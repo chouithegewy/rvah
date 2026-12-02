@@ -1381,6 +1381,7 @@ impl Session {
                 tunnels: tunnels.clone(),
                 disk_writes: Default::default(),
                 urgent: Default::default(),
+                peer_policy: Default::default(),
                 requests: Default::default(),
                 session: Arc::downgrade(self),
                 magnet_name: name,
