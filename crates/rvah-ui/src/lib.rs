@@ -7,6 +7,8 @@
 //!   logic, no egui types.
 //! - [`views`]: thin egui rendering of `UiState`, emitting `UiIntent`s.
 
+#[cfg(unix)]
+pub mod companion;
 pub mod service;
 pub mod state;
 pub mod views;
