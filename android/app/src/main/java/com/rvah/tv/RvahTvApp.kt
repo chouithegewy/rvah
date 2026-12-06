@@ -4,6 +4,7 @@ import android.util.Log
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
@@ -263,6 +264,7 @@ private fun AppNavigation(
     // companion app: only then is there anything of theirs to show.
     val context = LocalContext.current
     val settings = remember { AppSettings(PreferenceFlags(context)) }
+    owner.streamDetails = { settings.streamDetails }
     var companionWanted by remember { mutableStateOf(false) }
     var addonsListed by remember { mutableStateOf(false) }
     // Loaded pages live here rather than in their screens, so Back from the
@@ -900,7 +902,10 @@ private fun PlayerScreen(
                             request,
                             { if (it != resolving) log("waiting \"$it\""); resolving = it },
                             { job.isActive },
-                            tryBegan,
+                            {
+                                owner.tryBeganAtMs = SystemClock.elapsedRealtime()
+                                tryBegan()
+                            },
                         )
                     }.getOrThrow()
 
@@ -1065,6 +1070,19 @@ private fun PlayerScreen(
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
+            }
+        }
+        // What a companion stream is doing, when the person has it shown: on
+        // whatever the controls do, and under them.
+        if (ui.debug.isNotEmpty()) Column(
+            Modifier
+                .align(Alignment.TopStart)
+                .padding(24.dp)
+                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        ) {
+            ui.debug.forEach { line ->
+                Text(line, color = Secondary, fontSize = 12.sp, lineHeight = 15.sp, fontFamily = FontFamily.Monospace)
             }
         }
         if (controls) Column(

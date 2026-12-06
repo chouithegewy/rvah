@@ -448,6 +448,16 @@ private fun SettingsTab(
                     )
                 }
             }
+            Button(onClick = { own.chooseStreamDetails(!own.streamDetails) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Show stream details while playing: ${if (own.streamDetails) "On" else "Off"}")
+                    Text(
+                        "Over a video the RVAH Tor app streams: how its start goes, what it holds, the rate coming in, " +
+                            "the cache, and every circuit.",
+                        fontSize = 14.sp,
+                    )
+                }
+            }
         }
         Text("Add-ons", fontSize = 15.sp, color = Secondary)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {

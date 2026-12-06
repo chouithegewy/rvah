@@ -38,7 +38,21 @@ internal class AppSettings(private val flags: Flags) {
         prepareAhead = on
     }
 
+    /**
+     * Show what a stream of the companion app's is doing, over the player:
+     * its start, what it holds, the rate coming in, the cache and every
+     * circuit. On until the person switches it off.
+     */
+    var streamDetails by mutableStateOf(flags.get(STREAM_DETAILS, true))
+        private set
+
+    fun chooseStreamDetails(on: Boolean) {
+        flags.set(STREAM_DETAILS, on)
+        streamDetails = on
+    }
+
     private companion object {
         const val PREPARE_AHEAD = "prepare_ahead"
+        const val STREAM_DETAILS = "stream_details"
     }
 }

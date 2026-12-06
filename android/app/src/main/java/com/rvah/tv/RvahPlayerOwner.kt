@@ -24,6 +24,7 @@ import androidx.media3.session.MediaSession
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -50,6 +51,8 @@ data class PlayerUi(
     /** How often this video stopped to buffer after it had started, and for how long in all; see [StallWatch]. */
     val stalls: Int = 0,
     val stalledMs: Long = 0,
+    /** What a companion stream is doing, line by line (see [DebugPanel]); empty when it is not shown. */
+    val debug: List<String> = emptyList(),
     /** The file's audio tracks this device can play. */
     val audio: List<TrackOption> = emptyList(),
     /** The file's subtitle tracks this device can show, with any added from online. */
@@ -87,6 +90,9 @@ private const val PLAY_LOG_BYTES = 256 * 1024
 
 /** How long a stall's note waits for the companion to say how the stream stands. */
 private const val COMPANION_ANSWER_MS = 2_000L
+
+/** How often a companion stream's details are read while they are shown. */
+private const val STREAM_DETAILS_EVERY_MS = 1_000L
 
 /**
  * Activity-scoped Media3 player. Rust prepares and validates the source;
@@ -200,6 +206,53 @@ class RvahPlayerOwner(
     /** The way to the companion app, which is told to stop a stream when playback leaves it. */
     @Volatile var companion: CompanionChannel? = null
 
+    /** Whether a companion stream's details are shown over the player: the person's setting. */
+    @Volatile var streamDetails: () -> Boolean = { false }
+
+    /** When the try that led to what plays began, on the clock of [SystemClock.elapsedRealtime]. */
+    @Volatile var tryBeganAtMs = 0L
+    private var handedOverAtMs: Long? = null
+    private var firstPictureAtMs: Long? = null
+    private var detailsJob: Job? = null
+
+    /**
+     * While [spec] is a companion stream and the details are switched on,
+     * read its status once a second and turn it into the lines the player
+     * screen shows. The companion is asked off the main thread and given two
+     * seconds; one that hangs is not asked again until it has answered, so
+     * that hung calls do not pile up, and the lines say that no answer came.
+     */
+    private fun watchStream(spec: PlaybackSpec) {
+        detailsJob?.cancel()
+        detailsJob = null
+        val stream = spec.companionStream ?: return
+        val channel = companion ?: return
+        val panel = DebugPanel()
+        detailsJob = scope.launch {
+            var pending: Deferred<StreamReading?>? = null
+            while (isActive) {
+                if (streamDetails()) {
+                    val ask = pending?.takeIf { it.isActive } ?: async(Dispatchers.IO) {
+                        val answer = runCatching { channel.call("status", stream) }.getOrNull()
+                        (answer as? CompanionAnswer.Json)?.let { StreamReading.parse(it.json, SystemClock.elapsedRealtime()) }
+                    }
+                    pending = ask
+                    val reading = withTimeoutOrNull(COMPANION_ANSWER_MS) { ask.await() }
+                    val clock = StartClock(
+                        tryBeganMs = tryBeganAtMs.takeIf { it > 0 } ?: requestedAtMs,
+                        handedOverMs = handedOverAtMs,
+                        firstPictureMs = firstPictureAtMs,
+                    )
+                    val numbers = PlayerNumbers(player.totalBufferedDuration, bufferBytes, ui.stalls)
+                    ui = ui.copy(debug = panel.lines(reading, SystemClock.elapsedRealtime(), clock, numbers))
+                } else if (ui.debug.isNotEmpty()) {
+                    ui = ui.copy(debug = emptyList())
+                }
+                delay(STREAM_DETAILS_EVERY_MS)
+            }
+        }
+    }
+
     /** The companion's stream this player holds, if it plays one. Readable from any thread. */
     val companionStream: String? get() = active?.companionStream
 
@@ -235,6 +288,9 @@ class RvahPlayerOwner(
         firstPictureSaid = requestedAtMs == null
         leaveCompanionStream(active, spec)
         active = spec
+        handedOverAtMs = SystemClock.elapsedRealtime()
+        firstPictureAtMs = null
+        watchStream(spec)
         scrobbleTarget = scrobble
         scrobbles = ScrobbleState()
         finder = online
@@ -344,6 +400,8 @@ class RvahPlayerOwner(
 
     fun stop() {
         progressJob?.cancel()
+        detailsJob?.cancel()
+        detailsJob = null
         scrobble(scrobbles.stopped())
         scrobbleTarget = null
         val session = active
@@ -392,6 +450,7 @@ class RvahPlayerOwner(
     }
 
     override fun onRenderedFirstFrame() {
+        if (firstPictureAtMs == null) firstPictureAtMs = SystemClock.elapsedRealtime()
         if (!BuildConfig.DEBUG || firstPictureSaid) return
         firstPictureSaid = true
         Log.i("rvah", "play: first picture after ${SystemClock.elapsedRealtime() - requestedAtMs} ms")
@@ -522,6 +581,7 @@ class RvahPlayerOwner(
 
     fun release() {
         progressJob?.cancel()
+        detailsJob?.cancel()
         leaveCompanionStream(active, null)
         active = null
         mediaSession.release()
