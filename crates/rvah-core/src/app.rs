@@ -928,6 +928,13 @@ impl<B: PlayerBackend> AppCore<B> {
         Ok(())
     }
 
+    /// Whether the installed add-on `addon_id` declared the companion
+    /// permission: releases played through it may be companion streams.
+    pub fn addon_declares_companion(&self, addon_id: &str) -> bool {
+        self.installed_manifest(addon_id)
+            .is_ok_and(|manifest| manifest.permissions.companion)
+    }
+
     fn installed_manifest(&self, addon_id: &str) -> Result<Manifest, CoreError> {
         let rec = self
             .db

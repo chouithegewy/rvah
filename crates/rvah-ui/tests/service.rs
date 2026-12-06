@@ -409,11 +409,16 @@ mod companion_flow {
     impl Companion for FakeCompanion {
         fn call(&self, method: &str, arg: &str) -> Result<String, CompanionError> {
             let looks = self.asked("status");
+            let warmed = self.asked("warm");
             self.calls
                 .lock()
                 .unwrap()
                 .push((method.to_string(), arg.to_string()));
             Ok(match method {
+                // Tor is still starting at the first two looks: the one the app takes
+                // when the list opens, and the first one of a choice.
+                "warm" if warmed < 2 => r#"{"ready":false,"progress":44,"blocked":null}"#.into(),
+                "warm" => r#"{"ready":true,"progress":100,"blocked":null}"#.into(),
                 "status" if looks == 0 => {
                     r#"{"state":"starting","stage":"peers","peers_found":2,"file_bytes":null}"#
                         .into()
@@ -574,8 +579,16 @@ mod companion_flow {
                 info_hash: "b".repeat(40),
             })
             .unwrap();
+        // A companion that was only just started has no Tor yet: that is
+        // waited for before any release is asked of it, or every release
+        // would fail for the companion's own reason.
         let line = f.until(|e| match e {
             CoreEvent::Preparing { line } => Some(line),
+            _ => None,
+        });
+        assert_eq!(line, "Starting Tor… 44 %");
+        let line = f.until(|e| match e {
+            CoreEvent::Preparing { line } if line.starts_with("Finding") => Some(line),
             _ => None,
         });
         assert_eq!(line, "Finding peers · 2 found");

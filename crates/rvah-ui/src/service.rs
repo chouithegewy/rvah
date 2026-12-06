@@ -887,6 +887,16 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
             note: None,
         });
         self.show_sources();
+        // The companion and its Tor start while the list is read, when the
+        // releases will be played through it.
+        if let (Some(companion), Some(session)) = (&self.companion, &self.sources) {
+            if self.core.addon_declares_companion(&session.debrid_id) {
+                let companion = Arc::clone(companion);
+                std::thread::spawn(move || {
+                    let _ = companion.call("warm", "");
+                });
+            }
+        }
         // The search runs on a thread of its own: it takes up to three
         // quarters of a minute, and the app stays usable meanwhile.
         let (found, requests) = (self.found.clone(), self.requests.clone());
@@ -986,13 +996,27 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
         // Whatever plays makes way, and with it its stream.
         self.leave_stream();
         let began = Instant::now();
-        let outcome = sources::first_playable(
-            &mut ReleaseTries {
-                service: self,
-                began,
-            },
-            &candidates,
-        );
+        // A companion that was only just started has no Tor yet: asked for a
+        // release now, it would turn every one down for its own reason.
+        let through_companion = self.companion.is_some()
+            && self
+                .sources
+                .as_ref()
+                .is_some_and(|s| self.core.addon_declares_companion(&s.debrid_id));
+        let ready = if through_companion {
+            self.await_tor()
+        } else {
+            Ok(())
+        };
+        let outcome = ready.and_then(|()| {
+            sources::first_playable(
+                &mut ReleaseTries {
+                    service: self,
+                    began,
+                },
+                &candidates,
+            )
+        });
         match outcome {
             Ok((_, prepared)) => self.start_prepared(prepared),
             Err(ended) => {
@@ -1080,6 +1104,30 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
             Err(_) => vec!["Stream   no answer from the companion".to_owned()],
         };
         self.send(CoreEvent::StreamDetails { lines });
+    }
+
+    /// Wait until the companion's Tor carries traffic, saying how far its
+    /// start has come.
+    fn await_tor(&mut self) -> Result<(), TryError> {
+        let began = Instant::now();
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(TryError::Ended("the player was left".into()));
+            }
+            let tor = self.ask_companion("warm", "")?;
+            if tor["ready"] == true {
+                return Ok(());
+            }
+            self.send(CoreEvent::Preparing {
+                line: format!("Starting Tor… {} %", tor["progress"].as_u64().unwrap_or(0)),
+            });
+            if began.elapsed() >= COMPANION_START_LIMIT {
+                return Err(TryError::Ended(
+                    "Tor did not connect within a minute".into(),
+                ));
+            }
+            std::thread::sleep(COMPANION_POLL);
+        }
     }
 
     /// Wait until the stream `id` can be opened (its status names the
