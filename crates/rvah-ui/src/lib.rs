@@ -13,6 +13,7 @@ pub mod service;
 pub mod sources;
 pub mod state;
 pub mod views;
+pub mod watched;
 
 pub use service::{
     CoreEvent, CoreHandle, CoreRequest, CoreService, PlayerCommand, ReleaseRow, RuntimeFactory,

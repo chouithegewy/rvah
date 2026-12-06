@@ -57,6 +57,30 @@ title to its sources. The owner wants the same on his Linux machines.
 - The companion's program is looked for beside the app's own, then in
   `RVAH_TOR_DESKTOP`, then on the path.
 
+## Added by the review of 2026-12-06
+
+- **Leaving is counted, not flagged.** The app counts every way out of the
+  Sources screen that does not lead to the player; a choice carries the
+  count it was made under, and the core, busy with a wait, reads the count
+  and ends the wait when it has grown. A choice read after a leave is not
+  taken up, one release is tried at a time, nothing is started after a
+  leave, and nothing is shown to somebody who has left. The core hears of
+  every leave, so the list of a title that was left is not shown again.
+- **A stream ends with what watched it:** when the film ends or fails, on
+  Stop, when another title plays (directly too), and when the app closes;
+  the core's thread ends with the app.
+- **The companion's own refusal ends the choice.** The app carries the
+  add-ons' calls, so it knows when a `prepare` was not taken for the
+  companion's own reason (missing, silent, no Tor, low storage, busy),
+  whatever the add-on answers: the choice ends with that reason and no
+  release is marked, as on the TV. A `bad_request` is the add-on's to judge.
+- **Only `prepare` and `warm` start the companion.** A look at a stream
+  (`status`, `panel`, `address`, `stop`, `list`) does not, and waits five
+  seconds at most; the details of a stream are read once a second, and not
+  again once the companion gave no answer for it.
+- **The companion's idle exit counts running streams only:** one that died
+  stays listed until a host stops it, and must not keep the process.
+
 ## Open with the owner
 
 Add-on packages and their keys on the second machine: the packages are

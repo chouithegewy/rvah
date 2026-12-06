@@ -14,9 +14,13 @@ use std::time::{Duration, Instant};
 
 use rvah_addon_host::{Companion, CompanionError};
 
+pub use crate::watched::{WatchedCompanion, COMPANION_MISSING, COMPANION_SILENT};
+
 /// How long a call may take: preparing a stream waits for Tor for a few
 /// seconds.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long any other call may take.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a companion that was just started is given to open its socket.
 const START_WAIT: Duration = Duration::from_secs(20);
 
@@ -65,8 +69,15 @@ impl SocketCompanion {
     /// One call to a companion that is running.
     fn ask(&self, method: &str, arg: &str) -> std::io::Result<String> {
         let mut stream = UnixStream::connect(&self.socket)?;
-        stream.set_read_timeout(Some(CALL_TIMEOUT))?;
-        stream.set_write_timeout(Some(CALL_TIMEOUT))?;
+        // Preparing a stream waits for Tor for a few seconds; anything else
+        // is answered at once, or the companion hangs.
+        let patience = if method == "prepare" {
+            CALL_TIMEOUT
+        } else {
+            LOOK_TIMEOUT
+        };
+        stream.set_read_timeout(Some(patience))?;
+        stream.set_write_timeout(Some(patience))?;
         let request = serde_json::json!({"method": method, "arg": arg});
         stream.write_all(format!("{request}\n").as_bytes())?;
         let mut answer = String::new();
@@ -93,6 +104,11 @@ impl Companion for SocketCompanion {
             Ok(answer) => return Ok(answer),
             Err(e) if !not_running(&e) => return Err(failed(e)),
             Err(_) => {}
+        }
+        // A look at something that should be there starts nothing: a
+        // companion that has gone has lost the stream with it.
+        if !matches!(method, "prepare" | "warm") {
+            return Err(CompanionError::Failed("NotRunning".into()));
         }
         let Some(start) = &self.start else {
             return Err(CompanionError::Missing);
@@ -213,7 +229,7 @@ mod tests {
         let dir = temp("missing");
         let companion = SocketCompanion::new(dir.join("control.sock"), None);
         assert!(matches!(
-            companion.call("list", ""),
+            companion.call("warm", ""),
             Err(CompanionError::Missing)
         ));
         std::fs::remove_dir_all(dir).unwrap();
@@ -244,16 +260,101 @@ mod tests {
         let dir = temp("nostart");
         let cannot = SocketCompanion::new(dir.join("a.sock"), Some(Box::new(|| false)));
         assert!(matches!(
-            cannot.call("list", ""),
+            cannot.call("warm", ""),
             Err(CompanionError::Missing)
         ));
         let mut silent = SocketCompanion::new(dir.join("b.sock"), Some(Box::new(|| true)));
         silent.start_wait = Duration::from_millis(300);
         assert!(matches!(
-            silent.call("list", ""),
+            silent.call("warm", ""),
             Err(CompanionError::Failed(_))
         ));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_call_that_begins_something_starts_the_companion() {
+        // Asking how a stream stands, once a second, must not start a
+        // companion that has gone: nothing would come of it but processes.
+        let dir = temp("looks");
+        let started = Arc::new(AtomicU32::new(0));
+        let start: Start = {
+            let started = started.clone();
+            Box::new(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                false
+            })
+        };
+        let companion = SocketCompanion::new(dir.join("control.sock"), Some(start));
+        for method in ["status", "panel", "address", "stop", "list"] {
+            assert!(
+                matches!(companion.call(method, "x"), Err(CompanionError::Failed(_))),
+                "{method}"
+            );
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert!(companion.call("warm", "").is_err());
+        assert!(companion.call("prepare", "{}").is_err());
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A companion that gives one answer to everything.
+    struct Answers(Result<String, CompanionError>);
+    impl Companion for Answers {
+        fn call(&self, _method: &str, _arg: &str) -> Result<String, CompanionError> {
+            match &self.0 {
+                Ok(answer) => Ok(answer.clone()),
+                Err(CompanionError::Missing) => Err(CompanionError::Missing),
+                Err(CompanionError::Failed(why)) => Err(CompanionError::Failed(why.clone())),
+            }
+        }
+    }
+    fn watched(answer: Result<&str, CompanionError>) -> WatchedCompanion {
+        WatchedCompanion::new(Arc::new(Answers(answer.map(str::to_owned))))
+    }
+
+    #[test]
+    fn a_prepare_the_companion_could_not_take_for_its_own_reasons_is_remembered_once() {
+        // Whatever the add-on then makes of it, no other release would have done better.
+        let low = watched(Ok(
+            r#"{"error":{"code":"low_storage","message":"not enough free storage"}}"#,
+        ));
+        assert!(low.call("prepare", "{}").is_ok());
+        assert_eq!(
+            low.take_trouble().as_deref(),
+            Some("not enough free storage")
+        );
+        assert_eq!(low.take_trouble(), None, "told once");
+        let busy = watched(Ok(r#"{"error":{"code":"busy","message":""}}"#));
+        let _ = busy.call("prepare", "{}");
+        assert_eq!(
+            busy.take_trouble().as_deref(),
+            Some("The RVAH Tor companion cannot take a stream now")
+        );
+        let missing = watched(Err(CompanionError::Missing));
+        let _ = missing.call("prepare", "{}");
+        assert_eq!(missing.take_trouble().as_deref(), Some(COMPANION_MISSING));
+        let silent = watched(Err(CompanionError::Failed("TimedOut".into())));
+        let _ = silent.call("prepare", "{}");
+        assert_eq!(silent.take_trouble().as_deref(), Some(COMPANION_SILENT));
+    }
+
+    #[test]
+    fn a_prepare_that_was_taken_or_turned_down_for_what_was_asked_is_no_trouble() {
+        let taken = watched(Ok(r#"{"stream_id":"0123456789abcdef"}"#));
+        let _ = taken.call("prepare", "{}");
+        assert_eq!(taken.take_trouble(), None);
+        // What was asked for cannot be prepared: that is for the add-on to judge.
+        let bad = watched(Ok(
+            r#"{"error":{"code":"bad_request","message":"the info hash is not valid"}}"#,
+        ));
+        let _ = bad.call("prepare", "{}");
+        assert_eq!(bad.take_trouble(), None);
+        // And only prepare is watched.
+        let down = watched(Err(CompanionError::Missing));
+        let _ = down.call("status", "x");
+        assert_eq!(down.take_trouble(), None);
     }
 
     #[test]

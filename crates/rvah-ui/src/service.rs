@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use rvah_core::{
 };
 
 use crate::sources::{self, Tries, TryError};
+use crate::watched::{WatchedCompanion, COMPANION_MISSING, COMPANION_SILENT};
 use rvah_data::{AddonRecord, DiagnosticEvent, FavoriteRecord, WatchState};
 use rvah_player::{PlayerBackend, PlayerState};
 
@@ -56,6 +57,9 @@ pub enum CoreRequest {
     /// next one that will play.
     PlayRelease {
         info_hash: String,
+        /// How often the Sources screen had been left when this was
+        /// chosen: a choice from before a leave is not taken up.
+        leave: u64,
     },
     /// The Sources screen was left.
     LeaveSources,
@@ -225,9 +229,24 @@ pub enum CoreEvent {
 pub struct CoreHandle {
     pub requests: Sender<CoreRequest>,
     pub events: Receiver<CoreEvent>,
-    /// Set to end a start that is being waited for: the service thread is
-    /// busy with it and reads no request until it has ended.
-    pub cancel: Arc<AtomicBool>,
+    /// How often the Sources screen has been left. The service thread is
+    /// busy while it waits for a start and reads no request until that has
+    /// ended: it reads this instead, and ends the wait when it has grown.
+    pub leaves: Arc<AtomicU64>,
+    /// Gone with the handle: the service ends when nobody holds it.
+    _alive: Arc<()>,
+    /// Hears when the service has ended.
+    ended: Receiver<()>,
+}
+
+impl CoreHandle {
+    /// End the service and wait, briefly, until it has stopped what plays:
+    /// a program that ends at once would leave a stream running at the
+    /// companion.
+    pub fn shutdown(&self) {
+        let _ = self.requests.send(CoreRequest::Shutdown);
+        let _ = self.ended.recv_timeout(Duration::from_secs(3));
+    }
 }
 
 /// Builds the runtime + host bridge for a freshly installed add-on so it is
@@ -253,15 +272,20 @@ pub struct CoreService<B: PlayerBackend> {
     /// The way back into this thread, for the sources search's own.
     requests: Sender<CoreRequest>,
     /// The companion on this machine, when there is a way to one.
-    companion: Option<Arc<dyn Companion>>,
-    cancel: Arc<AtomicBool>,
+    companion: Option<Arc<WatchedCompanion>>,
+    leaves: Arc<AtomicU64>,
+    /// The count of leaves the choice being tried was made under.
+    chosen_under: u64,
+    /// When the stream's details were last asked for, and whether the
+    /// companion still answers for it.
+    details_asked: Instant,
+    details_answered: bool,
     /// The title whose sources are shown.
     sources: Option<SourcesSession>,
     found: Arc<Mutex<Found>>,
     searches: u64,
     /// The companion stream that plays.
     stream: Option<String>,
-    ticks: u32,
 }
 
 /// What the Sources screen is about.
@@ -294,9 +318,11 @@ struct Found {
 const COMPANION_START_LIMIT: Duration = Duration::from_secs(60);
 /// How often its status is read while a start is awaited.
 const COMPANION_POLL: Duration = Duration::from_millis(250);
-/// The stream's details are read every so many playback ticks (a tick is
-/// a quarter of a second).
-const DETAILS_EVERY_TICKS: u32 = 4;
+/// How often the stream's details are read while it plays.
+const DETAILS_EVERY: Duration = Duration::from_secs(1);
+/// How often the service looks whether the app is still there, when
+/// nothing is asked of it.
+const ALIVE_CHECK: Duration = Duration::from_millis(500);
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -319,12 +345,14 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
     pub fn spawn_full(
         core: AppCore<B>,
         runtime_factory: Option<RuntimeFactory>,
-        companion: Option<Arc<dyn Companion>>,
+        companion: Option<Arc<WatchedCompanion>>,
     ) -> CoreHandle {
         let (req_tx, req_rx) = channel::<CoreRequest>();
         let (event_tx, event_rx) = channel::<CoreEvent>();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (requests, cancelled) = (req_tx.clone(), cancel.clone());
+        let leaves = Arc::new(AtomicU64::new(0));
+        let alive = Arc::new(());
+        let (ended_tx, ended_rx) = channel::<()>();
+        let (requests, left, app) = (req_tx.clone(), leaves.clone(), Arc::downgrade(&alive));
         std::thread::spawn(move || {
             let mut service = CoreService {
                 core,
@@ -333,25 +361,37 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
                 runtime_factory,
                 requests,
                 companion,
-                cancel: cancelled,
+                leaves: left,
+                chosen_under: 0,
+                details_asked: Instant::now(),
+                details_answered: true,
                 sources: None,
                 found: Arc::default(),
                 searches: 0,
                 stream: None,
-                ticks: 0,
             };
-            while let Ok(request) = req_rx.recv() {
-                if matches!(request, CoreRequest::Shutdown) {
-                    service.leave_stream();
-                    break;
+            // The thread holds a sender to its own channel (for the search's
+            // thread), so the channel never closes by itself: the app going
+            // away is noticed by its handle being gone.
+            loop {
+                match req_rx.recv_timeout(ALIVE_CHECK) {
+                    Ok(CoreRequest::Shutdown) => break,
+                    Ok(request) => service.handle(request),
+                    Err(RecvTimeoutError::Timeout) if app.upgrade().is_some() => {}
+                    Err(_) => break,
                 }
-                service.handle(request);
             }
+            // Nobody watches any more: neither the stream nor the player goes on.
+            service.leave_stream();
+            let _ = service.core.stop_desktop_playback();
+            let _ = ended_tx.send(());
         });
         CoreHandle {
             requests: req_tx,
             events: event_rx,
-            cancel,
+            leaves,
+            _alive: alive,
+            ended: ended_rx,
         }
     }
 
@@ -409,6 +449,10 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
                 self.send(CoreEvent::SearchResults { results });
             }
             CoreRequest::Play { addon_id, item_id } => {
+                // Whatever played makes way, and with it its stream; and
+                // this title has no list: the one before's is not shown again.
+                self.leave_stream();
+                self.sources = None;
                 match self.core.resolve_and_play(&addon_id, &item_id) {
                     Ok(session) => {
                         if let Err(e) = self.core.player.play() {
@@ -457,6 +501,13 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
                     Ok(_) => self.send(CoreEvent::Playback(self.snapshot())),
                     Err(e) => self.fail("playback", e),
                 }
+                // A film that has ended, or failed, needs its stream no longer.
+                if matches!(
+                    self.core.player.state(),
+                    PlayerState::Ended | PlayerState::Error | PlayerState::Idle
+                ) {
+                    self.leave_stream();
+                }
                 self.stream_details();
             }
             CoreRequest::OpenTitle {
@@ -464,7 +515,7 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
                 item_id,
                 title,
             } => self.open_title(addon_id, item_id, title),
-            CoreRequest::PlayRelease { info_hash } => self.play_release(&info_hash),
+            CoreRequest::PlayRelease { info_hash, leave } => self.play_release(&info_hash, leave),
             CoreRequest::LeaveSources => self.sources = None,
             CoreRequest::SourcesProgress => self.sources_progress(),
             CoreRequest::LoadPermissions { addon_id } => self.load_permissions(&addon_id),
@@ -786,9 +837,6 @@ fn dead_sentence(reason: Option<&str>) -> &'static str {
     }
 }
 
-const COMPANION_MISSING: &str = "The RVAH Tor companion is not installed";
-const COMPANION_SILENT: &str = "The RVAH Tor companion does not answer";
-
 impl<B: PlayerBackend + Send + 'static> CoreService<B> {
     /// The first enabled add-on that declares `capability`.
     fn enabled_with(&self, capability: &str) -> Option<String> {
@@ -987,17 +1035,31 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
     }
 
     /// Play the release chosen, or the next one that will play.
-    fn play_release(&mut self, info_hash: &str) {
+    /// Whether the Sources screen was left since the choice being tried
+    /// was made: nobody waits for its outcome any more.
+    fn left(&self) -> bool {
+        self.leaves.load(Ordering::SeqCst) != self.chosen_under
+    }
+
+    /// Play the release chosen, or the next one that will play. `leave` is
+    /// the count of leaves the choice was made under.
+    fn play_release(&mut self, info_hash: &str, leave: u64) {
+        self.chosen_under = leave;
+        // A choice from before the screen was left, read only now because
+        // this thread was busy: nobody is there for it.
+        if self.left() {
+            return;
+        }
         let Some(session) = &mut self.sources else {
             return;
         };
         session.note = None;
         let listed = sources::listed(session.releases.clone(), &session.refused);
         let Some(pick) = listed.iter().find(|r| r.info_hash == info_hash).cloned() else {
-            return;
+            session.note = Some("That release is no longer listed".into());
+            return self.show_sources();
         };
         let candidates = sources::candidates(&listed, &pick, &session.tried, &session.refused);
-        self.cancel.store(false, Ordering::SeqCst);
         // Whatever plays makes way, and with it its stream.
         self.leave_stream();
         let began = Instant::now();
@@ -1023,13 +1085,20 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
             )
         });
         match outcome {
+            // Left while the last step was taken: nothing is started for
+            // nobody, and nothing is shown: a list sent now would take the
+            // place of whatever they went on to.
+            Ok((_, prepared)) if self.left() => {
+                let _ = self.core.stop_playback(prepared.session_id);
+                self.leave_stream();
+            }
             Ok((_, prepared)) => self.start_prepared(prepared),
+            Err(_) if self.left() => {}
             Err(ended) => {
-                let left = matches!(&ended, TryError::Ended(why) if why == "the player was left");
                 if let Some(session) = &mut self.sources {
                     let (TryError::Unavailable(why) | TryError::Busy(why) | TryError::Ended(why)) =
                         ended;
-                    session.note = (!left).then_some(why);
+                    session.note = Some(why);
                 }
                 self.show_sources();
             }
@@ -1089,24 +1158,32 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
     }
 
     /// While a companion stream plays, read what it is doing about once a
-    /// second and pass it on.
+    /// second and pass it on. A companion that gives no answer is not
+    /// asked again for this stream: every call would hold this thread for
+    /// seconds, with the player's own requests queued behind it.
     fn stream_details(&mut self) {
         let Some(stream) = self.stream.clone() else {
             return;
         };
-        self.ticks += 1;
-        if self.ticks % DETAILS_EVERY_TICKS != 0 {
+        if !self.details_answered || self.details_asked.elapsed() < DETAILS_EVERY {
             return;
         }
+        self.details_asked = Instant::now();
         let lines = match self.ask_companion("panel", &stream) {
             Ok(answer) => match answer["lines"].as_array() {
                 Some(lines) => lines
                     .iter()
                     .filter_map(|l| l.as_str().map(str::to_owned))
                     .collect(),
-                None => vec!["Stream   the companion no longer has this stream".to_owned()],
+                None => {
+                    self.details_answered = false;
+                    vec!["Stream   the companion no longer has this stream".to_owned()]
+                }
             },
-            Err(_) => vec!["Stream   no answer from the companion".to_owned()],
+            Err(_) => {
+                self.details_answered = false;
+                vec!["Stream   no answer from the companion".to_owned()]
+            }
         };
         self.send(CoreEvent::StreamDetails { lines });
     }
@@ -1116,7 +1193,7 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
     fn await_tor(&mut self) -> Result<(), TryError> {
         let began = Instant::now();
         loop {
-            if self.cancel.load(Ordering::SeqCst) {
+            if self.left() {
                 return Err(TryError::Ended("the player was left".into()));
             }
             let tor = self.ask_companion("warm", "")?;
@@ -1140,7 +1217,7 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
     fn await_stream(&mut self, id: &str) -> Result<String, TryError> {
         let began = Instant::now();
         loop {
-            if self.cancel.load(Ordering::SeqCst) {
+            if self.left() {
                 return Err(TryError::Ended("the player was left".into()));
             }
             let status = self.ask_companion("status", id)?;
@@ -1206,6 +1283,11 @@ impl<B: PlayerBackend + Send + 'static> Tries for ReleaseTries<'_, B> {
                 }
             }
         }
+        let watched = service.companion.clone();
+        // What an earlier call left is not this one's.
+        if let Some(watched) = &watched {
+            watched.take_trouble();
+        }
         let capabilities = PlaybackCapabilities::desktop(
             service.core.player.backend(),
             service.companion.is_some(),
@@ -1221,12 +1303,21 @@ impl<B: PlayerBackend + Send + 'static> Tries for ReleaseTries<'_, B> {
                 (&title.0, &title.1),
                 capabilities,
             )
-            .map_err(|e| match e {
-                CoreError::Unavailable { reason, .. } => TryError::Unavailable(reason),
-                CoreError::Provider(e) if e.code == AddonErrorCode::Quota => {
-                    TryError::Busy(e.message)
+            .map_err(|e| {
+                // The companion would not take the stream for a reason of
+                // its own (no Tor, low storage, busy, gone): no other
+                // release would have done better, whatever the add-on made
+                // of it. The choice ends, and no release is marked.
+                if let Some(trouble) = watched.as_ref().and_then(|w| w.take_trouble()) {
+                    return TryError::Ended(trouble);
                 }
-                other => TryError::Ended(other.to_string()),
+                match e {
+                    CoreError::Unavailable { reason, .. } => TryError::Unavailable(reason),
+                    CoreError::Provider(e) if e.code == AddonErrorCode::Quota => {
+                        TryError::Busy(e.message)
+                    }
+                    other => TryError::Ended(other.to_string()),
+                }
             })?;
         if prepared.source.protocol != Protocol::Companion {
             return Ok(prepared);
@@ -1241,7 +1332,8 @@ impl<B: PlayerBackend + Send + 'static> Tries for ReleaseTries<'_, B> {
                 // The player reads where the companion serves the stream.
                 prepared.source.url = address;
                 service.stream = Some(id);
-                service.ticks = 0;
+                service.details_asked = Instant::now() - DETAILS_EVERY;
+                service.details_answered = true;
                 Ok(prepared)
             }
             Err(e) => {
@@ -1272,7 +1364,7 @@ impl<B: PlayerBackend + Send + 'static> Tries for ReleaseTries<'_, B> {
     }
 
     fn wanted(&self) -> bool {
-        !self.service.cancel.load(Ordering::SeqCst)
+        !self.service.left()
     }
 
     fn now(&self) -> Duration {

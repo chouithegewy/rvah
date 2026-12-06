@@ -10,8 +10,8 @@ use rvah_player::PlayerState;
 
 use crate::service::{CoreHandle, CoreRequest, PlayerCommand};
 use crate::state::{
-    focused_intent, intent, key_intent, player_can_stop, player_primary_action, reduce, ErrorView,
-    Load, NavKey, Screen, UiIntent, UiState,
+    focused_intent, intent, key_intent, player_can_stop, player_primary_action, reduce, requests,
+    ErrorView, Load, NavKey, Screen, UiIntent, UiState,
 };
 
 /// The eframe application shell.
@@ -55,23 +55,23 @@ impl RvahApp {
 
     fn dispatch(&mut self, intents: Vec<UiIntent>) {
         for i in intents {
-            // The core is busy while it tries a release: leaving reaches it
-            // through this flag, since it reads no request until it is done.
-            match i {
-                UiIntent::LeaveSources | UiIntent::OpenHome => self
-                    .handle
-                    .cancel
-                    .store(true, std::sync::atomic::Ordering::SeqCst),
-                UiIntent::PlayRelease { .. } | UiIntent::PlayItem { .. } => self
-                    .handle
-                    .cancel
-                    .store(false, std::sync::atomic::Ordering::SeqCst),
-                _ => {}
-            }
-            if let Some(req) = intent(&mut self.state, i) {
+            for req in requests(&mut self.state, i) {
                 let _ = self.handle.requests.send(req);
             }
+            // The core is busy while it tries a release and reads no request
+            // until it is done: that the screen was left reaches it here.
+            self.handle
+                .leaves
+                .store(self.state.leave_count, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+}
+
+impl Drop for RvahApp {
+    /// The window is closing: the core stops what plays, and with it a
+    /// stream at the companion, before the program ends.
+    fn drop(&mut self) {
+        self.handle.shutdown();
     }
 }
 

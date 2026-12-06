@@ -119,6 +119,9 @@ pub struct UiState {
     pub sources_back: Screen,
     /// What the companion stream that plays is doing, line by line.
     pub stream_details: Vec<String>,
+    /// How often the Sources screen has been left: a choice carries it, so
+    /// that one made before a leave is not taken up after it.
+    pub leave_count: u64,
     pub permissions_addon: Option<String>,
     pub permissions: Load<Option<String>>,
     pub settings_addon: Option<String>,
@@ -144,6 +147,7 @@ impl Default for UiState {
             sources: None,
             sources_back: Screen::Home,
             stream_details: Vec::new(),
+            leave_count: 0,
             home: Load::Idle,
             browse: Load::Idle,
             browse_loc: None,
@@ -259,6 +263,32 @@ pub enum UiIntent {
 
 /// Apply a user action; returns the request to send to the core, if any.
 pub fn intent(state: &mut UiState, intent: UiIntent) -> Option<CoreRequest> {
+    let before = state.screen;
+    let request = intent_inner(state, intent);
+    // The Sources screen was left, by whatever way, for somewhere that is
+    // not the player: a choice that is being waited for has nobody now, and
+    // the list is not the next title's.
+    if before == Screen::Sources && !matches!(state.screen, Screen::Sources | Screen::Player) {
+        state.leave_count += 1;
+        state.sources = None;
+    }
+    request
+}
+
+/// What the core is asked for an intent: its request, and before it that
+/// the Sources screen was left when it was by another way than Back.
+pub fn requests(state: &mut UiState, wanted: UiIntent) -> Vec<CoreRequest> {
+    let leaves = state.leave_count;
+    let request = intent(state, wanted);
+    let mut out = Vec::new();
+    if state.leave_count != leaves && request != Some(CoreRequest::LeaveSources) {
+        out.push(CoreRequest::LeaveSources);
+    }
+    out.extend(request);
+    out
+}
+
+fn intent_inner(state: &mut UiState, intent: UiIntent) -> Option<CoreRequest> {
     match intent {
         UiIntent::OpenHome => {
             state.screen = Screen::Home;
@@ -316,6 +346,7 @@ pub fn intent(state: &mut UiState, intent: UiIntent) -> Option<CoreRequest> {
             state.player.state = None;
             state.player.now_playing = Some(format!("{addon_id}:{item_id}"));
             state.stream_details.clear();
+            state.sources = None;
             // The core plays it, or lists its sources when add-ons for that are enabled.
             Some(CoreRequest::OpenTitle {
                 addon_id,
@@ -325,9 +356,17 @@ pub fn intent(state: &mut UiState, intent: UiIntent) -> Option<CoreRequest> {
         }
         UiIntent::PlayRelease { info_hash } => {
             let view = state.sources.as_mut()?;
+            // One choice at a time: a second press while the first is
+            // waited for would be taken up after it.
+            if view.preparing.is_some() {
+                return None;
+            }
             view.note = None;
             view.preparing = Some("Preparing…".into());
-            Some(CoreRequest::PlayRelease { info_hash })
+            Some(CoreRequest::PlayRelease {
+                info_hash,
+                leave: state.leave_count,
+            })
         }
         UiIntent::LeaveSources => {
             state.sources = None;
@@ -1620,6 +1659,66 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_sources_by_any_way_is_counted_and_a_later_choice_says_so() {
+        let mut state = UiState::default();
+        choose_title(&mut state);
+        reduce(&mut state, sources_event(&["a"], false, None));
+        assert_eq!(state.leave_count, 0);
+        // Not by Back: by the way home.
+        intent(&mut state, UiIntent::OpenHome);
+        assert_eq!(state.leave_count, 1);
+        assert!(state.sources.is_none(), "the list is not the next title's");
+        choose_title(&mut state);
+        reduce(&mut state, sources_event(&["a"], false, None));
+        let req = intent(
+            &mut state,
+            UiIntent::PlayRelease {
+                info_hash: "hash-a".into(),
+            },
+        );
+        assert_eq!(
+            req,
+            Some(CoreRequest::PlayRelease {
+                info_hash: "hash-a".into(),
+                leave: 1
+            })
+        );
+        // Going on to the player is not leaving.
+        reduce(
+            &mut state,
+            CoreEvent::PlaybackStarted {
+                session_id: 1,
+                addon_id: "titles".into(),
+                item_id: "m1".into(),
+                url: "http://127.0.0.1:9/t/stream/0123456789abcdef".into(),
+                subtitles: vec![],
+            },
+        );
+        assert_eq!(state.leave_count, 1);
+    }
+
+    #[test]
+    fn the_core_hears_of_every_leave_before_what_was_asked_next() {
+        let mut state = UiState::default();
+        choose_title(&mut state);
+        reduce(&mut state, sources_event(&["a"], true, None));
+        // By the way home: the core would go on listing for nobody.
+        let sent = requests(&mut state, UiIntent::OpenHome);
+        assert_eq!(sent.first(), Some(&CoreRequest::LeaveSources));
+        assert_eq!(sent.len(), 2);
+        // By Back: said once.
+        choose_title(&mut state);
+        reduce(&mut state, sources_event(&["a"], true, None));
+        assert_eq!(
+            requests(&mut state, UiIntent::LeaveSources),
+            [CoreRequest::LeaveSources]
+        );
+        // Anything else is passed on as it is.
+        let sent = requests(&mut state, UiIntent::OpenHome);
+        assert!(!sent.contains(&CoreRequest::LeaveSources));
+    }
+
+    #[test]
     fn a_list_for_a_screen_that_was_left_is_dropped() {
         let mut state = UiState::default();
         reduce(&mut state, sources_event(&["a"], false, None));
@@ -1655,9 +1754,18 @@ mod tests {
         assert_eq!(
             req,
             Some(CoreRequest::PlayRelease {
-                info_hash: "hash-a".into()
+                info_hash: "hash-a".into(),
+                leave: 0
             })
         );
+        // A second press while the first is waited for asks for nothing.
+        let again = intent(
+            &mut state,
+            UiIntent::PlayRelease {
+                info_hash: "hash-b".into(),
+            },
+        );
+        assert_eq!(again, None);
         assert_eq!(
             state.sources.as_ref().unwrap().preparing.as_deref(),
             Some("Preparing…")

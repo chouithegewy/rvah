@@ -206,7 +206,7 @@ fn select_vault(data_dir: &Path) -> Result<Arc<dyn SecretVault>, String> {
 /// With neither a running companion nor its program, an add-on that asks for
 /// it is told that it is not installed.
 #[cfg(unix)]
-fn desktop_companion() -> Option<Arc<dyn rvah_addon_host::Companion>> {
+fn desktop_companion() -> Option<Arc<rvah_ui::watched::WatchedCompanion>> {
     use rvah_ui::companion::{companion_program, socket_path, starter, SocketCompanion};
     use std::env::var_os;
     let socket = socket_path(
@@ -222,11 +222,14 @@ fn desktop_companion() -> Option<Arc<dyn rvah_addon_host::Companion>> {
         beside.as_deref(),
         var_os("PATH"),
     );
-    Some(Arc::new(SocketCompanion::new(socket, program.map(starter))))
+    let reached = Arc::new(SocketCompanion::new(socket, program.map(starter)));
+    // Watched: when it cannot take a stream for a reason of its own, the
+    // app knows, whatever the add-on makes of it.
+    Some(Arc::new(rvah_ui::watched::WatchedCompanion::new(reached)))
 }
 
 #[cfg(not(unix))]
-fn desktop_companion() -> Option<Arc<dyn rvah_addon_host::Companion>> {
+fn desktop_companion() -> Option<Arc<rvah_ui::watched::WatchedCompanion>> {
     None
 }
 
@@ -245,8 +248,10 @@ pub fn bootstrap_with_player(
     let vault = select_vault(data_dir)?;
     // The companion on this machine, for add-ons that stream through it and
     // for the player that reads what it serves.
-    let companion = desktop_companion();
-    let companion_for_service = companion.clone();
+    let companion_for_service = desktop_companion();
+    let companion: Option<Arc<dyn rvah_addon_host::Companion>> = companion_for_service
+        .clone()
+        .map(|watched| watched as Arc<dyn rvah_addon_host::Companion>);
     let _ = &companion;
 
     let (backend, backend_note) = select_backend(data_dir, launch);

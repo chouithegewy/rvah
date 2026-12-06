@@ -98,8 +98,27 @@ player. Both read it from the stream's status, which names the piece size
 (`piece_bytes`), the bytes received (`received_bytes`) and each circuit
 (`circuits`).
 
-It plays a release it is given. RVAH's desktop app does not reach it yet:
-that app has no screens from a title to its sources.
+`play` plays a release it is given. `rvah-tor-desktop serve` is the
+companion in the background, for RVAH's desktop app: it answers the Android
+companion's control calls (`prepare`, `status`, `stop`, `list`, `warm`) with
+the same answers, one JSON line per connection, on a socket only the person
+can open (`$XDG_RUNTIME_DIR/rvah-tor/control.sock`, or the state folder when
+there is no runtime folder), and two of its own: `address`, where a player
+on the machine reads a stream once its file is known, and `panel`, the lines
+above. It ends by itself ten minutes after the last call when no stream
+runs; a stream that died does not keep it.
+
+RVAH's desktop app starts it when an add-on first asks for a stream and it
+is not running: the program beside the app's own, the one `RVAH_TOR_DESKTOP`
+names, or one on the path. Looking at a stream never starts it. With a
+sources add-on and a debrid add-on enabled, choosing a title in the app
+lists its releases; choosing one plays it, or the next that will play, in
+the app's own player from the companion's address, with the lines above
+under the video. The stream is stopped at the companion when the film ends,
+when it is stopped, when another title plays and when the app closes. When
+the companion cannot take a stream for a reason of its own (Tor not
+connected, storage low, busy, not installed) the choice ends with that
+reason and no release is marked.
 
 ## Build and verify
 

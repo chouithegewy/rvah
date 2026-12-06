@@ -274,6 +274,12 @@ async fn asked_to_end() {
     }
 }
 
+/// Whether no stream is running: a stream that died stays listed until a
+/// host stops it, and a host that has gone never will.
+fn nothing_runs(streams: &[rvah_tor::StreamStatus]) -> bool {
+    streams.iter().all(|stream| stream.state == State::Dead)
+}
+
 /// The sentence for a stream that died, as the TV app says it.
 fn dead_sentence(reason: Option<DeadReason>) -> &'static str {
     match reason {
@@ -447,7 +453,7 @@ async fn run_serve(pool: Option<u32>) -> i32 {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let asked = *backend.asked.lock().unwrap_or_else(|e| e.into_inner());
-            if engine.list().is_empty() && asked.elapsed() >= IDLE_EXIT {
+            if nothing_runs(&engine.list()) && asked.elapsed() >= IDLE_EXIT {
                 break;
             }
         }
@@ -801,6 +807,24 @@ mod tests {
             state.join("control.sock")
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_stream_that_died_does_not_keep_the_companion_running() {
+        let stream = |state: &str| -> rvah_tor::StreamStatus {
+            serde_json::from_value(serde_json::json!({
+                "stream_id": "0123456789abcdef", "state": state, "stage": null, "tor_progress": 100,
+                "peers_found": 0, "peers_live": 0, "buffered_s": 0.0, "needed_s": 10.0, "file_name": null,
+                "file_bytes": null, "bitrate_bps": null, "cache_bytes": 0, "cache_cap_bytes": 0,
+                "low_storage": false, "warning": null, "tunnels": 0, "swaps": 0, "tunnels_ejected": 0,
+                "wasted_bytes": 0, "dead_reason": null
+            }))
+            .unwrap()
+        };
+        assert!(nothing_runs(&[]));
+        assert!(nothing_runs(&[stream("dead")]));
+        assert!(!nothing_runs(&[stream("dead"), stream("ready")]));
+        assert!(!nothing_runs(&[stream("starting")]));
     }
 
     #[test]

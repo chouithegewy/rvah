@@ -395,6 +395,35 @@ mod companion_flow {
     #[derive(Default)]
     struct FakeCompanion {
         calls: Mutex<Vec<(String, String)>>,
+        /// The stream finds peers and never names its file.
+        never_ready: bool,
+        /// What it answers to `prepare`, when not that it took the stream.
+        refuses: Option<&'static str>,
+    }
+
+    /// A debrid add-on as the real one is: it asks the companion to prepare
+    /// the stream, and calls a release it was refused for not available.
+    struct AsksCompanion {
+        companion: Arc<dyn Companion>,
+        inner: Arc<DebridProvider>,
+    }
+    impl rvah_addon_sdk::AddonProvider for AsksCompanion {
+        fn resolve_release(
+            &self,
+            ctx: &dyn rvah_addon_sdk::HostApi,
+            release: &Release,
+            season: Option<u32>,
+            episode: Option<u32>,
+        ) -> Result<ResolveResult, rvah_addon_sdk::AddonError> {
+            let taken = self.inner.resolve_release(ctx, release, season, episode)?;
+            match self.companion.call("prepare", "{}") {
+                Ok(answer) if !answer.contains("\"error\"") => Ok(taken),
+                _ => Ok(ResolveResult::Unavailable {
+                    reason: "Not available now".into(),
+                    refused: false,
+                }),
+            }
+        }
     }
     impl FakeCompanion {
         fn asked(&self, method: &str) -> usize {
@@ -419,12 +448,13 @@ mod companion_flow {
                 // when the list opens, and the first one of a choice.
                 "warm" if warmed < 2 => r#"{"ready":false,"progress":44,"blocked":null}"#.into(),
                 "warm" => r#"{"ready":true,"progress":100,"blocked":null}"#.into(),
-                "status" if looks == 0 => {
+                "status" if looks == 0 || self.never_ready => {
                     r#"{"state":"starting","stage":"peers","peers_found":2,"file_bytes":null}"#
                         .into()
                 }
                 "status" => r#"{"state":"starting","stage":"buffering","file_bytes":1000}"#.into(),
                 "address" => format!(r#"{{"url":"{ADDRESS}"}}"#),
+                "prepare" if self.refuses.is_some() => self.refuses.unwrap_or_default().into(),
                 "list" => r#"{"streams":[]}"#.into(),
                 "panel" => r#"{"lines":["Start    file known after 1 s"]}"#.into(),
                 _ => "{}".into(),
@@ -451,6 +481,20 @@ mod companion_flow {
     }
 
     fn flow() -> Flow {
+        flow_with(MockPlayer::new(), false)
+    }
+
+    fn flow_with(player: MockPlayer, never_ready: bool) -> Flow {
+        flow_of(player, never_ready, None)
+    }
+
+    fn flow_of(player: MockPlayer, never_ready: bool, refuses: Option<&'static str>) -> Flow {
+        let companion = Arc::new(FakeCompanion {
+            never_ready,
+            refuses,
+            ..FakeCompanion::default()
+        });
+        let watched = Arc::new(rvah_ui::watched::WatchedCompanion::new(companion.clone()));
         let tmp = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open_in_memory().unwrap());
         let manager = AddonManager::new(Arc::clone(&db), tmp.path().join("addons"));
@@ -476,7 +520,7 @@ mod companion_flow {
             &["debrid"],
         ));
         let vault: Arc<dyn SecretVault> = Arc::new(MemoryVault::new());
-        let mut core = AppCore::new(manager, db, vault, MockPlayer::new());
+        let mut core = AppCore::new(manager, db, vault, player);
         core.register_runtime(
             ECHO_FIXTURE_ID,
             Box::new(InProcessRuntime::new(
@@ -514,15 +558,17 @@ mod companion_flow {
         core.register_runtime(
             DEBRID_ID,
             Box::new(InProcessRuntime::new(
-                debrid.clone(),
+                Arc::new(AsksCompanion {
+                    companion: watched.clone(),
+                    inner: debrid.clone(),
+                }),
                 vec![Capability::Debrid],
             )),
             Arc::new(NoopHost::default()),
         );
-        let companion = Arc::new(FakeCompanion::default());
         Flow {
             _tmp: tmp,
-            handle: CoreService::spawn_full(core, None, Some(companion.clone())),
+            handle: CoreService::spawn_full(core, None, Some(watched)),
             companion,
             debrid,
         }
@@ -577,6 +623,7 @@ mod companion_flow {
             .requests
             .send(CoreRequest::PlayRelease {
                 info_hash: "b".repeat(40),
+                leave: 0,
             })
             .unwrap();
         // A companion that was only just started has no Tor yet: that is
@@ -602,7 +649,7 @@ mod companion_flow {
         assert!(f.companion.asked("status") >= 2);
         assert_eq!(f.companion.asked("address"), 1);
 
-        // Its details are read while it plays, about once a second of ticks.
+        // Its details are read while it plays, about once a second.
         for _ in 0..4 {
             f.handle.requests.send(CoreRequest::TickPlayback).unwrap();
         }
@@ -617,17 +664,242 @@ mod companion_flow {
             .requests
             .send(CoreRequest::Player(PlayerCommand::Stop))
             .unwrap();
-        f.until(|e| matches!(e, CoreEvent::Playback(_)).then_some(()));
-        assert_eq!(
-            f.companion
+        // (Ticks from before are still being answered: the stop is waited for, not the next event.)
+        let began = std::time::Instant::now();
+        while f.stops() == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the stream is stopped at the companion"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(f.stops(), 1);
+    }
+
+    impl Flow {
+        /// Open the fixture title's sources and wait for the whole list.
+        fn listed(&self) {
+            self.handle
+                .requests
+                .send(CoreRequest::OpenTitle {
+                    addon_id: TITLES_ID.into(),
+                    item_id: "m1".into(),
+                    title: "A Film".into(),
+                })
+                .unwrap();
+            self.until(|e| {
+                matches!(
+                    e,
+                    CoreEvent::Sources {
+                        searching: false,
+                        ..
+                    }
+                )
+                .then_some(())
+            });
+        }
+        fn stops(&self) -> usize {
+            self.companion
                 .calls
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|(m, a)| m == "stop" && a == STREAM)
-                .count(),
-            1
+                .count()
+        }
+        fn play(&self, hash: &str, leave: u64) {
+            self.handle
+                .requests
+                .send(CoreRequest::PlayRelease {
+                    info_hash: hash.repeat(40),
+                    leave,
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn leaving_during_a_wait_ends_it_and_a_choice_made_before_is_not_taken_up_again() {
+        let f = flow_with(MockPlayer::new(), true);
+        f.listed();
+        f.play("a", 0);
+        // A second press while the first is waited for: it is behind it in the queue.
+        f.play("b", 0);
+        f.until(|e| {
+            matches!(e, CoreEvent::Preparing { ref line } if line.starts_with("Finding"))
+                .then_some(())
+        });
+        // Back.
+        f.handle
+            .leaves
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        // The wait ends: its stream is stopped at the companion.
+        let began = std::time::Instant::now();
+        while f.stops() == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the wait ends when the screen is left"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The press from before the leave starts nothing.
+        std::thread::sleep(Duration::from_millis(600));
+        let looks = f.companion.asked("status");
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            f.companion.asked("status"),
+            looks,
+            "nothing is being waited for any more"
         );
+        assert_eq!(
+            f.debrid.seen.lock().unwrap().len(),
+            1,
+            "only the first choice reached the add-on"
+        );
+        // And nothing is shown to somebody who is no longer there: a list
+        // sent now would take the place of whatever they went on to.
+        while let Ok(event) = f.handle.events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    CoreEvent::PlaybackStarted { .. } | CoreEvent::Sources { .. }
+                ),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_the_companion_cannot_take_for_its_own_reason_ends_the_choice_and_marks_nothing() {
+        // Low storage: every release would be turned down the same way, and
+        // the add-on can only call each one not available.
+        let f = flow_of(
+            MockPlayer::new(),
+            false,
+            Some(
+                r#"{"error":{"code":"low_storage","message":"Not enough free storage for a stream"}}"#,
+            ),
+        );
+        f.listed();
+        f.play("a", 0);
+        let (rows, note) = f.until(|e| match e {
+            CoreEvent::Sources {
+                rows,
+                note: Some(note),
+                ..
+            } => Some((rows, note)),
+            _ => None,
+        });
+        assert_eq!(note, "Not enough free storage for a stream");
+        assert!(
+            rows.iter().all(|r| r.note.is_none()),
+            "no release is marked: {rows:?}"
+        );
+        assert_eq!(
+            f.debrid.seen.lock().unwrap().len(),
+            1,
+            "the next release is not tried"
+        );
+    }
+
+    #[test]
+    fn a_direct_play_drops_the_list_of_the_title_before() {
+        let f = flow();
+        f.listed();
+        f.handle
+            .requests
+            .send(CoreRequest::Play {
+                addon_id: ECHO_FIXTURE_ID.into(),
+                item_id: "m1".into(),
+            })
+            .unwrap();
+        f.until(|e| matches!(e, CoreEvent::PlaybackStarted { .. }).then_some(()));
+        // News of the old title's search shows nothing any more.
+        f.handle
+            .requests
+            .send(CoreRequest::SourcesProgress)
+            .unwrap();
+        f.handle.requests.send(CoreRequest::LoadHome).unwrap();
+        loop {
+            match f.next() {
+                CoreEvent::Home { .. } => break,
+                event => assert!(!matches!(event, CoreEvent::Sources { .. }), "{event:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_title_played_directly_ends_the_companion_stream_that_played() {
+        let f = flow();
+        f.listed();
+        f.play("b", 0);
+        f.until(|e| matches!(e, CoreEvent::PlaybackStarted { .. }).then_some(()));
+        assert_eq!(f.stops(), 0);
+        f.handle
+            .requests
+            .send(CoreRequest::Play {
+                addon_id: ECHO_FIXTURE_ID.into(),
+                item_id: "m1".into(),
+            })
+            .unwrap();
+        let url = f.until(|e| match e {
+            CoreEvent::PlaybackStarted { url, .. } => Some(url),
+            _ => None,
+        });
+        assert_ne!(url, ADDRESS);
+        assert_eq!(f.stops(), 1);
+        // And its details are no longer asked for.
+        let panels = f.companion.asked("panel");
+        for _ in 0..8 {
+            f.handle.requests.send(CoreRequest::TickPlayback).unwrap();
+        }
+        f.handle.requests.send(CoreRequest::LoadHome).unwrap();
+        f.until(|e| matches!(e, CoreEvent::Home { .. }).then_some(()));
+        assert_eq!(f.companion.asked("panel"), panels);
+    }
+
+    #[test]
+    fn a_film_that_ends_stops_its_stream_at_the_companion() {
+        let mut player = MockPlayer::new();
+        player.script_events([rvah_player::PlayerEvent::Ended]);
+        let f = flow_with(player, false);
+        f.listed();
+        f.play("b", 0);
+        f.until(|e| matches!(e, CoreEvent::PlaybackStarted { .. }).then_some(()));
+        assert_eq!(f.stops(), 0);
+        f.handle.requests.send(CoreRequest::TickPlayback).unwrap();
+        f.handle.requests.send(CoreRequest::LoadHome).unwrap();
+        f.until(|e| matches!(e, CoreEvent::Home { .. }).then_some(()));
+        assert_eq!(f.stops(), 1);
+    }
+
+    #[test]
+    fn the_service_ends_with_the_app_and_stops_what_played() {
+        let f = flow();
+        f.listed();
+        f.play("b", 0);
+        f.until(|e| matches!(e, CoreEvent::PlaybackStarted { .. }).then_some(()));
+        let Flow {
+            handle, companion, ..
+        } = f;
+        // The window is closed without a word to the service.
+        drop(handle);
+        let began = std::time::Instant::now();
+        while companion
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "stop")
+            .count()
+            == 0
+        {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "the stream is stopped when the app has gone"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]
