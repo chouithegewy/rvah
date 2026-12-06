@@ -21,14 +21,14 @@ rvah-tor workspace `RUSTFLAGS="" CARGO_TARGET_DIR=/mnt/vrdata/rvah-tor-target ca
 
 - [x] **1. Companion in the background** (`rvah-tor/desktop`: `control.rs`, `serve`). Done: 6069f0c.
 - [x] **2. The app's link** (`crates/rvah-ui/src/companion.rs`: `SocketCompanion`, `socket_path`, `companion_program`, `starter`). Done: 84be80e.
-- [ ] **3. Companion extras** (`rvah-tor/desktop`): control call `panel` (arg: stream id) → `{"lines":[…]}` from a `Panel` the
+- [x] **3. Companion extras** (`rvah-tor/desktop`): control call `panel` (arg: stream id) → `{"lines":[…]}` from a `Panel` the
       backend keeps per stream; `serve` ends by itself after ten minutes with no call and no stream.
-- [ ] **4. Sources rules** (`crates/rvah-ui/src/sources.rs`, pure, tested): `listed(found, refused)` (refused before go last,
+- [x] **4. Sources rules** (`crates/rvah-ui/src/sources.rs`, pure, tested): `listed(found, refused)` (refused before go last,
       order kept), `candidates(listed, pick_hash, tried, refused)` (pick, then below, then above, skipping tried and
       refused, at most `RELEASES_PER_CHOICE = 41`), `release_line(release)`, `first_playable(tries, candidates)` with
       `TRY_SPACING = 1 s`, `BUSY_WAITS = [2, 4, 8] s`: Unavailable marks the release and goes on, Busy waits and asks
       the same again, anything else ends the try.
-- [ ] **5. Service** (`crates/rvah-ui/src/service.rs`): `CoreService::spawn_full(core, factory, companion)`;
+- [x] **5. Service** (`crates/rvah-ui/src/service.rs`): `CoreService::spawn_full(core, factory, companion)`;
       `CoreRequest::OpenTitle{addon_id,item_id,title}` (sources when a `sources` and a `debrid` add-on are enabled and the
       item's add-on is not the debrid one, else `Play`), `PlayRelease{info_hash}`, `LeaveSources`; search on a worker
       thread (`begin_sources` / `SourcesCall::run` / `finish_sources`), partial lists as found;
@@ -37,9 +37,9 @@ rvah-tor workspace `RUSTFLAGS="" CARGO_TARGET_DIR=/mnt/vrdata/rvah-tor-target ca
       `play`; `stop` it at the companion when playback stops or another release is tried; `panel` once a second.
       `PlaybackCapabilities::desktop(backend, companion)` in rvah-core. Test with fixture add-ons, a fake companion and
       the mock player.
-- [ ] **6. Screens** (`state.rs`, `views.rs`): `Screen::Sources`; rows with name, line and note; status line; Enter plays;
+- [x] **6. Screens** (`state.rs`, `views.rs`): `Screen::Sources`; rows with name, line and note; status line; Enter plays;
       Back leaves and cancels; the stream's details beside the player. Reducer and focus tests.
-- [ ] **7. Wiring and delivery** (`crates/rvah-app/src/bootstrap.rs`): build the `SocketCompanion`, attach it to every
+- [x] **7. Wiring and delivery** (`crates/rvah-app/src/bootstrap.rs`): build the `SocketCompanion`, attach it to every
       add-on host (`.with_companion`) and hand it to the service. Build `rvah-app` and `rvah` (CLI), copy with
       `rvah-tor-desktop` to the second machine; install the add-on packages there.
 - [ ] Whole-branch review by a fresh reviewer; fix Critical and Important with a failing test first.
