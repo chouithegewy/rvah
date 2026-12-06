@@ -43,3 +43,53 @@ rvah-tor workspace `RUSTFLAGS="" CARGO_TARGET_DIR=/mnt/vrdata/rvah-tor-target ca
       add-on host (`.with_companion`) and hand it to the service. Build `rvah-app` and `rvah` (CLI), copy with
       `rvah-tor-desktop` to the second machine; install the add-on packages there.
 - [ ] Whole-branch review by a fresh reviewer; fix Critical and Important with a failing test first.
+
+## Review of 2026-12-06 (a fresh reviewer, the desktop commits)
+
+No Critical finding. Six Important ones, all fixed test-first in one pass
+(the design's "Added by the review" says what each became):
+
+1. Leaving was one flag that both sides cleared: a second press, a leave
+   by the top bar, and a start after a leave all got through.
+2. Nothing stopped the stream when the film ended or the app closed, and
+   the core's thread no longer ended with the app.
+3. The background companion never ended while a stream that died was listed.
+4. A title played directly kept the stream of the one before.
+5. The details poll could hold the core's thread for seconds per look, and
+   started a companion process per look.
+6. A release the companion refused for its own reason was marked, up to 41
+   in a row.
+
+Fixed with them: "Preparing…" left standing when a chosen release was no
+longer listed; the list of a title that was left shown again.
+
+Rulings on what the reviewer declined to judge:
+
+- mpv inside the app after the window closes: not judged here either; the
+  core now stops its player when the app goes. Needs a look on a screen.
+- What the real add-ons answer when the companion refuses: no longer
+  matters, the app watches the call itself.
+- A series (not an episode) chosen from a catalogue is searched as a film
+  by its name. Stands until somebody uses it; costs a list of wrong releases.
+- Two hosts on one machine stop each other's stream: as on the TV, by design.
+
+Deferred (not fixed):
+
+- A title of an add-on without details cannot open sources: the click
+  passes no name, so the search by name is never reached.
+- An add-on that plays its own titles and answers with a companion stream
+  is turned down (the direct path has no companion capability).
+- Focus in the list is by position: a list that grows above it moves it to
+  another release.
+- One failed `status` ends the choice; the TV asks again until the minute.
+- A load that fails leaves the core's session open.
+- A stream begun by an add-on call that then fails is stopped only by the
+  next try, or dies unread after ten minutes.
+- The control socket has no time limit for a client that says nothing
+  (the same person only), and a call between the idle check and the exit
+  loses its stream.
+- A companion that exits at once (its lock held by `play`) costs a start
+  twenty seconds that Back cannot end.
+- Tests: no service test takes the details path; no clock can be injected
+  for the one-minute limits; a stale search and "unavailable, then the
+  next" are tested in the rules only, not at the service.
