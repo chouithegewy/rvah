@@ -164,6 +164,20 @@ pub fn scheduled(plan: &Plan, pins: &[Range<u32>], staged: &[u32], looked_at: &[
         pieces: [&looked_at, first, &pinned, rest, staged].concat(),
     }
 }
+/// Whether a plan made for the read position `pos` holds the piece at
+/// `at`: in its window, or among what it keeps behind `pos`. A reader may
+/// look at such a piece while the stream is planned from elsewhere.
+pub fn holds(plan: &Plan, layout: &Layout, pos: u64, at: u64) -> bool {
+    let there = layout.pieces(at, at.saturating_add(1));
+    // The end of the file: no piece is there, and nothing needs holding.
+    if there.is_empty() {
+        return true;
+    }
+    let piece = there.start;
+    let reading = layout.pieces(pos, pos.saturating_add(1)).start;
+    plan.window.iter().any(|held| held.contains(&piece))
+        || (plan.keep_from_piece..reading).contains(&piece)
+}
 /// The pinned tail of a file, when it has one of its own: the last of two
 /// stretches. A container's index is there, and a player reads it when it
 /// opens the file.
@@ -221,13 +235,13 @@ fn largest(most: u64, fits: impl Fn(u64) -> bool) -> u64 {
 /// budget is short, what is kept behind shrinks first, to nothing if need
 /// be; only then is the read-ahead cut.
 ///
-/// What is being read comes before the pinned ends. When the budget cannot
-/// hold both ends and two pieces at the read position (the one being read
-/// and the next), the tail gives way, then the head; with room for one
-/// piece that piece is planned; only when not even one fits is there no
-/// plan. A reader inside the head or the tail is opening the file and
-/// keeps both, as long as they fit. Pieces of 16 MiB are common in large
-/// releases, and a device short of storage has a budget of a few of them.
+/// What is being read comes before the pinned ends. Room for the piece
+/// being read and the one after it is set aside first: the engine holds
+/// those two while a reader is there, wanted or not. The ends are pinned
+/// as far as they fit beside them: the tail gives way first, then the
+/// head. When the two pieces themselves do not fit there is no plan.
+/// Pieces of 16 MiB are common in large releases, and a device short of
+/// storage has a budget of a few of them.
 pub fn plan(
     layout: &Layout,
     play_pos: u64,
@@ -273,8 +287,39 @@ pub fn plan_keeping(
         .max(8 * MIB)
         .min(left);
     let available = budget.saturating_sub(16 * MIB);
-    let pins = layout.pins();
-    let fits = |ahead: u64, rewind: u64| cost(layout, &pins, pos, ahead, rewind) <= available;
+    // The piece being read and the one after it (none at the end of the
+    // file). The engine does not let go of these two while a reader is
+    // there, whatever the plan says: their room is set aside first.
+    let reading = layout.pieces(pos, pos.saturating_add(1));
+    let floor = if reading.is_empty() {
+        reading
+    } else {
+        reading.start
+            ..reading
+                .start
+                .saturating_add(2)
+                .min(layout.pieces(0, layout.file_len).end)
+    };
+    // The ends of the file are pinned as far as they fit beside those two:
+    // the tail gives way first, then the head. With both ends charged
+    // first and big pieces, nothing was planned where the film was read
+    // (or there was no plan at all), and a large release ended at once on a
+    // device short of storage.
+    let mut held = vec![floor];
+    let mut pins = Vec::new();
+    for pin in layout.pins() {
+        let with = merge([held.clone(), vec![pin.clone()]].concat());
+        if cost(layout, &with, pos, 0, 0) > available {
+            break;
+        }
+        held = with;
+        pins.push(pin);
+    }
+    let fits = |ahead: u64, rewind: u64| cost(layout, &held, pos, ahead, rewind) <= available;
+    // Not even the two pieces fit: nothing can be played from this budget.
+    if !fits(0, 0) {
+        return None;
+    }
 
     let mut ahead = wanted;
     let mut rewind = bytes_for(REWIND_S).min(pos);
@@ -285,60 +330,9 @@ pub fn plan_keeping(
         rewind = 0;
         ahead = largest(ahead, |ahead| fits(ahead, 0));
     }
-    // The piece being read, and how many pieces a reader needs planned from
-    // there to read on: that one and the next. With one alone it crosses
-    // into nothing at every piece. (None at the end of the file.)
-    let reading = layout.pieces(pos, pos.saturating_add(1));
-    let covered = |ahead: u64| layout.pieces(pos, pos.saturating_add(ahead)).len();
-    // (Fewer where the read-ahead that is wanted is itself shorter.)
-    let need = if reading.is_empty() {
-        0
-    } else {
-        (layout
-            .pieces(0, layout.file_len)
-            .end
-            .saturating_sub(reading.start) as usize)
-            .min(2)
-            .min(covered(wanted))
-    };
-    // A reader inside the head or the tail is opening the file: it reads
-    // the one, then the index in the other, and comes back.
-    let opening = pins.iter().any(|pin| pin.contains(&reading.start)) && !reading.is_empty();
-    let standard = fits(ahead, rewind).then_some((ahead, rewind));
-    let (ahead, rewind, pins) = match standard {
-        Some((ahead, rewind)) if covered(ahead) >= need || (opening && covered(ahead) > 0) => {
-            (ahead, rewind, pins)
-        }
-        // The budget is too short for the pinned ends and the read
-        // position both. What is being read comes first: the tail gives
-        // way, then the head, until two pieces fit there, or else one.
-        // With both ends held and big pieces, nothing was planned where
-        // the film was read, and a large release stopped after its first
-        // piece on a device short of storage.
-        _ => {
-            let mut best = standard
-                .filter(|(ahead, _)| covered(*ahead) > 0)
-                .map(|(ahead, _)| (ahead, pins.clone()));
-            for kept in [&pins[..pins.len().min(1)], &[]] {
-                let fits = |ahead: u64| cost(layout, kept, pos, ahead, 0) <= available;
-                let ahead = largest(wanted, fits);
-                let more = best
-                    .as_ref()
-                    .is_none_or(|(best, _)| covered(ahead) > covered(*best));
-                if fits(ahead) && covered(ahead) > 0 && more {
-                    best = Some((ahead, kept.to_vec()));
-                }
-                if best
-                    .as_ref()
-                    .is_some_and(|(ahead, _)| covered(*ahead) >= need)
-                {
-                    break;
-                }
-            }
-            let (ahead, kept) = best?;
-            (ahead, 0, kept)
-        }
-    };
+    if !fits(ahead, rewind) {
+        return None;
+    }
     let mut window = pins.clone();
     window.push(layout.pieces(pos, pos.saturating_add(ahead)));
     let window = merge(window);
@@ -458,9 +452,7 @@ mod tests {
     }
     #[test]
     fn the_last_piece_gives_way_before_the_first() {
-        // Room for three pieces: one read ahead with both ends held, or two
-        // with one of them. A reader with one piece ahead crosses into
-        // nothing at every piece.
+        // Room for three pieces: the two at the read position and one end.
         let p = plan(&big(), IN_PIECE_5, BIG_RATE, 30.0, 75 * MIB).unwrap();
         assert_eq!(p.urgent, [5, 6]);
         assert_eq!(
@@ -471,37 +463,100 @@ mod tests {
         assert_eq!(p.window, vec![0..1, 5..7]);
     }
     #[test]
-    fn a_reader_inside_the_head_or_the_tail_keeps_both() {
-        // A player opening the file reads its head, then the index at its
-        // end, and comes back: neither is given up for a piece further on.
+    fn the_ends_are_held_where_they_fit_beside_the_two_pieces_that_are_read() {
         let both = big().pins();
-        let head = plan(&big(), 0, BIG_RATE, 30.0, 59 * MIB).unwrap();
+        // At the start the head is one of the two. On 59 MiB the tail does
+        // not fit beside them: the player's look at the index there will
+        // move the stream.
+        let start = plan(&big(), 0, BIG_RATE, 30.0, 59 * MIB).unwrap();
+        assert_eq!(start.urgent, [0, 1]);
+        assert_eq!(start.pins.as_slice(), std::slice::from_ref(&(0..1)));
+        assert_eq!(start.window.as_slice(), std::slice::from_ref(&(0..2)));
+        // On 64 it does.
+        let start = plan(&big(), 0, BIG_RATE, 30.0, 64 * MIB).unwrap();
         assert_eq!(
-            (head.urgent.clone(), head.pins.clone()),
-            (vec![0], both.clone())
+            (start.pins.clone(), start.window.clone()),
+            (both.clone(), vec![0..2, 1279..1280])
         );
-        assert_eq!(head.window, vec![0..1, 1279..1280]);
+        // In the last piece there is no next one, and the head fits beside
+        // it: a player that came for the index finds the head still there.
         let tail = plan(&big(), big().file_len - 1, BIG_RATE, 30.0, 59 * MIB).unwrap();
         assert_eq!((tail.urgent.clone(), tail.pins.clone()), (vec![1279], both));
     }
     #[test]
-    fn with_room_for_one_piece_that_piece_is_planned_and_with_room_for_none_nothing_is() {
-        let p = plan(&big(), IN_PIECE_5, BIG_RATE, 30.0, 32 * MIB).unwrap();
+    fn the_piece_after_the_one_being_read_is_paid_for_even_when_it_is_not_wanted() {
+        // The engine does not let go of the piece a reader is on, nor of the
+        // one after it. A reader that seeks one piece back finds that next
+        // piece held: a plan that had spent its room on a pinned end could
+        // not be applied, and the stream ended. At 3 Mbit/s thirty seconds
+        // lie inside one piece of 16 MiB, so one piece is all that is wanted.
+        let p = plan(&big(), IN_PIECE_5, 3_000_000, 30.0, 59 * MIB).unwrap();
         assert_eq!(p.urgent, [5]);
-        assert_eq!(p.window.as_slice(), std::slice::from_ref(&(5..6)));
-        assert!(p.pins.is_empty());
-        // Pieces of 32 MiB and 24 MiB to put them in.
+        assert!(p.pins.is_empty(), "no end is pinned on the room of piece 6");
+        // And which ends are held does not change with where in a piece the
+        // reader is: an end held for the first megabytes of every piece and
+        // let go for the rest was fetched and thrown away once per piece.
+        for budget in [59, 75] {
+            let held: Vec<_> = (0..16)
+                .map(|mib| {
+                    plan(
+                        &big(),
+                        5 * 16 * MIB + mib * MIB + 1,
+                        3_000_000,
+                        30.0,
+                        budget * MIB,
+                    )
+                    .unwrap()
+                    .pins
+                })
+                .collect();
+            assert!(
+                held.iter().all(|pins| *pins == held[0]),
+                "{budget}: {held:?}"
+            );
+        }
+    }
+    #[test]
+    fn without_room_for_two_pieces_there_is_no_plan() {
+        // One piece and the reserve fit in 32 MiB. But a reader that goes
+        // back one piece leaves the engine holding two, and a stream that
+        // dies at a short rewind is worse than one that does not start.
+        assert!(plan(&big(), IN_PIECE_5, BIG_RATE, 30.0, 47 * MIB).is_none());
+        assert!(plan(&big(), IN_PIECE_5, BIG_RATE, 30.0, 48 * MIB).is_some());
+        // Pieces of 32 MiB need 80.
         let huge = Layout {
             piece_len: (32 * MIB) as u32,
             total_pieces: 640,
             ..big()
         };
-        assert!(plan(&huge, IN_PIECE_5, BIG_RATE, 30.0, 40 * MIB).is_none());
-        // And at the start of such a file its head alone is too much to pin
-        // with the tail: the piece being read comes first there too.
-        let p = plan(&huge, 0, BIG_RATE, 30.0, 59 * MIB).unwrap();
-        assert_eq!(p.urgent, [0]);
-        assert_eq!(p.window.as_slice(), std::slice::from_ref(&(0..1)));
+        assert!(plan(&huge, IN_PIECE_5, BIG_RATE, 30.0, 79 * MIB).is_none());
+        let p = plan(&huge, 0, BIG_RATE, 30.0, 80 * MIB).unwrap();
+        assert_eq!(p.urgent, [0, 1]);
+        // In the last piece of a file there is no next one to hold.
+        assert!(plan(&big(), big().file_len - 1, BIG_RATE, 30.0, 32 * MIB).is_some());
+    }
+    #[test]
+    fn a_plan_holds_its_window_and_what_it_keeps_behind_and_nothing_else() {
+        // What a reader may look at while the stream is planned elsewhere.
+        let pos = 100 * 16 * MIB + 1;
+        let p = plan(&big(), pos, BIG_RATE, 30.0, 256 * MIB).unwrap();
+        let at = |piece: u64| piece * 16 * MIB + 5;
+        assert!(holds(&p, &big(), pos, at(100)) && holds(&p, &big(), pos, at(103)));
+        assert!(
+            holds(&p, &big(), pos, at(0)) && holds(&p, &big(), pos, at(1279)),
+            "the ends"
+        );
+        assert!(holds(&p, &big(), pos, at(97)), "thirty seconds behind");
+        assert!(!holds(&p, &big(), pos, at(80)) && !holds(&p, &big(), pos, at(140)));
+        // At the end of the file there is no piece, and so nothing to hold:
+        // a reader that has read to the end is not somewhere else.
+        assert!(holds(&p, &big(), pos, big().file_len));
+        assert!(holds(&p, &big(), pos, big().file_len + 5));
+        // On a short budget the tail is not held from the middle of the film.
+        let short = plan(&big(), pos, BIG_RATE, 30.0, 70 * MIB).unwrap();
+        assert!(!holds(&short, &big(), pos, at(1279)));
+        assert!(holds(&short, &big(), pos, at(0)));
+        assert!(!holds(&short, &big(), pos, at(99)), "nor anything behind");
     }
     #[test]
     fn with_room_enough_both_ends_stay_pinned() {
@@ -523,57 +578,96 @@ mod tests {
     }
     #[test]
     fn whatever_the_pieces_and_the_budget_a_plan_fits_and_reads_on() {
+        let pieces_of = |ranges: &[Range<u32>]| -> std::collections::BTreeSet<u32> {
+            ranges.iter().flat_map(|r| r.clone()).collect()
+        };
         for piece_mib in [1u64, 2, 4, 8, 16, 32] {
             let piece = piece_mib * MIB;
-            let l = Layout {
-                file_offset: 3 * MIB / 2,
-                file_len: 20 * 1024 * MIB,
-                piece_len: piece as u32,
-                total_pieces: (20 * 1024 * MIB + 3 * MIB / 2).div_ceil(piece) as u32,
-            };
-            for budget in 32..=160 {
-                for pos in [
-                    0,
-                    1,
-                    piece + 1,
-                    5 * piece,
-                    10 * 1024 * MIB + 7,
-                    l.file_len - 1,
-                ] {
-                    let reading = l.pieces(pos, pos + 1).start;
-                    let Some(p) = plan(&l, pos, BIG_RATE, 30.0, budget * MIB) else {
-                        // Refused only when one piece is more than there is room for.
-                        assert!(
-                            piece + 16 * MIB > budget * MIB,
-                            "{piece_mib} {budget} {pos}"
-                        );
-                        continue;
-                    };
-                    let held: u64 = p
-                        .window
-                        .iter()
-                        .map(|r| u64::from(r.end - r.start) * piece)
-                        .sum();
-                    assert!(
-                        held + 16 * MIB <= budget * MIB,
-                        "{piece_mib} {budget} {pos}"
-                    );
-                    assert_eq!(
-                        p.urgent.first(),
-                        Some(&reading),
-                        "{piece_mib} {budget} {pos}"
-                    );
-                    assert!(
-                        p.urgent
-                            .iter()
-                            .all(|i| p.window.iter().any(|r| r.contains(i)))
-                    );
-                    assert!(p.pins.iter().all(|pin| {
-                        p.window
-                            .iter()
-                            .any(|r| r.start <= pin.start && pin.end <= r.end)
-                    }));
-                    assert!(p.near <= p.urgent.len());
+            for (file_offset, file_len) in [
+                (0, 20 * 1024 * MIB),
+                (3 * MIB / 2, 20 * 1024 * MIB + 12_345),
+                (piece - 1, 3 * piece),
+                (7, piece / 2),
+            ] {
+                let l = Layout {
+                    file_offset,
+                    file_len,
+                    piece_len: piece as u32,
+                    total_pieces: (file_offset + file_len).div_ceil(piece) as u32 + 3,
+                };
+                let end = l.pieces(0, l.file_len).end;
+                for budget in (32..=160).step_by(3) {
+                    for rate in [1_200_000, BIG_RATE, 99_000_000] {
+                        for pos in [
+                            0,
+                            1,
+                            piece + 1,
+                            5 * piece,
+                            file_len / 2 + 7,
+                            file_len - 1,
+                            file_len,
+                            file_len + 9,
+                        ] {
+                            for keep in [None, Some(l.pieces(pos, pos + 1).start + 3)] {
+                                let at = format!(
+                                    "{piece_mib} MiB pieces, {file_len} bytes at {file_offset}, {budget} MiB, {rate} bit/s, at {pos}, keep {keep:?}"
+                                );
+                                let reading = l.pieces(pos, pos + 1);
+                                // What the engine holds whatever is planned.
+                                let floor: Vec<u32> = if reading.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    (reading.start..(reading.start + 2).min(end)).collect()
+                                };
+                                let Some(p) = plan_keeping(&l, pos, rate, 30.0, budget * MIB, keep)
+                                else {
+                                    // Refused only when those do not fit.
+                                    assert!(
+                                        floor.len() as u64 * piece + 16 * MIB > budget * MIB,
+                                        "{at}"
+                                    );
+                                    continue;
+                                };
+                                let mut charged = pieces_of(&p.window);
+                                charged.extend(&floor);
+                                assert!(
+                                    charged.len() as u64 * piece + 16 * MIB <= budget * MIB,
+                                    "{at}"
+                                );
+                                assert_eq!(
+                                    p.urgent.first().copied(),
+                                    floor.first().copied(),
+                                    "{at}"
+                                );
+                                assert!(
+                                    p.urgent
+                                        .iter()
+                                        .all(|i| p.window.iter().any(|r| r.contains(i))),
+                                    "{at}"
+                                );
+                                assert!(
+                                    pieces_of(&p.pins).is_subset(&pieces_of(&p.window)),
+                                    "{at}"
+                                );
+                                assert!(p.near <= p.urgent.len(), "{at}");
+                                // A read-ahead that is wanted beyond the piece
+                                // being read has the next one too.
+                                let wanted_bytes = (rate as f64 / 8.0 * 30.0) as u64;
+                                let wants_next = l
+                                    .pieces(
+                                        pos,
+                                        pos + wanted_bytes
+                                            .max(8 * MIB)
+                                            .min(file_len.saturating_sub(pos)),
+                                    )
+                                    .len()
+                                    > 1;
+                                if wants_next {
+                                    assert!(p.urgent.len() >= 2, "{at}");
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

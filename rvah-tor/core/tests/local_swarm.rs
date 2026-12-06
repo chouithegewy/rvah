@@ -43,10 +43,16 @@ async fn bare_hash_becomes_ready_from_a_local_seeder() {
     assert_eq!(st.piece_bytes, Some(support::PIECE_LENGTH));
     assert!(st.received_bytes >= 10_000_000, "{st:?}");
     assert_eq!(st.circuits.len(), st.tunnels as usize);
-    assert_eq!(
-        st.circuits.iter().map(|c| c.received_bytes).sum::<u64>(),
-        st.received_bytes
-    );
+    // The two are counted in different places and read a moment apart: while
+    // blocks still arrive one can be ahead of the other, so they are
+    // compared once they agree, which they must when nothing was swapped.
+    support::wait_for(
+        &engine,
+        &id,
+        |s| s.circuits.iter().map(|c| c.received_bytes).sum::<u64>() == s.received_bytes,
+        WAIT,
+    )
+    .await;
     assert!(
         st.circuits
             .iter()
@@ -535,6 +541,108 @@ async fn a_film_in_big_pieces_plays_through_a_cache_too_small_to_pin_its_ends() 
         status.cache_bytes,
         status.cache_cap_bytes
     );
+}
+
+/// A film of nine 16 MiB pieces whose last 4 MiB lie in its last piece
+/// alone, so that its pinned tail is one piece, as it is in most files.
+const BIG_PIECE: u64 = 16 << 20;
+const BIG_FILM: u64 = 8 * BIG_PIECE + (5 << 20);
+
+/// Reads once at `at` and checks what came against the source. A read that
+/// is not answered in twenty seconds waits for a piece nobody fetches.
+async fn read_at(swarm: &support::Swarm, reader: &mut rvah_tor::Reader, at: u64) -> u64 {
+    let mut data = vec![0; 1 << 20];
+    let n = tokio::time::timeout(Duration::from_secs(20), reader.read(&mut data))
+        .await
+        .unwrap_or_else(|_| panic!("nothing was fetched at {} MiB", at >> 20))
+        .unwrap_or_else(|error| panic!("the read at {} MiB failed: {error}", at >> 20));
+    assert!(n > 0);
+    assert_eq!(&data[..n], swarm.bytes(0, at..at + n as u64), "at {at}");
+    n as u64
+}
+
+async fn big_film(budget_mib: u64) -> (support::Swarm, std::sync::Arc<Engine>, StreamId) {
+    let swarm = support::Swarm::with_pieces(BIG_FILM, BIG_PIECE as u32).await;
+    let engine = Engine::new(
+        swarm.transport(),
+        swarm.tmp("cache"),
+        Some(budget_mib << 20),
+    )
+    .await
+    .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
+    (swarm, engine, id)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_tail_is_looked_at_and_let_go_on_a_budget_of_a_few_pieces() {
+    // 64 MiB hold the two pieces at the start and the tail; further in, the
+    // head and the tail no longer fit beside the two that are read.
+    let (swarm, engine, id) = big_film(64).await;
+    let mut head = engine.open(&id, 0).await.unwrap();
+    read_at(&swarm, &mut head, 0).await;
+    // The index: a look into the tail, which is held.
+    let mut tail = engine.open(&id, BIG_FILM - 4096).await.unwrap();
+    read_at(&swarm, &mut tail, BIG_FILM - 4096).await;
+    // The film, from the start through three pieces: the tail is let go.
+    let mut film = engine.open(&id, 0).await.unwrap();
+    let mut at = 0;
+    while at < 3 * BIG_PIECE + 1000 {
+        at += read_at(&swarm, &mut film, at).await;
+    }
+    // The index again from the middle of the film, and back.
+    let mut tail = engine.open(&id, BIG_FILM - 4096).await.unwrap();
+    read_at(&swarm, &mut tail, BIG_FILM - 4096).await;
+    let mut film = engine.open(&id, at).await.unwrap();
+    read_at(&swarm, &mut film, at).await;
+    let status = engine.status(&id).unwrap();
+    assert_ne!(status.state, State::Dead, "{:?}", status.dead_reason);
+    assert!(status.cache_bytes <= status.cache_cap_bytes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_one_piece_back_does_not_end_a_stream_on_a_small_cache() {
+    // The engine holds the piece a reader is on and the one after it. A
+    // reader that goes back one piece finds that next piece held: a plan
+    // without room for it could not be applied, and the stream was dead.
+    let (swarm, engine, id) = big_film(59).await;
+    let mut film = engine.open(&id, 0).await.unwrap();
+    let mut at = 0;
+    while at < BIG_PIECE + 1000 {
+        at += read_at(&swarm, &mut film, at).await;
+    }
+    // Back to the start, from the second piece.
+    let mut back = engine.open(&id, 0).await.unwrap();
+    read_at(&swarm, &mut back, 0).await;
+    // On through four pieces, and one piece back from the middle of the film.
+    let mut film = engine.open(&id, at).await.unwrap();
+    while at < 4 * BIG_PIECE + 1000 {
+        at += read_at(&swarm, &mut film, at).await;
+    }
+    let mut back = engine.open(&id, 3 * BIG_PIECE + 5).await.unwrap();
+    read_at(&swarm, &mut back, 3 * BIG_PIECE + 5).await;
+    let status = engine.status(&id).unwrap();
+    assert_ne!(status.state, State::Dead, "{:?}", status.dead_reason);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_into_a_tail_the_budget_no_longer_holds_moves_the_stream_there() {
+    // The budget follows what storage is free, and falls while a film
+    // plays. A look into the tail then finds it outside the new plan.
+    let (swarm, engine, id) = big_film(96).await;
+    let mut film = engine.open(&id, 0).await.unwrap();
+    let mut at = 0;
+    while at < 3 * BIG_PIECE + 1000 {
+        at += read_at(&swarm, &mut film, at).await;
+    }
+    engine.set_budget(Some(70 << 20));
+    let mut tail = engine.open(&id, BIG_FILM - 4096).await.unwrap();
+    read_at(&swarm, &mut tail, BIG_FILM - 4096).await;
+    let mut film = engine.open(&id, at).await.unwrap();
+    read_at(&swarm, &mut film, at).await;
+    let status = engine.status(&id).unwrap();
+    assert_ne!(status.state, State::Dead, "{:?}", status.dead_reason);
 }
 
 #[tokio::test(flavor = "multi_thread")]

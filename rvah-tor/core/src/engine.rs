@@ -1663,19 +1663,38 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .cache
         .cap()
         .saturating_sub(stream.cache.outside(&stream.folder));
-    let pos = stream.playback.planned.load(Ordering::SeqCst);
     stream.low_storage.store(cap < 256 * MIB, Ordering::Relaxed);
-    let wanted = lock(&stream.read_ahead).target_s();
-    // What the read-ahead already reaches is not given back while the
-    // reader is inside it: a lower estimate of the bitrate, or a target
-    // that has shrunk, only stops its far end from moving on for a while.
-    // Giving pieces back cancelled what had been asked for, and megabytes
-    // of answers were thrown away as they arrived.
-    let reading = chosen.layout.pieces(pos, pos.saturating_add(1)).start;
-    let keep = window::keep_until(lock(&stream.reaches).as_ref(), reading);
     let rate = rate_bps(stream, chosen);
-    let plan = window::plan_keeping(&chosen.layout, pos, rate, wanted, cap, keep)
-        .ok_or_else(|| anyhow::anyhow!("not enough free storage"))?;
+    let plan_from = |pos: u64| {
+        let wanted = lock(&stream.read_ahead).target_s();
+        // What the read-ahead already reaches is not given back while the
+        // reader is inside it: a lower estimate of the bitrate, or a target
+        // that has shrunk, only stops its far end from moving on for a
+        // while. Giving pieces back cancelled what had been asked for, and
+        // megabytes of answers were thrown away as they arrived.
+        let reading = chosen.layout.pieces(pos, pos.saturating_add(1)).start;
+        let keep = window::keep_until(lock(&stream.reaches).as_ref(), reading);
+        window::plan_keeping(&chosen.layout, pos, rate, wanted, cap, keep)
+            .ok_or_else(|| anyhow::anyhow!("not enough free storage"))
+    };
+    let mut pos = stream.playback.planned.load(Ordering::SeqCst);
+    let mut plan = plan_from(pos)?;
+    // A reader that is looking at something reads there while the stream is
+    // planned from where it plays. A plan that does not hold what it looks
+    // at leaves it nothing to look at: the budget fell since the look
+    // began, and an end of the file gave way. It has moved then, and the
+    // stream is planned from where it reads. (The engine does not let go of
+    // the piece a reader is on: planned from elsewhere, that piece was held
+    // on room the plan had not set aside, and the stream ended.)
+    let at = stream.playback.position.load(Ordering::SeqCst);
+    let looking = lock(&stream.playback.look).is_some();
+    if looking && !window::holds(&plan, &chosen.layout, pos, at) {
+        *lock(&stream.playback.look) = None;
+        stream.playback.planned.store(at, Ordering::SeqCst);
+        forget_the_player(stream);
+        pos = at;
+        plan = plan_from(pos)?;
+    }
     *lock(&stream.reaches) = plan
         .urgent
         .first()
@@ -1912,12 +1931,17 @@ fn schedule(
     staged: &[u32],
     pos: u64,
 ) -> librqbit::UrgentConfig {
+    // (Only what the plan holds: a piece outside the window cannot be asked for.)
+    let looked: Vec<u32> = looked_at(stream, chosen)
+        .into_iter()
+        .filter(|piece| plan.window.iter().any(|held| held.contains(piece)))
+        .collect();
     let window::Scheduled {
         pieces,
         near,
         pinned,
         spare,
-    } = window::scheduled(plan, &plan.pins, staged, &looked_at(stream, chosen));
+    } = window::scheduled(plan, &plan.pins, staged, &looked);
     librqbit::UrgentConfig {
         pieces,
         near,
