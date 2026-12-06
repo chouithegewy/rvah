@@ -946,6 +946,11 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
                 session.searching = false;
                 match result {
                     Ok(releases) => session.releases = releases,
+                    // What was found before it ended stays listed.
+                    Err(_) if !session.releases.is_empty() => {
+                        session.note =
+                            Some("The search ended early: not every place answered in time".into())
+                    }
                     Err(e) => session.note = Some(e.to_string()),
                 }
             }
