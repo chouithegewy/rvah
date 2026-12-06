@@ -33,6 +33,21 @@ fn launch_args(socket_path: &Path, window_id: Option<u64>) -> Vec<String> {
     args
 }
 
+/// The command that starts mpv. A window to draw into is an X11 window: a
+/// Wayland compositor has no way into it, and mpv, finding a compositor
+/// first, would open a window of its own beside the app. Given no Wayland
+/// display to find, it uses X11 as it does in an X session.
+fn launch_command(mpv: &str, socket_path: &Path, window_id: Option<u64>) -> Command {
+    let mut command = Command::new(mpv);
+    command.args(launch_args(socket_path, window_id));
+    if window_id.is_some() {
+        command
+            .env("WAYLAND_DISPLAY", "")
+            .env_remove("WAYLAND_SOCKET");
+    }
+    command
+}
+
 /// [`PlayerBackend`] driving an external mpv process over JSON IPC.
 pub struct MpvBackend {
     ipc: MpvIpc,
@@ -100,8 +115,7 @@ impl MpvBackend {
         socket_path: &Path,
         window_id: Option<u64>,
     ) -> Result<Self, PlayerError> {
-        let mut command = Command::new(mpv);
-        command.args(launch_args(socket_path, window_id));
+        let mut command = launch_command(mpv, socket_path, window_id);
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -346,6 +360,30 @@ mod tests {
     use std::sync::mpsc::{channel, Receiver};
 
     use rvah_addon_sdk::Protocol;
+
+    #[test]
+    fn an_embedded_player_is_kept_off_wayland_and_a_separate_one_is_not() {
+        use std::ffi::OsStr;
+        // The window id is an X11 window's. In a Wayland session mpv would
+        // find the compositor first and open a window of its own.
+        let embedded = launch_command("mpv", Path::new("/tmp/s"), Some(7));
+        let envs: Vec<_> = embedded.get_envs().collect();
+        assert!(
+            envs.contains(&(OsStr::new("WAYLAND_DISPLAY"), Some(OsStr::new("")))),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&(OsStr::new("WAYLAND_SOCKET"), None)),
+            "{envs:?}"
+        );
+        assert!(embedded.get_args().any(|arg| arg == "--wid=7"));
+        // A player with its own window stays what the session is.
+        let own = launch_command("mpv", Path::new("/tmp/s"), None);
+        assert_eq!(own.get_envs().count(), 0);
+        assert!(!own
+            .get_args()
+            .any(|arg| arg.to_string_lossy().starts_with("--wid")));
+    }
 
     /// Fake mpv: accepts one IPC connection, records every command line, and
     /// lets the test inject event lines toward the client. Runs over TCP

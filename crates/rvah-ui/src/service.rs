@@ -857,18 +857,34 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
     /// any title without those add-ons, plays as it always did.
     fn open_title(&mut self, addon_id: String, item_id: String, title: String) {
         // An add-on that plays its own titles needs no sources for them.
-        let plays_its_own = self.core.db().list_addons().ok().is_some_and(|addons| {
-            addons.iter().any(|a| {
-                a.id == addon_id
-                    && a.capabilities
-                        .iter()
-                        .any(|c| c == "resolve" || c == "debrid")
-            })
+        // (One the app does not know is asked, as before.)
+        let installed = self.core.db().list_addons().unwrap_or_default();
+        let plays_its_own = installed.iter().find(|a| a.id == addon_id).is_none_or(|a| {
+            a.capabilities
+                .iter()
+                .any(|c| c == "resolve" || c == "debrid")
         });
         let (sources_id, debrid_id) =
             match (self.enabled_with("sources"), self.enabled_with("debrid")) {
-                (Some(sources), Some(debrid)) if !plays_its_own => (sources, debrid),
-                _ => return self.handle(CoreRequest::Play { addon_id, item_id }),
+                _ if plays_its_own => return self.handle(CoreRequest::Play { addon_id, item_id }),
+                (Some(sources), Some(debrid)) => (sources, debrid),
+                // Its own add-on cannot play it, and nothing else is there
+                // to: say which add-on is missing. Asking the title's
+                // add-on would only say that it may not.
+                (sources, _) => {
+                    let wanted = if sources.is_none() {
+                        "sources"
+                    } else {
+                        "debrid"
+                    };
+                    return self.fail(
+                        "play",
+                        CoreError::Unavailable {
+                            reason: missing_addon(&installed, wanted),
+                            refused: false,
+                        },
+                    );
+                }
             };
         // What to look for comes from the add-on's own details of the title;
         // a title without them is looked for by its name.
@@ -1250,6 +1266,31 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| TryError::Unavailable("The stream stopped".into()))
+    }
+}
+
+/// The sentence for a title nothing can play: no add-on with `capability`
+/// is enabled. One that is installed and switched off, or was quarantined
+/// after failing, is named, with where to switch it on.
+fn missing_addon(installed: &[rvah_data::AddonRecord], capability: &str) -> String {
+    let off = installed
+        .iter()
+        .filter(|addon| addon.capabilities.iter().any(|c| c == capability))
+        .map(|addon| {
+            let state = match addon.status {
+                rvah_data::AddonStatus::Quarantined => "was quarantined after failing",
+                _ => "is disabled",
+            };
+            format!("{} {state}", addon.id)
+        })
+        .collect::<Vec<_>>();
+    if off.is_empty() {
+        format!("No {capability} add-on is installed, and this title's add-on cannot play it")
+    } else {
+        format!(
+            "No {capability} add-on is enabled: {}. Enable it on Home",
+            off.join(", ")
+        )
     }
 }
 

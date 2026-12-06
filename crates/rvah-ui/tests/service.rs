@@ -478,6 +478,7 @@ mod companion_flow {
         handle: CoreHandle,
         companion: Arc<FakeCompanion>,
         debrid: Arc<DebridProvider>,
+        db: Arc<Database>,
     }
 
     fn flow() -> Flow {
@@ -497,6 +498,7 @@ mod companion_flow {
         let watched = Arc::new(rvah_ui::watched::WatchedCompanion::new(companion.clone()));
         let tmp = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open_in_memory().unwrap());
+        let shared = Arc::clone(&db);
         let manager = AddonManager::new(Arc::clone(&db), tmp.path().join("addons"));
         let install = |(pkg, sig, pubkey): (std::path::PathBuf, [u8; 64], _)| {
             manager
@@ -571,6 +573,7 @@ mod companion_flow {
             handle: CoreService::spawn_full(core, None, Some(watched)),
             companion,
             debrid,
+            db: shared,
         }
     }
 
@@ -900,6 +903,37 @@ mod companion_flow {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn a_title_nothing_can_play_says_which_add_on_is_missing() {
+        // The sources add-on was quarantined: the title's own add-on cannot
+        // play it, and asking it to would only say that it may not.
+        let f = flow();
+        f.db.set_addon_status(SOURCES_ID, rvah_data::AddonStatus::Quarantined)
+            .unwrap();
+        f.handle
+            .requests
+            .send(CoreRequest::OpenTitle {
+                addon_id: TITLES_ID.into(),
+                item_id: "m1".into(),
+                title: "A Film".into(),
+            })
+            .unwrap();
+        let message = f.until(|e| match e {
+            CoreEvent::Failed { message, .. } => Some(message),
+            _ => None,
+        });
+        assert!(
+            message.contains("No sources add-on is enabled"),
+            "{message}"
+        );
+        assert!(
+            message.contains(SOURCES_ID) && message.contains("quarantined"),
+            "{message}"
+        );
+        assert!(message.contains("Home"), "{message}");
+        assert_eq!(f.companion.asked("warm"), 0, "nothing was begun");
     }
 
     #[test]

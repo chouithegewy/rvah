@@ -90,13 +90,26 @@ fn fixture_runtime(caps: &[String]) -> RuntimePair {
 /// permission bridge (allowlist + DNS pinning + quotas + redacted logs).
 /// `Ok(None)` means the manifest's entry is not a wasm module.
 #[cfg(feature = "wasm")]
+/// The ceilings of an add-on's runtime; the core gives each call its own,
+/// smaller limits. The time is that of the core's longest call: an add-on
+/// written for it is not cut short by the runtime.
+fn wasm_limits() -> rvah_addon_host::WasmLimits {
+    rvah_addon_host::WasmLimits {
+        timeout: WASM_NETWORK_TIMEOUT
+            .max(rvah_core::SOURCES_TIMEOUT)
+            .max(rvah_core::RELEASE_TIMEOUT),
+        fuel: rvah_core::SOURCES_FUEL,
+        ..Default::default()
+    }
+}
+
 fn wasm_runtime_for(
     dir: &Path,
     db: &Arc<Database>,
     vault: &Arc<dyn SecretVault>,
     companion: &Option<Arc<dyn rvah_addon_host::Companion>>,
 ) -> Result<Option<RuntimePair>, String> {
-    use rvah_addon_host::{BridgedHostApi, CapabilityGated, Manifest, WasmLimits, WasmRuntime};
+    use rvah_addon_host::{BridgedHostApi, CapabilityGated, Manifest, WasmRuntime};
 
     let manifest_text =
         std::fs::read_to_string(dir.join("manifest.toml")).map_err(|e| e.to_string())?;
@@ -105,13 +118,7 @@ fn wasm_runtime_for(
         return Ok(None);
     }
     let module = std::fs::read(dir.join(&manifest.addon.entry)).map_err(|e| e.to_string())?;
-    // Fuel is a ceiling; the core gives each call its own (sources more).
-    let limits = WasmLimits {
-        timeout: WASM_NETWORK_TIMEOUT,
-        fuel: rvah_core::SOURCES_FUEL,
-        ..Default::default()
-    };
-    let runtime = WasmRuntime::load(&module, limits).map_err(|e| e.message)?;
+    let runtime = WasmRuntime::load(&module, wasm_limits()).map_err(|e| e.message)?;
     let gated = CapabilityGated::new(runtime, manifest.addon.capabilities.clone());
     let host = BridgedHostApi::new(
         &manifest,
@@ -367,6 +374,22 @@ mod tests {
             }
             _ => panic!("opt-in must fall back to a separate mpv window"),
         }
+    }
+
+    #[test]
+    fn an_add_on_gets_the_time_the_core_allows_its_longest_call() {
+        // A sources search is written for the time the core gives it. Cut
+        // sooner by the runtime, every search ended as a failure, and three
+        // of them quarantined the add-on.
+        let limits = wasm_limits();
+        assert!(
+            limits.timeout >= rvah_core::SOURCES_TIMEOUT,
+            "{:?}",
+            limits.timeout
+        );
+        assert!(limits.timeout >= rvah_core::RELEASE_TIMEOUT);
+        assert!(limits.timeout >= WASM_NETWORK_TIMEOUT);
+        assert_eq!(limits.fuel, rvah_core::SOURCES_FUEL);
     }
 
     #[test]
