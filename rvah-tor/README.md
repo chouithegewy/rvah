@@ -30,7 +30,10 @@ previous reader. Stop, clear-cache and shutdown cancel blocked reads.
 
 The automatic cache budget is at most 256 MiB and one fifth of available
 storage. A moving read-ahead and retained rewind share that budget with pinned
-file headers/tail and a reserve. Linux/Android release evicted data with sparse
+file headers/tail and a reserve. Room for the piece being read and the next
+comes first: on a budget of a few pieces (pieces of 16 MiB on a device short
+of storage) the pinned tail gives way to them, then the head, and a release
+whose two pieces do not fit beside the 16 MiB reserve cannot be played. Linux/Android release evicted data with sparse
 file hole punching. Status reports allocated disk bytes, the cap, the pool,
 ejections, duplicate traffic and low-storage warnings.
 
