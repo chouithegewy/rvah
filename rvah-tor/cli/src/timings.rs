@@ -110,6 +110,9 @@ mod tests {
             peers_struck: 0,
             peers_banned: 0,
             circuits_replaced_for_bad_blocks: 0,
+            piece_bytes: None,
+            received_bytes: 0,
+            circuits: Vec::new(),
             dead_reason: None,
         }
     }

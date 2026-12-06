@@ -241,7 +241,37 @@ pub struct StreamStatus {
     /// Circuits replaced because a bad block came through them.
     #[serde(default)]
     pub circuits_replaced_for_bad_blocks: u64,
+    /// The torrent's piece size, once the file is known. A read returns
+    /// whole checked pieces only, so this is the least a player waits for.
+    #[serde(default)]
+    pub piece_bytes: Option<u32>,
+    /// All block bytes received from peers so far, those thrown away among
+    /// them. Two readings give the rate coming in.
+    #[serde(default)]
+    pub received_bytes: u64,
+    /// The circuits the stream uses now, in the order they were opened.
+    #[serde(default)]
+    pub circuits: Vec<CircuitStatus>,
     pub dead_reason: Option<DeadReason>,
+}
+
+/// One circuit of a stream, for a debug display.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CircuitStatus {
+    /// Its number within this stream: a circuit that replaces another gets a
+    /// new one.
+    pub id: u64,
+    /// Peers it holds a live connection to.
+    pub peers: u32,
+    /// Peers it is connecting to.
+    pub connecting: u32,
+    /// Block bytes received through it, thrown-away ones among them.
+    pub received_bytes: u64,
+    /// Seconds since it was opened.
+    pub age_s: u32,
+    /// How long after it was opened its first block byte came; none yet
+    /// when absent.
+    pub first_byte_s: Option<f32>,
 }
 
 /// Shown whenever a reduced cache affects playback.
@@ -294,13 +324,23 @@ mod tests {
             peers_struck: 0,
             peers_banned: 0,
             circuits_replaced_for_bad_blocks: 0,
+            piece_bytes: Some(4_194_304),
+            received_bytes: 3000,
+            circuits: vec![CircuitStatus {
+                id: 7,
+                peers: 2,
+                connecting: 1,
+                received_bytes: 2048,
+                age_s: 12,
+                first_byte_s: Some(1.5),
+            }],
             dead_reason: None,
         }
     }
 
     #[test]
     fn stream_status_json_is_pinned() {
-        let expected = json!({
+        let mut expected = json!({
             "stream_id": "0123456789abcdef",
             "state": "starting",
             "stage": "buffering",
@@ -342,10 +382,31 @@ mod tests {
             "circuits_replaced_for_bad_blocks": 0,
             "dead_reason": null
         });
+        // What the debug display reads; set apart because one `json!` takes
+        // no more keys than it has.
+        expected["piece_bytes"] = json!(4194304);
+        expected["received_bytes"] = json!(3000);
+        expected["circuits"] = json!([{"id": 7, "peers": 2, "connecting": 1,
+            "received_bytes": 2048, "age_s": 12, "first_byte_s": 1.5}]);
         let st = status();
         assert_eq!(serde_json::to_value(&st).unwrap(), expected);
         let back: StreamStatus = serde_json::from_value(expected).unwrap();
         assert_eq!(back, st);
+    }
+
+    /// A status from a companion built before the debug display has none of
+    /// its fields: it still reads, and says that it does not know.
+    #[test]
+    fn an_older_status_still_reads() {
+        let mut older = serde_json::to_value(status()).unwrap();
+        let map = older.as_object_mut().unwrap();
+        for key in ["piece_bytes", "received_bytes", "circuits"] {
+            assert!(map.remove(key).is_some(), "{key} is in the status");
+        }
+        let read: StreamStatus = serde_json::from_value(older).unwrap();
+        assert_eq!(read.piece_bytes, None);
+        assert_eq!(read.received_bytes, 0);
+        assert!(read.circuits.is_empty());
     }
 
     #[test]

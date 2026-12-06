@@ -523,6 +523,9 @@ impl Engine {
             peers_struck: 0,
             peers_banned: 0,
             circuits_replaced_for_bad_blocks: 0,
+            piece_bytes: None,
+            received_bytes: 0,
+            circuits: Vec::new(),
             dead_reason: None,
         };
 
@@ -560,8 +563,27 @@ impl Engine {
                     .live()
                     .map_or(0, |live| live.stats_snapshot().peer_stats.live);
                 status.cache_bytes = self.cache.bytes();
-                status.tunnels = chosen.handle.tunnel_stats().len() as u32;
+                let circuits = chosen.handle.tunnel_stats();
+                status.tunnels = circuits.len() as u32;
+                status.circuits = circuits
+                    .into_iter()
+                    .map(|c| crate::api::CircuitStatus {
+                        id: u64::from(c.id.0),
+                        peers: c.live_peers,
+                        connecting: c.connecting_peers,
+                        received_bytes: c.fetched_bytes,
+                        age_s: c.age.as_secs().min(u64::from(u32::MAX)) as u32,
+                        first_byte_s: c.first_byte_after.map(|d| d.as_secs_f32()),
+                    })
+                    .collect();
+                status.piece_bytes = Some(chosen.layout.piece_len);
                 let waste = chosen.handle.urgent_stats();
+                // What was kept and what was thrown away: all that came in.
+                status.received_bytes = chosen
+                    .handle
+                    .live()
+                    .map_or(0, |live| live.stats_snapshot().fetched_bytes)
+                    .saturating_add(waste.duplicate_bytes);
                 status.wasted_bytes = waste.duplicate_bytes;
                 status.wasted_race_bytes = waste.lost_race_bytes;
                 status.wasted_cancelled_bytes = waste.cancelled_bytes;
