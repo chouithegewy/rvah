@@ -1584,7 +1584,9 @@ const LOOK_BYTES: u64 = 4 * MIB;
 ///
 /// Nor does a jump into the pinned tail of the file, held or not: a
 /// container's index is there, those pieces are in the window whatever is
-/// played, and a stream that is ready with five seconds is opened before
+/// played (unless the budget is too short to hold them beside what is
+/// read: then the tail is like any other place, and a jump there moves the
+/// stream), and a stream that is ready with five seconds is opened before
 /// its tail has been fetched. They go to the head of the schedule instead
 /// (see `looked_at`). The pinned head gets no such treatment: a jump to the
 /// start of a file is the start of playback.
@@ -1605,8 +1607,13 @@ fn settle(stream: &Stream, chosen: &Chosen) -> Reading {
             .saturating_add(u64::from(chosen.layout.piece_len))
             .min(chosen.layout.file_len.saturating_sub(1));
         let wanted = piece(pos)..piece(next) + 1;
-        let in_tail =
-            window::tail_pin(&chosen.layout.pins()).is_some_and(|tail| tail.contains(&piece(pos)));
+        // (A tail that a short budget made give way is not in the window:
+        // a reader that goes there has moved, and the stream follows it.)
+        let in_tail = window::tail_pin(&chosen.layout.pins())
+            .is_some_and(|tail| tail.contains(&piece(pos)))
+            && lock(&stream.applied)
+                .as_ref()
+                .is_none_or(|(window, _, _)| window.iter().any(|held| held.contains(&piece(pos))));
         in_tail
             || (pos >= began
                 && pos - began < LOOK_BYTES
@@ -1738,14 +1745,16 @@ fn apply_window(
         }
     }
     chosen.handle.set_piece_window(&narrowed)?;
-    let pins = chosen.layout.pins();
+    // The ends the plan holds: one that a short budget made give way is
+    // let go like any other piece outside the window.
+    let pins = &plan.pins;
     let retained = chosen
         .handle
         .have_pieces_in(0..chosen.layout.total_pieces)
         .unwrap_or_default();
-    // Kept: the pinned head and tail, what lies behind the read position for
-    // rewinding, the window, and what is staged for the cache until the
-    // cache has it.
+    // Kept: the pinned head and tail as far as the plan holds them, what lies
+    // behind the read position for rewinding, the window, and what is staged
+    // for the cache until the cache has it.
     let forget: Vec<_> = retained
         .iter()
         .copied()
@@ -1908,12 +1917,7 @@ fn schedule(
         near,
         pinned,
         spare,
-    } = window::scheduled(
-        plan,
-        &chosen.layout.pins(),
-        staged,
-        &looked_at(stream, chosen),
-    );
+    } = window::scheduled(plan, &plan.pins, staged, &looked_at(stream, chosen));
     librqbit::UrgentConfig {
         pieces,
         near,

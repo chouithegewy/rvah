@@ -56,21 +56,30 @@ pub struct Swarm {
     source: PathBuf,
     /// Further seeders of the same torrent; see `add_seeder`.
     more: std::sync::Mutex<Vec<Arc<Session>>>,
+    /// The piece length the torrent was made with.
+    piece_length: u32,
 }
 
 impl Swarm {
     /// A swarm seeding one generated video file, `film.mkv`, of `len` bytes.
     pub async fn new(len: u64) -> Swarm {
-        Swarm::build(&[("film.mkv", len)], true).await
+        Swarm::build(&[("film.mkv", len)], true, PIECE_LENGTH).await
+    }
+
+    /// As [`Swarm::new`], cut into pieces of `piece_length` bytes: a large
+    /// release has pieces of many megabytes.
+    #[allow(dead_code)]
+    pub async fn with_pieces(len: u64, piece_length: u32) -> Swarm {
+        Swarm::build(&[("film.mkv", len)], true, piece_length).await
     }
 
     /// A swarm seeding one torrent with several generated files (in a folder
     /// named `pack`), for file choice tests.
     pub async fn with_files(files: &[(&str, u64)]) -> Swarm {
-        Swarm::build(files, false).await
+        Swarm::build(files, false, PIECE_LENGTH).await
     }
 
-    async fn build(files: &[(&str, u64)], single: bool) -> Swarm {
+    async fn build(files: &[(&str, u64)], single: bool, piece_length: u32) -> Swarm {
         let dir = tempfile::tempdir().unwrap();
         let seed_root = dir.path().join("seed");
         let content = if single {
@@ -117,7 +126,7 @@ impl Swarm {
             .create_and_serve_torrent(
                 &source,
                 CreateTorrentOptions {
-                    piece_length: Some(PIECE_LENGTH),
+                    piece_length: Some(piece_length),
                     ..Default::default()
                 },
             )
@@ -155,6 +164,7 @@ impl Swarm {
             files: ordered,
             source,
             more: Default::default(),
+            piece_length,
         }
     }
 
@@ -187,7 +197,7 @@ impl Swarm {
             .create_and_serve_torrent(
                 &self.source,
                 CreateTorrentOptions {
-                    piece_length: Some(PIECE_LENGTH),
+                    piece_length: Some(self.piece_length),
                     ..Default::default()
                 },
             )
@@ -518,7 +528,11 @@ impl PeerConnector for LoopbackConnector {
         let throttle = self.throttle_bps;
         let delay = self.delay;
         let unanswering = self.unanswering.contains(&addr);
-        let spoilt = self.spoilers.iter().find(|(spoiler, _)| *spoiler == addr).copied();
+        let spoilt = self
+            .spoilers
+            .iter()
+            .find(|(spoiler, _)| *spoiler == addr)
+            .copied();
         async move {
             if unanswering {
                 return std::future::pending().await;
@@ -727,7 +741,8 @@ impl Spoiling {
             return;
         }
         self.header.push(*byte);
-        let word = |at: usize, h: &[u8]| u32::from_be_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
+        let word =
+            |at: usize, h: &[u8]| u32::from_be_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
         match self.header.len() {
             // A keep-alive is a length of zero and nothing more.
             4 if word(0, &self.header) == 0 => self.header.clear(),

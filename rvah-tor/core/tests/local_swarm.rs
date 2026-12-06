@@ -47,7 +47,11 @@ async fn bare_hash_becomes_ready_from_a_local_seeder() {
         st.circuits.iter().map(|c| c.received_bytes).sum::<u64>(),
         st.received_bytes
     );
-    assert!(st.circuits.iter().any(|c| c.peers == 1 && c.first_byte_s.is_some()));
+    assert!(
+        st.circuits
+            .iter()
+            .any(|c| c.peers == 1 && c.first_byte_s.is_some())
+    );
 
     // The buffered start of the file on disk is the seeder's.
     let on_disk = swarm.tmp("cache").join(&id.0).join("film.mkv");
@@ -475,6 +479,62 @@ async fn reads_and_seeks_match_source_and_cancel_the_old_reader() {
     engine.clear_cache().await;
     assert!(engine.list().is_empty());
     assert!(second.read(&mut data).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_film_in_big_pieces_plays_through_a_cache_too_small_to_pin_its_ends() {
+    // 16 MiB pieces and 59 MiB of cache: a large release on a device short
+    // of storage. With the first and the last piece held there was no room
+    // for a third, nothing was fetched where the film was read, and the
+    // reader stopped at the end of the first piece.
+    const PIECE: u64 = 16 << 20;
+    let len = 8 * PIECE + 12_345;
+    let swarm = support::Swarm::with_pieces(len, PIECE as u32).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(59 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.file_bytes.is_some(), WAIT).await;
+    let mut data = vec![0; 1 << 20];
+    // A read that is given what it asked for in good time.
+    macro_rules! read {
+        ($reader:expr, $at:expr) => {{
+            let n = tokio::time::timeout(Duration::from_secs(20), $reader.read(&mut data))
+                .await
+                .unwrap_or_else(|_| panic!("nothing was fetched at {} MiB", $at >> 20))
+                .unwrap();
+            assert!(n > 0);
+            assert_eq!(
+                &data[..n],
+                swarm.bytes(0, $at..$at + n as u64),
+                "at {}",
+                $at
+            );
+            n as u64
+        }};
+    }
+    // As a player opens a file: its head, the index at its end, and back.
+    let mut head = engine.open(&id, 0).await.unwrap();
+    read!(head, 0u64);
+    let mut tail = engine.open(&id, len - 4096).await.unwrap();
+    read!(tail, len - 4096);
+    // Then the film from its start, through five pieces.
+    let mut film = engine.open(&id, 0).await.unwrap();
+    let mut at = 0u64;
+    while at < 5 * PIECE {
+        at += read!(film, at);
+    }
+    // And a seek to the middle of the seventh.
+    let mut seek = engine.open(&id, 6 * PIECE + 77).await.unwrap();
+    read!(seek, 6 * PIECE + 77);
+    let status = engine.status(&id).unwrap();
+    assert!(status.low_storage);
+    assert!(
+        status.cache_bytes <= status.cache_cap_bytes,
+        "{} of {}",
+        status.cache_bytes,
+        status.cache_cap_bytes
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
