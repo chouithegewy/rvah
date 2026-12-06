@@ -16,6 +16,7 @@ This directory is an independent Cargo workspace.
 |---|---|
 | `core/` | Tor transport, isolated tunnel pool, file selection, reader, cache and cache duty |
 | `cli/` | Native startup, paced-reader and player-model measurements |
+| `desktop/` | The companion for a Linux desktop: plays a stream in a local player |
 | `ffi/` | UniFFI interface and Kotlin generator |
 | `android/` | Foreground service, signature-protected provider and TV screen |
 | `vendor/` | Engine patch series; see [UPSTREAM.md](vendor/UPSTREAM.md) |
@@ -62,6 +63,37 @@ keeping up with the film. Without a cache nothing changes.
 `core/src/dir_sink.rs` is a cache that is a folder, for tests and
 measurements; the sender to the person's own cache server will implement
 the same `CacheSink` trait.
+
+## On a Linux desktop
+
+`rvah-tor-desktop play LINK` runs the engine on a Linux machine and plays
+the stream in mpv:
+
+```sh
+cargo build --release -p rvah-tor-desktop --offline --locked
+target/release/rvah-tor-desktop play 'magnet:?xt=urn:btih:…' --runtime-s 7200
+```
+
+`LINK` is a magnet link or an info hash; its trackers, and any given with
+`--tracker`, go to the engine beside its own list. The stream is served on
+a loopback address with byte ranges, behind a random path, to one reader at
+a time; mpv is started on it as soon as the file is known, and the stream is
+stopped and the cache emptied when the player ends. `--no-player` prints the
+address instead, for another player on the same machine. Tor's state is kept
+under `~/.local/share/rvah-tor`, the cache under `~/.cache/rvah-tor`.
+
+What the stream is doing is drawn on mpv's screen once a second and printed
+as one line (`--no-osd` leaves the screen alone): how long the file took to
+be known, its size, piece size and bitrate; what is held and read ahead; the
+rate coming in against what the film needs; the cache; and every circuit
+with its own rate (`--` for one with peers that brought nothing for five
+seconds, `..` for one with no peer). The TV app shows the same over its
+player. Both read it from the stream's status, which names the piece size
+(`piece_bytes`), the bytes received (`received_bytes`) and each circuit
+(`circuits`).
+
+It plays a release it is given. RVAH's desktop app does not reach it yet:
+that app has no screens from a title to its sources.
 
 ## Build and verify
 
