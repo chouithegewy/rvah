@@ -105,6 +105,43 @@ pub trait Source: Send + Sync + 'static {
     fn open(&self, offset: u64) -> Boxed<'_, io::Result<Box<dyn Reading>>>;
 }
 
+/// The streams that can be served, by their id.
+pub trait Streams: Send + Sync + 'static {
+    /// The stream called `id`, once a player can open it.
+    fn source(&self, id: &str) -> Option<Arc<dyn Source>>;
+}
+
+/// Answers requests for `/<token>/stream/<id>` on `listener` for every id
+/// `streams` knows, until the task is dropped.
+pub async fn serve_streams(
+    listener: TcpListener,
+    token: String,
+    streams: Arc<dyn Streams>,
+    keep_alive_every: Duration,
+) {
+    let prefix: Arc<str> = format!("/{token}/stream/").into();
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            // Out of descriptors, say: the next player's connection may do better.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let (prefix, streams) = (prefix.clone(), streams.clone());
+        tokio::spawn(async move {
+            // A player that goes away mid-answer is the usual end of one.
+            let _ = answer(stream, &prefix, &*streams, keep_alive_every).await;
+        });
+    }
+}
+
+/// The one stream [`serve`] has.
+struct One(String, Arc<dyn Source>);
+impl Streams for One {
+    fn source(&self, id: &str) -> Option<Arc<dyn Source>> {
+        (id == self.0).then(|| self.1.clone())
+    }
+}
+
 /// Answers requests for `/<token>/stream/<id>` on `listener` from `source`
 /// until the task is dropped. Anything else is not found.
 pub async fn serve(listener: TcpListener, token: String, id: String, source: Arc<dyn Source>) {
@@ -114,7 +151,7 @@ pub async fn serve(listener: TcpListener, token: String, id: String, source: Arc
 /// How often a reader is told that its player is still there while the
 /// player takes nothing: well within the ten minutes after which the engine
 /// stops a stream that nobody reads.
-const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(60);
+pub const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(60);
 
 /// [`serve`], telling a reader every `keep_alive_every` that a player which
 /// takes nothing still holds it.
@@ -125,19 +162,7 @@ pub async fn serve_every(
     source: Arc<dyn Source>,
     keep_alive_every: Duration,
 ) {
-    let path: Arc<str> = format!("/{token}/stream/{id}").into();
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            // Out of descriptors, say: the next player's connection may do better.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            continue;
-        };
-        let (path, source) = (path.clone(), source.clone());
-        tokio::spawn(async move {
-            // A player that goes away mid-answer is the usual end of one.
-            let _ = answer(stream, &path, &*source, keep_alive_every).await;
-        });
-    }
+    serve_streams(listener, token, Arc::new(One(id, source)), keep_alive_every).await
 }
 
 /// The longest request head read; a player's is a few hundred bytes.
@@ -147,8 +172,8 @@ const CHUNK: usize = 256 * 1024;
 
 async fn answer(
     mut stream: TcpStream,
-    path: &str,
-    source: &dyn Source,
+    prefix: &str,
+    streams: &dyn Streams,
     keep_alive_every: Duration,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
@@ -168,9 +193,14 @@ async fn answer(
     if !version.starts_with("HTTP/1.") {
         return refuse(&mut stream, "400 Bad Request", None).await;
     }
-    if target.split('?').next() != Some(path) {
+    let id = target
+        .split('?')
+        .next()
+        .and_then(|path| path.strip_prefix(prefix))
+        .filter(|id| !id.is_empty() && !id.contains('/'));
+    let Some(source) = id.and_then(|id| streams.source(id)) else {
         return refuse(&mut stream, "404 Not Found", None).await;
-    }
+    };
     if method != "GET" && method != "HEAD" {
         return refuse(&mut stream, "405 Method Not Allowed", None).await;
     }
@@ -443,6 +473,46 @@ mod tests {
             keep_alive_every,
         ));
         (addr, kept_alive)
+    }
+
+    /// The streams a companion in the background has: found by their id,
+    /// and only once their file is known.
+    struct Known(std::sync::Mutex<Option<Arc<dyn Source>>>);
+    impl Streams for Known {
+        fn source(&self, id: &str) -> Option<Arc<dyn Source>> {
+            (id == "0123456789abcdef")
+                .then(|| self.0.lock().unwrap().clone())
+                .flatten()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_found_by_its_id_once_its_file_is_known() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let known = Arc::new(Known(std::sync::Mutex::new(None)));
+        tokio::spawn(serve_streams(
+            listener,
+            "tok".into(),
+            known.clone(),
+            Duration::from_secs(60),
+        ));
+        let get = format!("GET {PATH} HTTP/1.1\r\nRange: bytes=0-9\r\n\r\n");
+        // Prepared, and its file not known yet: nothing to open.
+        let (head, _) = ask(addr, &get).await;
+        assert!(head.starts_with("HTTP/1.1 404 "), "{head}");
+        let source: Arc<dyn Source> = Arc::new(Counting {
+            len: 1000,
+            opened: AtomicU64::new(0),
+        });
+        *known.0.lock().unwrap() = Some(source);
+        let (head, body) = ask(addr, &get).await;
+        assert!(head.starts_with("HTTP/1.1 206 "), "{head}");
+        assert_eq!(body, (0..10).collect::<Vec<u8>>());
+        let (head, _) = ask(addr, "GET /tok/stream/ffffffffffffffff HTTP/1.1\r\n\r\n").await;
+        assert!(head.starts_with("HTTP/1.1 404 "), "{head}");
+        let (head, _) = ask(addr, "GET /nope/stream/0123456789abcdef HTTP/1.1\r\n\r\n").await;
+        assert!(head.starts_with("HTTP/1.1 404 "), "{head}");
     }
 
     #[tokio::test]

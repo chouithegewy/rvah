@@ -8,6 +8,7 @@
 //! The link, the info hash, the trackers and the file's name are never
 //! printed. No log subscriber is installed, so the engine's logs go nowhere.
 
+mod control;
 mod http;
 mod magnet;
 mod mpv;
@@ -21,7 +22,13 @@ use std::time::{Duration, Instant};
 
 use rvah_tor::{DeadReason, Engine, PrepareRequest, State, StreamId, Tor, TorTransport};
 
-const USAGE: &str =
+const USAGE: &str = "usage: rvah-tor-desktop serve [--pool N]\n\
+       rvah-tor-desktop play LINK [--tracker URL]... [--runtime-s N] [--pool N] [--no-osd] [--no-player] [--player PROGRAM] [-- PLAYER-ARGUMENTS...]\n\
+\n\
+serve runs the companion in the background for a host on this machine (RVAH's\n\
+desktop app): it answers the host on a control socket of the person's own and\n\
+serves its streams on a loopback address. play fetches one release and plays it:\n";
+const USAGE_PLAY: &str =
     "usage: rvah-tor-desktop play LINK [--tracker URL]... [--runtime-s N] [--pool N] \
 [--no-osd] [--no-player] [--player PROGRAM] [-- PLAYER-ARGUMENTS...]
 
@@ -58,6 +65,20 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         io::stdin().read_line(&mut line)?;
         Ok(line)
     })
+}
+
+/// What `serve` takes: how many circuits a stream starts with, if said.
+fn parse_serve(args: &[String]) -> Result<Option<u32>, String> {
+    match args {
+        [] => Ok(None),
+        [flag, n] if flag == "--pool" => n
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n >= 4 && n.is_power_of_two())
+            .map(Some)
+            .ok_or_else(|| "--pool must be a power of two at least 4".into()),
+        _ => Err("serve takes --pool N and nothing else".into()),
+    }
 }
 
 /// One at a time: two would share a cache, and each would empty the
@@ -136,10 +157,32 @@ fn parse_from(
 }
 
 fn main() -> ExitCode {
-    let args = match parse(std::env::args().skip(1)) {
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    if given.first().map(String::as_str) == Some("serve") {
+        let pool = match parse_serve(&given[1..]) {
+            Ok(pool) => pool,
+            Err(message) => {
+                eprintln!("rvah-tor-desktop: {message}\n{USAGE}{USAGE_PLAY}");
+                return ExitCode::from(1);
+            }
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                eprintln!("rvah-tor-desktop: no async runtime: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let code = runtime.block_on(run_serve(pool));
+        std::process::exit(code);
+    }
+    let args = match parse(given) {
         Ok(args) => args,
         Err(message) => {
-            eprintln!("rvah-tor-desktop: {message}\n{USAGE}");
+            eprintln!("rvah-tor-desktop: {message}\n{USAGE}{USAGE_PLAY}");
             return ExitCode::from(1);
         }
     };
@@ -245,8 +288,140 @@ fn token() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-async fn run(args: Args) -> i32 {
-    let began = Instant::now();
+/// Where a host finds the companion's control socket: in the person's
+/// runtime folder when there is one, else beside the state.
+fn control_socket(
+    runtime: Option<std::ffi::OsString>,
+    state: &std::path::Path,
+) -> io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = match runtime.filter(|dir| !dir.is_empty()) {
+        Some(runtime) => PathBuf::from(runtime).join("rvah-tor"),
+        None => state.to_owned(),
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    Ok(dir.join("control.sock"))
+}
+
+struct EngineStreams(Arc<Engine>);
+impl http::Streams for EngineStreams {
+    fn source(&self, id: &str) -> Option<Arc<dyn http::Source>> {
+        let id = StreamId(id.to_owned());
+        // A stream can be opened from the moment its file is known.
+        let len = self.0.status(&id)?.file_bytes?;
+        Some(Arc::new(EngineSource {
+            engine: self.0.clone(),
+            id,
+            len,
+        }))
+    }
+}
+
+struct EngineBackend {
+    engine: Arc<Engine>,
+    tor: Arc<Tor>,
+    /// The loopback address and the random path, up to the stream's id.
+    base: String,
+}
+impl control::Backend for EngineBackend {
+    fn prepare(
+        &self,
+        request: PrepareRequest,
+    ) -> http::Boxed<'_, Result<StreamId, rvah_tor::PrepareError>> {
+        Box::pin(self.engine.prepare(request))
+    }
+    fn status(&self, id: &StreamId) -> Option<rvah_tor::StreamStatus> {
+        self.engine.status(id)
+    }
+    fn list(&self) -> Vec<rvah_tor::StreamStatus> {
+        self.engine.list()
+    }
+    fn stop(&self, id: &StreamId) {
+        self.engine.stop(id);
+    }
+    fn tor(&self) -> (bool, u8, bool) {
+        let status = self.tor.status();
+        (status.ready, status.progress, status.blocked.is_some())
+    }
+    fn address(&self, id: &StreamId) -> String {
+        format!("{}{id}", self.base)
+    }
+}
+
+/// `serve`: the companion in the background. A host on this machine asks
+/// it over its control socket, and a player reads its streams from a
+/// loopback address, until it is asked to end.
+async fn run_serve(pool: Option<u32>) -> i32 {
+    let Started {
+        state,
+        tor,
+        engine,
+        _lock,
+    } = match start(pool).await {
+        Ok(started) => started,
+        Err(code) => return code,
+    };
+    let listening = async {
+        let streams = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let base = format!("http://{}/", streams.local_addr()?);
+        let socket = control_socket(std::env::var_os("XDG_RUNTIME_DIR"), &state)?;
+        // With the lock held, a socket that is there is a dead run's.
+        let _ = std::fs::remove_file(&socket);
+        let control = tokio::net::UnixListener::bind(&socket)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok::<_, io::Error>((streams, base, control, socket, token()?))
+    };
+    let (streams, base, control, socket, token) = match listening.await {
+        Ok(listening) => listening,
+        Err(e) => {
+            eprintln!("rvah-tor-desktop: could not listen: {e}");
+            return 1;
+        }
+    };
+    let backend = Arc::new(EngineBackend {
+        engine: engine.clone(),
+        tor,
+        base: format!("{base}{token}/stream/"),
+    });
+    let serving = tokio::spawn(http::serve_streams(
+        streams,
+        token,
+        Arc::new(EngineStreams(engine.clone())),
+        http::KEEP_ALIVE_EVERY,
+    ));
+    let answering = tokio::spawn(control::serve(control, backend));
+    println!(
+        "rvah-tor-desktop: in the background; control socket {}",
+        socket.display()
+    );
+    asked_to_end().await;
+    answering.abort();
+    serving.abort();
+    let _ = std::fs::remove_file(&socket);
+    for stream in engine.list() {
+        engine.stop(&StreamId(stream.stream_id));
+    }
+    engine.clear_cache().await;
+    0
+}
+
+/// The engine, started: Tor, the cache emptied of what an earlier run left,
+/// and the lock that keeps a second one out.
+struct Started {
+    state: PathBuf,
+    tor: Arc<Tor>,
+    engine: Arc<Engine>,
+    _lock: std::fs::File,
+}
+
+/// Starts Tor and the engine, or says why not and gives the exit code.
+async fn start(pool: Option<u32>) -> Result<Started, i32> {
     let dirs = private_dir(
         std::env::var_os("XDG_DATA_HOME"),
         ".local/share",
@@ -260,34 +435,54 @@ async fn run(args: Args) -> i32 {
         Ok(dirs) => dirs,
         Err(e) => {
             eprintln!("rvah-tor-desktop: no folder for the state and the cache: {e}");
-            return 1;
+            return Err(1);
         }
     };
     let _lock = match instance_lock(&state) {
         Ok(lock) => lock,
         Err(_) => {
             eprintln!("rvah-tor-desktop: another one is running; it plays one stream at a time");
-            return 1;
+            return Err(1);
         }
     };
     let tor = match Tor::start(&state.join("state"), &state.join("cache")).await {
         Ok(tor) => tor,
         Err(e) => {
             eprintln!("rvah-tor-desktop: could not start Tor: {e:#}");
-            return 1;
+            return Err(1);
         }
     };
-    let engine = match Engine::new(TorTransport::new(tor), cache.join("streams"), None).await {
-        Ok(engine) => engine,
-        Err(e) => {
-            eprintln!("rvah-tor-desktop: could not start the engine: {e:#}");
-            return 1;
-        }
-    };
-    engine.set_pool(args.pool);
+    let engine =
+        match Engine::new(TorTransport::new(tor.clone()), cache.join("streams"), None).await {
+            Ok(engine) => engine,
+            Err(e) => {
+                eprintln!("rvah-tor-desktop: could not start the engine: {e:#}");
+                return Err(1);
+            }
+        };
+    engine.set_pool(pool);
     // What a run that was killed left behind would count against this one's
     // cache; with the lock held, nothing here is anyone else's.
     engine.clear_cache().await;
+    Ok(Started {
+        state,
+        tor,
+        engine,
+        _lock,
+    })
+}
+
+async fn run(args: Args) -> i32 {
+    let began = Instant::now();
+    let Started {
+        state,
+        tor: _,
+        engine,
+        _lock,
+    } = match start(args.pool).await {
+        Ok(started) => started,
+        Err(code) => return code,
+    };
     let request = PrepareRequest {
         info_hash: args.release.info_hash.clone(),
         name: "stream".into(),
@@ -521,6 +716,36 @@ mod tests {
             "and let in when the first has gone"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn serve_takes_a_pool_and_nothing_else() {
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_serve(&list(&[])), Ok(None));
+        assert_eq!(parse_serve(&list(&["--pool", "32"])), Ok(Some(32)));
+        assert!(parse_serve(&list(&["--pool", "5"])).is_err());
+        assert!(parse_serve(&list(&["--loud"])).is_err());
+    }
+
+    #[test]
+    fn the_control_socket_is_in_a_folder_of_the_persons_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("rvah-tor-desktop-sock-{}", std::process::id()));
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let with = control_socket(Some(base.join("run").into_os_string()), &state).unwrap();
+        assert_eq!(with, base.join("run/rvah-tor/control.sock"));
+        let mode = std::fs::metadata(base.join("run/rvah-tor"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(
+            control_socket(None, &state).unwrap(),
+            state.join("control.sock")
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
