@@ -370,3 +370,280 @@ fn sign_in_for_an_add_on_without_auth_fails_visibly() {
         w.state.auth
     );
 }
+
+// ---- From a title to a companion stream that plays (the desktop's Sources flow) ----
+
+mod companion_flow {
+    use super::*;
+    use rvah_addon_host::{Companion, CompanionError};
+    use rvah_addon_sdk::{Protocol, Release, ResolveResult};
+    use rvah_testkit::{
+        mp4_source, write_companion_fixture_package, write_named_fixture_package, DebridProvider,
+        StaticSourcesProvider,
+    };
+    use rvah_ui::{CoreEvent, CoreRequest, PlayerCommand};
+    use std::sync::Mutex;
+
+    /// A catalogue of titles that plays nothing itself, as a discovery add-on is.
+    const TITLES_ID: &str = "com.rvah.fixtures.titles";
+    const SOURCES_ID: &str = "com.rvah.fixtures.sources";
+    const DEBRID_ID: &str = "com.rvah.fixtures.tor";
+    const STREAM: &str = "0123456789abcdef";
+    const ADDRESS: &str = "http://127.0.0.1:9/token/stream/0123456789abcdef";
+
+    /// A companion whose stream names its file at the second look.
+    #[derive(Default)]
+    struct FakeCompanion {
+        calls: Mutex<Vec<(String, String)>>,
+    }
+    impl FakeCompanion {
+        fn asked(&self, method: &str) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == method)
+                .count()
+        }
+    }
+    impl Companion for FakeCompanion {
+        fn call(&self, method: &str, arg: &str) -> Result<String, CompanionError> {
+            let looks = self.asked("status");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), arg.to_string()));
+            Ok(match method {
+                "status" if looks == 0 => {
+                    r#"{"state":"starting","stage":"peers","peers_found":2,"file_bytes":null}"#
+                        .into()
+                }
+                "status" => r#"{"state":"starting","stage":"buffering","file_bytes":1000}"#.into(),
+                "address" => format!(r#"{{"url":"{ADDRESS}"}}"#),
+                "list" => r#"{"streams":[]}"#.into(),
+                "panel" => r#"{"lines":["Start    file known after 1 s"]}"#.into(),
+                _ => "{}".into(),
+            })
+        }
+    }
+
+    fn release(hash: &str, name: &str) -> Release {
+        Release {
+            name: name.into(),
+            info_hash: hash.repeat(40),
+            size_bytes: Some(2_000_000_000),
+            seeders: Some(12),
+            origin: Some("Example".into()),
+            trackers: vec![],
+        }
+    }
+
+    struct Flow {
+        _tmp: tempfile::TempDir,
+        handle: CoreHandle,
+        companion: Arc<FakeCompanion>,
+        debrid: Arc<DebridProvider>,
+    }
+
+    fn flow() -> Flow {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let manager = AddonManager::new(Arc::clone(&db), tmp.path().join("addons"));
+        let install = |(pkg, sig, pubkey): (std::path::PathBuf, [u8; 64], _)| {
+            manager
+                .install(&pkg, &sig, &pubkey, InstallDecision::Approve)
+                .unwrap();
+        };
+        install(write_fixture_package(tmp.path()));
+        install(write_named_fixture_package(
+            tmp.path(),
+            TITLES_ID,
+            &["catalog"],
+        ));
+        install(write_named_fixture_package(
+            tmp.path(),
+            SOURCES_ID,
+            &["sources"],
+        ));
+        install(write_companion_fixture_package(
+            tmp.path(),
+            DEBRID_ID,
+            &["debrid"],
+        ));
+        let vault: Arc<dyn SecretVault> = Arc::new(MemoryVault::new());
+        let mut core = AppCore::new(manager, db, vault, MockPlayer::new());
+        core.register_runtime(
+            ECHO_FIXTURE_ID,
+            Box::new(InProcessRuntime::new(
+                Arc::new(CatalogEchoProvider),
+                vec![Capability::Catalog, Capability::Search, Capability::Resolve],
+            )),
+            Arc::new(NoopHost::default()),
+        );
+        core.register_runtime(
+            TITLES_ID,
+            Box::new(InProcessRuntime::new(
+                Arc::new(CatalogEchoProvider),
+                vec![Capability::Catalog],
+            )),
+            Arc::new(NoopHost::default()),
+        );
+        core.register_runtime(
+            SOURCES_ID,
+            Box::new(InProcessRuntime::new(
+                Arc::new(StaticSourcesProvider {
+                    releases: vec![
+                        release("a", "Film.2160p"),
+                        release("b", "Film.1080p"),
+                        release("c", "Film.720p"),
+                    ],
+                    delay: Duration::from_millis(50),
+                }),
+                vec![Capability::Sources],
+            )),
+            Arc::new(NoopHost::default()),
+        );
+        let mut stream = mp4_source(&Protocol::companion_reference(STREAM).unwrap());
+        stream.protocol = Protocol::Companion;
+        let debrid = Arc::new(DebridProvider::new(ResolveResult::Playables(vec![stream])));
+        core.register_runtime(
+            DEBRID_ID,
+            Box::new(InProcessRuntime::new(
+                debrid.clone(),
+                vec![Capability::Debrid],
+            )),
+            Arc::new(NoopHost::default()),
+        );
+        let companion = Arc::new(FakeCompanion::default());
+        Flow {
+            _tmp: tmp,
+            handle: CoreService::spawn_full(core, None, Some(companion.clone())),
+            companion,
+            debrid,
+        }
+    }
+
+    impl Flow {
+        fn next(&self) -> CoreEvent {
+            self.handle
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("an event")
+        }
+        /// The next event `wanted` picks out, passing over the others.
+        fn until<T>(&self, wanted: impl Fn(CoreEvent) -> Option<T>) -> T {
+            loop {
+                if let Some(found) = wanted(self.next()) {
+                    return found;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_title_lists_its_releases_and_a_chosen_one_plays_from_the_companions_address() {
+        let f = flow();
+        f.handle
+            .requests
+            .send(CoreRequest::OpenTitle {
+                addon_id: TITLES_ID.into(),
+                item_id: "m1".into(),
+                title: "A Film".into(),
+            })
+            .unwrap();
+        // The screen opens at once, searching; the list comes when found.
+        let (title, rows) = f.until(|e| match e {
+            CoreEvent::Sources {
+                title,
+                rows,
+                searching: false,
+                ..
+            } => Some((title, rows)),
+            _ => None,
+        });
+        assert_eq!(title, "A Film");
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["Film.2160p", "Film.1080p", "Film.720p"]
+        );
+        assert_eq!(rows[0].line, "2160p · 2.0 GB · 12 seeders · Example");
+
+        f.handle
+            .requests
+            .send(CoreRequest::PlayRelease {
+                info_hash: "b".repeat(40),
+            })
+            .unwrap();
+        let line = f.until(|e| match e {
+            CoreEvent::Preparing { line } => Some(line),
+            _ => None,
+        });
+        assert_eq!(line, "Finding peers · 2 found");
+        let url = f.until(|e| match e {
+            CoreEvent::PlaybackStarted { url, .. } => Some(url),
+            _ => None,
+        });
+        // The player is given where the companion serves the stream, not the add-on's reference to it.
+        assert_eq!(url, ADDRESS);
+        assert_eq!(f.debrid.seen.lock().unwrap()[0].0.info_hash, "b".repeat(40));
+        assert!(f.companion.asked("status") >= 2);
+        assert_eq!(f.companion.asked("address"), 1);
+
+        // Its details are read while it plays, about once a second of ticks.
+        for _ in 0..4 {
+            f.handle.requests.send(CoreRequest::TickPlayback).unwrap();
+        }
+        let lines = f.until(|e| match e {
+            CoreEvent::StreamDetails { lines } => Some(lines),
+            _ => None,
+        });
+        assert_eq!(lines, ["Start    file known after 1 s"]);
+
+        // Stopped, the stream is stopped at the companion too.
+        f.handle
+            .requests
+            .send(CoreRequest::Player(PlayerCommand::Stop))
+            .unwrap();
+        f.until(|e| matches!(e, CoreEvent::Playback(_)).then_some(()));
+        assert_eq!(
+            f.companion
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, a)| m == "stop" && a == STREAM)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_title_of_an_add_on_that_plays_its_own_goes_straight_to_the_player() {
+        let f = flow();
+        // The fixture catalogue resolves its own titles: no sources are looked for.
+        f.handle
+            .requests
+            .send(CoreRequest::OpenTitle {
+                addon_id: ECHO_FIXTURE_ID.into(),
+                item_id: "m1".into(),
+                title: "X".into(),
+            })
+            .unwrap();
+        let first = f.next();
+        assert!(
+            matches!(first, CoreEvent::PlaybackStarted { .. }),
+            "{first:?}"
+        );
+        // Nor for a title of the debrid add-on's own.
+        f.handle
+            .requests
+            .send(CoreRequest::OpenTitle {
+                addon_id: DEBRID_ID.into(),
+                item_id: "x".into(),
+                title: "X".into(),
+            })
+            .unwrap();
+        let next = f.until(|e| (!matches!(e, CoreEvent::Playback(_))).then_some(e));
+        assert!(!matches!(next, CoreEvent::Sources { .. }), "{next:?}");
+    }
+}

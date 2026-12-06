@@ -1,10 +1,19 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use rvah_addon_host::Manifest;
-use rvah_addon_sdk::Page;
+use rvah_addon_host::{Companion, CompanionError, Manifest};
+use rvah_addon_sdk::{AddonErrorCode, Page, Protocol, Release, SourceKind, SourceRequest};
 use rvah_auth::{DeviceCodeState, Redactor};
-use rvah_core::{AppCore, CoreError, ErrorClass};
+use rvah_core::{
+    AppCore, CoreError, ErrorClass, PlaybackCapabilities, PreparedPlayback, ReleasesSink,
+    SourcesDone,
+};
+
+use crate::sources::{self, Tries, TryError};
 use rvah_data::{AddonRecord, DiagnosticEvent, FavoriteRecord, WatchState};
 use rvah_player::{PlayerBackend, PlayerState};
 
@@ -36,6 +45,22 @@ pub enum CoreRequest {
         addon_id: String,
         item_id: String,
     },
+    /// A title was chosen: find its sources when a sources add-on and a
+    /// debrid add-on are enabled, else play it as [`CoreRequest::Play`].
+    OpenTitle {
+        addon_id: String,
+        item_id: String,
+        title: String,
+    },
+    /// Play the release with this info hash from the list shown, or the
+    /// next one that will play.
+    PlayRelease {
+        info_hash: String,
+    },
+    /// The Sources screen was left.
+    LeaveSources,
+    /// The sources search has something new (sent by its own thread).
+    SourcesProgress,
     Player(PlayerCommand),
     TickPlayback,
     LoadPermissions {
@@ -98,6 +123,17 @@ pub struct SettingEntry {
     pub options: Vec<String>,
 }
 
+/// One release on the Sources screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReleaseRow {
+    pub info_hash: String,
+    pub name: String,
+    /// Resolution, size, seeders and where it was found.
+    pub line: String,
+    /// Why it did not play, or was refused before.
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackSnapshot {
     pub state: PlayerState,
@@ -130,6 +166,22 @@ pub enum CoreEvent {
         subtitles: Vec<String>,
     },
     Playback(PlaybackSnapshot),
+    /// A title's releases, as far as they are found.
+    Sources {
+        title: String,
+        rows: Vec<ReleaseRow>,
+        searching: bool,
+        /// Why the search or the last choice ended, when it was not for one release.
+        note: Option<String>,
+    },
+    /// What a start is waiting for.
+    Preparing {
+        line: String,
+    },
+    /// What the companion stream that plays is doing, line by line.
+    StreamDetails {
+        lines: Vec<String>,
+    },
     Permissions {
         addon_id: String,
         granted_json: Option<String>,
@@ -173,6 +225,9 @@ pub enum CoreEvent {
 pub struct CoreHandle {
     pub requests: Sender<CoreRequest>,
     pub events: Receiver<CoreEvent>,
+    /// Set to end a start that is being waited for: the service thread is
+    /// busy with it and reads no request until it has ended.
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// Builds the runtime + host bridge for a freshly installed add-on so it is
@@ -195,7 +250,53 @@ pub struct CoreService<B: PlayerBackend> {
     auth: Option<String>,
     events: Sender<CoreEvent>,
     runtime_factory: Option<RuntimeFactory>,
+    /// The way back into this thread, for the sources search's own.
+    requests: Sender<CoreRequest>,
+    /// The companion on this machine, when there is a way to one.
+    companion: Option<Arc<dyn Companion>>,
+    cancel: Arc<AtomicBool>,
+    /// The title whose sources are shown.
+    sources: Option<SourcesSession>,
+    found: Arc<Mutex<Found>>,
+    searches: u64,
+    /// The companion stream that plays.
+    stream: Option<String>,
+    ticks: u32,
 }
+
+/// What the Sources screen is about.
+struct SourcesSession {
+    search: u64,
+    debrid_id: String,
+    /// The title the releases are for: its add-on and its id there.
+    title: (String, String),
+    heading: String,
+    season: Option<u32>,
+    episode: Option<u32>,
+    runtime_secs: Option<u32>,
+    releases: Vec<Release>,
+    /// Refused before, by info hash, and why.
+    refused: HashMap<String, String>,
+    /// Tried in this session without playing, and why.
+    tried: HashMap<String, String>,
+    searching: bool,
+    note: Option<String>,
+}
+
+/// What a sources search has to hand over, with the search it belongs to.
+#[derive(Default)]
+struct Found {
+    partial: Option<(u64, Vec<Release>)>,
+    done: Option<(u64, SourcesDone)>,
+}
+
+/// A stream with no file after this long is a failed release.
+const COMPANION_START_LIMIT: Duration = Duration::from_secs(60);
+/// How often its status is read while a start is awaited.
+const COMPANION_POLL: Duration = Duration::from_millis(250);
+/// The stream's details are read every so many playback ticks (a tick is
+/// a quarter of a second).
+const DETAILS_EVERY_TICKS: u32 = 4;
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -210,17 +311,38 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
     }
 
     pub fn spawn_with(core: AppCore<B>, runtime_factory: Option<RuntimeFactory>) -> CoreHandle {
+        Self::spawn_full(core, runtime_factory, None)
+    }
+
+    /// [`CoreService::spawn_with`], and the way to the companion on this
+    /// machine: with it, releases can be played through the companion.
+    pub fn spawn_full(
+        core: AppCore<B>,
+        runtime_factory: Option<RuntimeFactory>,
+        companion: Option<Arc<dyn Companion>>,
+    ) -> CoreHandle {
         let (req_tx, req_rx) = channel::<CoreRequest>();
         let (event_tx, event_rx) = channel::<CoreEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (requests, cancelled) = (req_tx.clone(), cancel.clone());
         std::thread::spawn(move || {
             let mut service = CoreService {
                 core,
                 auth: None,
                 events: event_tx,
                 runtime_factory,
+                requests,
+                companion,
+                cancel: cancelled,
+                sources: None,
+                found: Arc::default(),
+                searches: 0,
+                stream: None,
+                ticks: 0,
             };
             while let Ok(request) = req_rx.recv() {
                 if matches!(request, CoreRequest::Shutdown) {
+                    service.leave_stream();
                     break;
                 }
                 service.handle(request);
@@ -229,6 +351,7 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
         CoreHandle {
             requests: req_tx,
             events: event_rx,
+            cancel,
         }
     }
 
@@ -314,6 +437,7 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
                     PlayerCommand::Play => self.core.player.play(),
                     PlayerCommand::Pause => self.core.player.pause(),
                     PlayerCommand::Stop => {
+                        self.leave_stream();
                         return match self.core.stop_desktop_playback() {
                             Ok(()) => self.send(CoreEvent::Playback(self.snapshot())),
                             Err(e) => self.fail("player", e),
@@ -328,10 +452,21 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
                 }
                 self.send(CoreEvent::Playback(self.snapshot()));
             }
-            CoreRequest::TickPlayback => match self.core.tick_playback() {
-                Ok(_) => self.send(CoreEvent::Playback(self.snapshot())),
-                Err(e) => self.fail("playback", e),
-            },
+            CoreRequest::TickPlayback => {
+                match self.core.tick_playback() {
+                    Ok(_) => self.send(CoreEvent::Playback(self.snapshot())),
+                    Err(e) => self.fail("playback", e),
+                }
+                self.stream_details();
+            }
+            CoreRequest::OpenTitle {
+                addon_id,
+                item_id,
+                title,
+            } => self.open_title(addon_id, item_id, title),
+            CoreRequest::PlayRelease { info_hash } => self.play_release(&info_hash),
+            CoreRequest::LeaveSources => self.sources = None,
+            CoreRequest::SourcesProgress => self.sources_progress(),
             CoreRequest::LoadPermissions { addon_id } => self.load_permissions(&addon_id),
             CoreRequest::RevokePermissions { addon_id } => {
                 if let Err(e) = self.core.revoke_permissions(&addon_id) {
@@ -621,6 +756,481 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
         match result {
             Ok(()) => self.send(CoreEvent::Exported { path }),
             Err(e) => self.fail("export", CoreError::Data(e)),
+        }
+    }
+}
+
+/// The line for a companion stream that is starting, as the TV app words it.
+fn companion_progress(status: &serde_json::Value) -> String {
+    match status["stage"].as_str() {
+        Some("tor") => format!(
+            "Starting Tor… {} %",
+            status["tor_progress"].as_u64().unwrap_or(0)
+        ),
+        Some("peers") => format!(
+            "Finding peers · {} found",
+            status["peers_found"].as_u64().unwrap_or(0)
+        ),
+        Some("metadata") => "Reading the file list…".to_owned(),
+        _ => "Starting through Tor…".to_owned(),
+    }
+}
+
+/// The sentence for a stream that died, as the TV app says it.
+fn dead_sentence(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("no_peers") => "No peers for this release",
+        Some("no_metadata") => "The release's file list could not be fetched",
+        Some("no_video") => "This release has no video file",
+        _ => "The stream stopped",
+    }
+}
+
+const COMPANION_MISSING: &str = "The RVAH Tor companion is not installed";
+const COMPANION_SILENT: &str = "The RVAH Tor companion does not answer";
+
+impl<B: PlayerBackend + Send + 'static> CoreService<B> {
+    /// The first enabled add-on that declares `capability`.
+    fn enabled_with(&self, capability: &str) -> Option<String> {
+        self.core
+            .db()
+            .list_addons()
+            .ok()?
+            .into_iter()
+            .find_map(|addon| {
+                (addon.status == rvah_data::AddonStatus::Enabled
+                    && addon.capabilities.iter().any(|c| c == capability))
+                .then_some(addon.id)
+            })
+    }
+
+    /// A title was chosen. With a sources add-on and a debrid add-on its
+    /// releases are looked for; a title of the debrid add-on's own, and
+    /// any title without those add-ons, plays as it always did.
+    fn open_title(&mut self, addon_id: String, item_id: String, title: String) {
+        // An add-on that plays its own titles needs no sources for them.
+        let plays_its_own = self.core.db().list_addons().ok().is_some_and(|addons| {
+            addons.iter().any(|a| {
+                a.id == addon_id
+                    && a.capabilities
+                        .iter()
+                        .any(|c| c == "resolve" || c == "debrid")
+            })
+        });
+        let (sources_id, debrid_id) =
+            match (self.enabled_with("sources"), self.enabled_with("debrid")) {
+                (Some(sources), Some(debrid)) if !plays_its_own => (sources, debrid),
+                _ => return self.handle(CoreRequest::Play { addon_id, item_id }),
+            };
+        // What to look for comes from the add-on's own details of the title;
+        // a title without them is looked for by its name.
+        let details = self.core.details(&addon_id, &item_id).ok();
+        let (request, heading, runtime_secs) = match &details {
+            Some(details) => {
+                let item = &details.item;
+                let episode = item.season.is_some() && item.episode.is_some();
+                let request = SourceRequest {
+                    kind: if episode {
+                        SourceKind::Episode
+                    } else {
+                        SourceKind::Movie
+                    },
+                    imdb_id: item.provider_ids.get("imdb").cloned(),
+                    title: details
+                        .series_title
+                        .clone()
+                        .unwrap_or_else(|| item.title.clone()),
+                    year: item.year.filter(|_| !episode),
+                    season: item.season.filter(|_| episode),
+                    episode: item.episode.filter(|_| episode),
+                };
+                let heading = sources::sources_title(
+                    &item.title,
+                    details.series_title.as_deref(),
+                    item.season,
+                    item.episode,
+                );
+                (request, heading, item.runtime_secs)
+            }
+            // Nothing to look for it by: it plays as it always did.
+            None if title.is_empty() => {
+                return self.handle(CoreRequest::Play { addon_id, item_id })
+            }
+            None => (
+                SourceRequest {
+                    kind: SourceKind::Movie,
+                    imdb_id: None,
+                    title: title.clone(),
+                    year: None,
+                    season: None,
+                    episode: None,
+                },
+                title,
+                None,
+            ),
+        };
+        self.searches += 1;
+        let search = self.searches;
+        self.sources = Some(SourcesSession {
+            search,
+            // Only ordering: a list without it is still a list.
+            refused: self.core.refused_releases(&debrid_id).unwrap_or_default(),
+            debrid_id,
+            title: (addon_id, item_id),
+            heading,
+            season: request.season,
+            episode: request.episode,
+            runtime_secs,
+            releases: Vec::new(),
+            tried: HashMap::new(),
+            searching: true,
+            note: None,
+        });
+        self.show_sources();
+        // The search runs on a thread of its own: it takes up to three
+        // quarters of a minute, and the app stays usable meanwhile.
+        let (found, requests) = (self.found.clone(), self.requests.clone());
+        let sink: ReleasesSink = Arc::new(move |releases| {
+            found.lock().unwrap_or_else(|e| e.into_inner()).partial = Some((search, releases));
+            let _ = requests.send(CoreRequest::SourcesProgress);
+        });
+        match self.core.begin_sources(&sources_id, request, Some(sink)) {
+            Ok(call) => {
+                let (found, requests) = (self.found.clone(), self.requests.clone());
+                std::thread::spawn(move || {
+                    let done = call.run();
+                    found.lock().unwrap_or_else(|e| e.into_inner()).done = Some((search, done));
+                    let _ = requests.send(CoreRequest::SourcesProgress);
+                });
+            }
+            Err(e) => {
+                if let Some(session) = &mut self.sources {
+                    session.searching = false;
+                    session.note = Some(e.to_string());
+                }
+                self.show_sources();
+            }
+        }
+    }
+
+    /// The search has releases to show, or has ended.
+    fn sources_progress(&mut self) {
+        let (partial, done) = {
+            let mut found = self.found.lock().unwrap_or_else(|e| e.into_inner());
+            (found.partial.take(), found.done.take())
+        };
+        let current = self.sources.as_ref().map(|s| s.search);
+        if let Some((search, releases)) = partial {
+            if let Some(session) = self
+                .sources
+                .as_mut()
+                .filter(|s| s.search == search && s.searching)
+            {
+                session.releases = releases;
+            }
+        }
+        if let Some((search, done)) = done {
+            // Settled whoever still looks: the add-on's standing depends on it.
+            let result = self.core.finish_sources(done);
+            if let Some(session) = self.sources.as_mut().filter(|s| s.search == search) {
+                session.searching = false;
+                match result {
+                    Ok(releases) => session.releases = releases,
+                    Err(e) => session.note = Some(e.to_string()),
+                }
+            }
+        }
+        if current.is_some() {
+            self.show_sources();
+        }
+    }
+
+    fn show_sources(&self) {
+        let Some(session) = &self.sources else {
+            return;
+        };
+        let rows = sources::listed(session.releases.clone(), &session.refused)
+            .into_iter()
+            .map(|release| ReleaseRow {
+                line: sources::release_line(&release),
+                note: session.tried.get(&release.info_hash).cloned().or_else(|| {
+                    session
+                        .refused
+                        .get(&release.info_hash)
+                        .map(|why| format!("Refused before: {why}"))
+                }),
+                info_hash: release.info_hash,
+                name: release.name,
+            })
+            .collect();
+        self.send(CoreEvent::Sources {
+            title: session.heading.clone(),
+            rows,
+            searching: session.searching,
+            note: session.note.clone(),
+        });
+    }
+
+    /// Play the release chosen, or the next one that will play.
+    fn play_release(&mut self, info_hash: &str) {
+        let Some(session) = &mut self.sources else {
+            return;
+        };
+        session.note = None;
+        let listed = sources::listed(session.releases.clone(), &session.refused);
+        let Some(pick) = listed.iter().find(|r| r.info_hash == info_hash).cloned() else {
+            return;
+        };
+        let candidates = sources::candidates(&listed, &pick, &session.tried, &session.refused);
+        self.cancel.store(false, Ordering::SeqCst);
+        // Whatever plays makes way, and with it its stream.
+        self.leave_stream();
+        let began = Instant::now();
+        let outcome = sources::first_playable(
+            &mut ReleaseTries {
+                service: self,
+                began,
+            },
+            &candidates,
+        );
+        match outcome {
+            Ok((_, prepared)) => self.start_prepared(prepared),
+            Err(ended) => {
+                let left = matches!(&ended, TryError::Ended(why) if why == "the player was left");
+                if let Some(session) = &mut self.sources {
+                    let (TryError::Unavailable(why) | TryError::Busy(why) | TryError::Ended(why)) =
+                        ended;
+                    session.note = (!left).then_some(why);
+                }
+                self.show_sources();
+            }
+        }
+    }
+
+    /// Hand a prepared playback to the player.
+    fn start_prepared(&mut self, prepared: PreparedPlayback) {
+        if let Err(e) = self.core.start_prepared_playback(&prepared) {
+            self.leave_stream();
+            return self.fail("play", e);
+        }
+        if let Err(e) = self.core.player.play() {
+            self.leave_stream();
+            return self.fail("play", CoreError::Player(e));
+        }
+        let (addon_id, item_id) = self
+            .sources
+            .as_ref()
+            .map(|s| s.title.clone())
+            .unwrap_or_default();
+        self.send(CoreEvent::PlaybackStarted {
+            session_id: prepared.session_id.0,
+            addon_id,
+            item_id,
+            url: prepared.source.url.clone(),
+            subtitles: prepared
+                .source
+                .subtitles
+                .iter()
+                .map(|t| t.label.clone().unwrap_or_else(|| t.lang.clone()))
+                .collect(),
+        });
+        self.send(CoreEvent::Playback(self.snapshot()));
+    }
+
+    /// One call to the companion, read as JSON.
+    fn ask_companion(&self, method: &str, arg: &str) -> Result<serde_json::Value, TryError> {
+        let companion = self
+            .companion
+            .as_ref()
+            .ok_or_else(|| TryError::Ended(COMPANION_MISSING.into()))?;
+        match companion.call(method, arg) {
+            Ok(answer) => {
+                serde_json::from_str(&answer).map_err(|_| TryError::Ended(COMPANION_SILENT.into()))
+            }
+            Err(CompanionError::Missing) => Err(TryError::Ended(COMPANION_MISSING.into())),
+            Err(CompanionError::Failed(_)) => Err(TryError::Ended(COMPANION_SILENT.into())),
+        }
+    }
+
+    /// Stop the companion stream that plays, if one does.
+    fn leave_stream(&mut self) {
+        if let (Some(stream), Some(companion)) = (self.stream.take(), &self.companion) {
+            let _ = companion.call("stop", &stream);
+        }
+    }
+
+    /// While a companion stream plays, read what it is doing about once a
+    /// second and pass it on.
+    fn stream_details(&mut self) {
+        let Some(stream) = self.stream.clone() else {
+            return;
+        };
+        self.ticks += 1;
+        if self.ticks % DETAILS_EVERY_TICKS != 0 {
+            return;
+        }
+        let lines = match self.ask_companion("panel", &stream) {
+            Ok(answer) => match answer["lines"].as_array() {
+                Some(lines) => lines
+                    .iter()
+                    .filter_map(|l| l.as_str().map(str::to_owned))
+                    .collect(),
+                None => vec!["Stream   the companion no longer has this stream".to_owned()],
+            },
+            Err(_) => vec!["Stream   no answer from the companion".to_owned()],
+        };
+        self.send(CoreEvent::StreamDetails { lines });
+    }
+
+    /// Wait until the stream `id` can be opened (its status names the
+    /// file), and say where a player reads it.
+    fn await_stream(&mut self, id: &str) -> Result<String, TryError> {
+        let began = Instant::now();
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(TryError::Ended("the player was left".into()));
+            }
+            let status = self.ask_companion("status", id)?;
+            if status.get("error").is_some() {
+                return Err(TryError::Unavailable("The stream stopped".into()));
+            }
+            if status["state"] == "dead" {
+                return Err(TryError::Unavailable(
+                    dead_sentence(status["dead_reason"].as_str()).into(),
+                ));
+            }
+            if !status["file_bytes"].is_null() {
+                break;
+            }
+            let stage = status["stage"].as_str();
+            self.send(CoreEvent::Preparing {
+                line: companion_progress(&status),
+            });
+            if began.elapsed() >= COMPANION_START_LIMIT {
+                return Err(match stage {
+                    // The next release would wait for the same Tor.
+                    Some("tor") => TryError::Ended("Tor did not connect within a minute".into()),
+                    _ => TryError::Unavailable("This release did not start within a minute".into()),
+                });
+            }
+            std::thread::sleep(COMPANION_POLL);
+        }
+        let address = self.ask_companion("address", id)?;
+        address["url"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| TryError::Unavailable("The stream stopped".into()))
+    }
+}
+
+/// The tries of one choice, made with the service's core and companion.
+struct ReleaseTries<'a, B: PlayerBackend> {
+    service: &'a mut CoreService<B>,
+    began: Instant,
+}
+
+impl<B: PlayerBackend + Send + 'static> Tries for ReleaseTries<'_, B> {
+    type Prepared = PreparedPlayback;
+
+    fn prepare(&mut self, release: &Release) -> Result<PreparedPlayback, TryError> {
+        let service = &mut *self.service;
+        let Some(session) = &service.sources else {
+            return Err(TryError::Ended("the player was left".into()));
+        };
+        let (debrid_id, title) = (session.debrid_id.clone(), session.title.clone());
+        let (season, episode, runtime_secs) =
+            (session.season, session.episode, session.runtime_secs);
+        // The companion runs one stream, and this app is its only host:
+        // anything it still runs has nobody watching it.
+        if service.companion.is_some() {
+            if let Ok(list) = service.ask_companion("list", "") {
+                for stream in list["streams"].as_array().into_iter().flatten() {
+                    if let (Some(id), Some(companion)) =
+                        (stream["stream_id"].as_str(), &service.companion)
+                    {
+                        let _ = companion.call("stop", id);
+                    }
+                }
+            }
+        }
+        let capabilities = PlaybackCapabilities::desktop(
+            service.core.player.backend(),
+            service.companion.is_some(),
+        );
+        let mut prepared = service
+            .core
+            .prepare_release(
+                &debrid_id,
+                release,
+                season,
+                episode,
+                runtime_secs,
+                (&title.0, &title.1),
+                capabilities,
+            )
+            .map_err(|e| match e {
+                CoreError::Unavailable { reason, .. } => TryError::Unavailable(reason),
+                CoreError::Provider(e) if e.code == AddonErrorCode::Quota => {
+                    TryError::Busy(e.message)
+                }
+                other => TryError::Ended(other.to_string()),
+            })?;
+        if prepared.source.protocol != Protocol::Companion {
+            return Ok(prepared);
+        }
+        let Some(id) = Protocol::companion_stream_id(&prepared.source.url).map(str::to_owned)
+        else {
+            let _ = service.core.stop_playback(prepared.session_id);
+            return Err(TryError::Unavailable("The stream stopped".into()));
+        };
+        match service.await_stream(&id) {
+            Ok(address) => {
+                // The player reads where the companion serves the stream.
+                prepared.source.url = address;
+                service.stream = Some(id);
+                service.ticks = 0;
+                Ok(prepared)
+            }
+            Err(e) => {
+                // No playback comes of it: neither its session nor its
+                // stream has anybody left.
+                let _ = service.core.stop_playback(prepared.session_id);
+                if let Some(companion) = &service.companion {
+                    let _ = companion.call("stop", &id);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn failed(&mut self, release: &Release, reason: &str) {
+        if let Some(session) = &mut self.service.sources {
+            session
+                .tried
+                .insert(release.info_hash.clone(), reason.to_owned());
+        }
+        self.service.show_sources();
+    }
+
+    fn progress(&mut self, line: &str) {
+        self.service.send(CoreEvent::Preparing {
+            line: line.to_owned(),
+        });
+    }
+
+    fn wanted(&self) -> bool {
+        !self.service.cancel.load(Ordering::SeqCst)
+    }
+
+    fn now(&self) -> Duration {
+        self.began.elapsed()
+    }
+
+    fn pause(&mut self, time: Duration) {
+        // In steps, so that leaving ends the wait.
+        let until = Instant::now() + time;
+        while Instant::now() < until && self.wanted() {
+            std::thread::sleep(Duration::from_millis(50).min(until - Instant::now()));
         }
     }
 }

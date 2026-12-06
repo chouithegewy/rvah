@@ -54,7 +54,12 @@ pub struct SocketCompanion {
 
 impl SocketCompanion {
     pub fn new(socket: PathBuf, start: Option<Start>) -> Self {
-        Self { socket, start, starting: Mutex::new(()), start_wait: START_WAIT }
+        Self {
+            socket,
+            start,
+            starting: Mutex::new(()),
+            start_wait: START_WAIT,
+        }
     }
 
     /// One call to a companion that is running.
@@ -79,7 +84,10 @@ impl Companion for SocketCompanion {
         // Only the kind of a failure is passed on: its text can name paths.
         let failed = |e: std::io::Error| CompanionError::Failed(format!("{:?}", e.kind()));
         let not_running = |e: &std::io::Error| {
-            matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
         };
         match self.ask(method, arg) {
             Ok(answer) => return Ok(answer),
@@ -101,7 +109,9 @@ impl Companion for SocketCompanion {
         loop {
             match self.ask(method, arg) {
                 Ok(answer) => return Ok(answer),
-                Err(e) if !not_running(&e) || began.elapsed() >= self.start_wait => return Err(failed(e)),
+                Err(e) if !not_running(&e) || began.elapsed() >= self.start_wait => {
+                    return Err(failed(e))
+                }
                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
             }
         }
@@ -110,7 +120,11 @@ impl Companion for SocketCompanion {
 
 /// The companion's program: named by `RVAH_TOR_DESKTOP`, else beside this
 /// app's own program, else on the path.
-pub fn companion_program(named: Option<OsString>, beside: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
+pub fn companion_program(
+    named: Option<OsString>,
+    beside: Option<&Path>,
+    path: Option<OsString>,
+) -> Option<PathBuf> {
     const NAME: &str = "rvah-tor-desktop";
     if let Some(named) = named.filter(|n| !n.is_empty()) {
         return Some(PathBuf::from(named));
@@ -118,7 +132,11 @@ pub fn companion_program(named: Option<OsString>, beside: Option<&Path>, path: O
     beside
         .map(|dir| dir.join(NAME))
         .into_iter()
-        .chain(path.iter().flat_map(|path| std::env::split_paths(path).map(|dir| dir.join(NAME)).collect::<Vec<_>>()))
+        .chain(path.iter().flat_map(|path| {
+            std::env::split_paths(path)
+                .map(|dir| dir.join(NAME))
+                .collect::<Vec<_>>()
+        }))
         .find(|candidate| candidate.is_file())
 }
 
@@ -153,7 +171,8 @@ mod tests {
     use std::sync::Arc;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rvah-ui-companion-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rvah-ui-companion-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -165,7 +184,9 @@ mod tests {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
                 let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let answer = serde_json::json!({"asked": asked["method"], "with": asked["arg"]});
                 stream.write_all(format!("{answer}\n").as_bytes()).unwrap();
@@ -191,7 +212,10 @@ mod tests {
     fn without_a_companion_or_its_program_it_is_missing() {
         let dir = temp("missing");
         let companion = SocketCompanion::new(dir.join("control.sock"), None);
-        assert!(matches!(companion.call("list", ""), Err(CompanionError::Missing)));
+        assert!(matches!(
+            companion.call("list", ""),
+            Err(CompanionError::Missing)
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -219,19 +243,34 @@ mod tests {
     fn one_that_cannot_be_started_is_missing_and_one_that_never_listens_has_failed() {
         let dir = temp("nostart");
         let cannot = SocketCompanion::new(dir.join("a.sock"), Some(Box::new(|| false)));
-        assert!(matches!(cannot.call("list", ""), Err(CompanionError::Missing)));
+        assert!(matches!(
+            cannot.call("list", ""),
+            Err(CompanionError::Missing)
+        ));
         let mut silent = SocketCompanion::new(dir.join("b.sock"), Some(Box::new(|| true)));
         silent.start_wait = Duration::from_millis(300);
-        assert!(matches!(silent.call("list", ""), Err(CompanionError::Failed(_))));
+        assert!(matches!(
+            silent.call("list", ""),
+            Err(CompanionError::Failed(_))
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn the_socket_is_where_the_companion_puts_it() {
         let os = |s: &str| Some(OsString::from(s));
-        assert_eq!(socket_path(os("/run/user/1"), os("/d"), os("/h")), Some("/run/user/1/rvah-tor/control.sock".into()));
-        assert_eq!(socket_path(None, os("/d"), os("/h")), Some("/d/rvah-tor/control.sock".into()));
-        assert_eq!(socket_path(os(""), os(""), os("/h")), Some("/h/.local/share/rvah-tor/control.sock".into()));
+        assert_eq!(
+            socket_path(os("/run/user/1"), os("/d"), os("/h")),
+            Some("/run/user/1/rvah-tor/control.sock".into())
+        );
+        assert_eq!(
+            socket_path(None, os("/d"), os("/h")),
+            Some("/d/rvah-tor/control.sock".into())
+        );
+        assert_eq!(
+            socket_path(os(""), os(""), os("/h")),
+            Some("/h/.local/share/rvah-tor/control.sock".into())
+        );
         assert_eq!(socket_path(None, None, None), None);
     }
 
@@ -244,11 +283,20 @@ mod tests {
         let os = |p: &Path| Some(p.as_os_str().to_owned());
         assert_eq!(companion_program(None, Some(&beside), os(&on_path)), None);
         std::fs::write(on_path.join("rvah-tor-desktop"), "").unwrap();
-        assert_eq!(companion_program(None, Some(&beside), os(&on_path)), Some(on_path.join("rvah-tor-desktop")));
+        assert_eq!(
+            companion_program(None, Some(&beside), os(&on_path)),
+            Some(on_path.join("rvah-tor-desktop"))
+        );
         std::fs::write(beside.join("rvah-tor-desktop"), "").unwrap();
-        assert_eq!(companion_program(None, Some(&beside), os(&on_path)), Some(beside.join("rvah-tor-desktop")));
+        assert_eq!(
+            companion_program(None, Some(&beside), os(&on_path)),
+            Some(beside.join("rvah-tor-desktop"))
+        );
         let named = dir.join("elsewhere");
-        assert_eq!(companion_program(os(&named), Some(&beside), os(&on_path)), Some(named));
+        assert_eq!(
+            companion_program(os(&named), Some(&beside), os(&on_path)),
+            Some(named)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

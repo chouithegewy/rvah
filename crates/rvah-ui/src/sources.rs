@@ -54,17 +54,29 @@ pub fn release_line(release: &Release) -> String {
         n => format!("{n} seeders"),
     });
     let origin = release.origin.clone().filter(|o| !o.trim().is_empty());
-    [resolution(&release.name).map(str::to_owned), size, seeders, origin]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ")
+    [
+        resolution(&release.name).map(str::to_owned),
+        size,
+        seeders,
+        origin,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 /// "Acme Corp · S01E02" for an episode, else the title.
-pub fn sources_title(title: &str, series: Option<&str>, season: Option<u32>, episode: Option<u32>) -> String {
+pub fn sources_title(
+    title: &str,
+    series: Option<&str>,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> String {
     match (series, season, episode) {
-        (Some(series), Some(season), Some(episode)) => format!("{series} · S{season:02}E{episode:02}"),
+        (Some(series), Some(season), Some(episode)) => {
+            format!("{series} · S{season:02}E{episode:02}")
+        }
         _ => title.to_owned(),
     }
 }
@@ -131,7 +143,10 @@ pub trait Tries {
 }
 
 /// Try `candidates` in order until one plays.
-pub fn first_playable<T: Tries>(tries: &mut T, candidates: &[Release]) -> Result<(Release, T::Prepared), TryError> {
+pub fn first_playable<T: Tries>(
+    tries: &mut T,
+    candidates: &[Release],
+) -> Result<(Release, T::Prepared), TryError> {
     let mut last: Option<String> = None;
     let mut last_start: Option<Duration> = None;
     for (index, release) in candidates.iter().enumerate() {
@@ -159,7 +174,10 @@ pub fn first_playable<T: Tries>(tries: &mut T, candidates: &[Release]) -> Result
                 // Not a verdict on the release: ask again, a little later.
                 Err(TryError::Busy(why)) => match waits.next() {
                     Some(wait) => {
-                        tries.progress(&format!("The service is busy; trying again in {} s…", wait.as_secs()));
+                        tries.progress(&format!(
+                            "The service is busy; trying again in {} s…",
+                            wait.as_secs()
+                        ));
                         tries.pause(*wait);
                     }
                     None => return Err(TryError::Busy(why)),
@@ -184,13 +202,23 @@ mod tests {
     use super::*;
 
     fn release(hash: &str) -> Release {
-        Release { name: format!("Film {hash}"), info_hash: hash.into(), size_bytes: None, seeders: None, origin: None, trackers: vec![] }
+        Release {
+            name: format!("Film {hash}"),
+            info_hash: hash.into(),
+            size_bytes: None,
+            seeders: None,
+            origin: None,
+            trackers: vec![],
+        }
     }
     fn hashes(list: &[Release]) -> Vec<&str> {
         list.iter().map(|r| r.info_hash.as_str()).collect()
     }
     fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -215,9 +243,15 @@ mod tests {
 
     #[test]
     fn an_episode_is_headed_by_its_series_and_number() {
-        assert_eq!(sources_title("Pilot", Some("Acme Corp"), Some(1), Some(2)), "Acme Corp · S01E02");
+        assert_eq!(
+            sources_title("Pilot", Some("Acme Corp"), Some(1), Some(2)),
+            "Acme Corp · S01E02"
+        );
         assert_eq!(sources_title("A Film", None, None, None), "A Film");
-        assert_eq!(sources_title("Pilot", Some("Acme Corp"), Some(1), None), "Pilot");
+        assert_eq!(
+            sources_title("Pilot", Some("Acme Corp"), Some(1), None),
+            "Pilot"
+        );
     }
 
     #[test]
@@ -229,16 +263,31 @@ mod tests {
 
     #[test]
     fn a_choice_tries_the_pick_then_those_below_then_those_above() {
-        let all: Vec<Release> = ["a", "b", "c", "d", "e"].iter().map(|h| release(h)).collect();
-        assert_eq!(hashes(&candidates(&all, &release("c"), &map(&[]), &map(&[]))), ["c", "d", "e", "a", "b"]);
+        let all: Vec<Release> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|h| release(h))
+            .collect();
+        assert_eq!(
+            hashes(&candidates(&all, &release("c"), &map(&[]), &map(&[]))),
+            ["c", "d", "e", "a", "b"]
+        );
         // What failed or was refused is left out, except the pick itself.
         let tried = map(&[("d", "no peers"), ("c", "failed once")]);
         let refused = map(&[("a", "refused")]);
-        assert_eq!(hashes(&candidates(&all, &release("c"), &tried, &refused)), ["c", "e", "b"]);
+        assert_eq!(
+            hashes(&candidates(&all, &release("c"), &tried, &refused)),
+            ["c", "e", "b"]
+        );
         // A pick that is not listed is still tried, before everything.
-        assert_eq!(hashes(&candidates(&all, &release("z"), &map(&[]), &map(&[])))[..2], ["z", "a"]);
+        assert_eq!(
+            hashes(&candidates(&all, &release("z"), &map(&[]), &map(&[])))[..2],
+            ["z", "a"]
+        );
         let many: Vec<Release> = (0..100).map(|i| release(&format!("h{i}"))).collect();
-        assert_eq!(candidates(&many, &release("h50"), &map(&[]), &map(&[])).len(), RELEASES_PER_CHOICE);
+        assert_eq!(
+            candidates(&many, &release("h50"), &map(&[]), &map(&[])).len(),
+            RELEASES_PER_CHOICE
+        );
     }
 
     /// Answers by script: what each call to `prepare` gives.
@@ -252,7 +301,14 @@ mod tests {
     }
     impl Script {
         fn new(answers: Vec<Result<u32, TryError>>) -> Self {
-            Self { answers, asked: vec![], failed: vec![], lines: vec![], clock: Duration::ZERO, leave_after: None }
+            Self {
+                answers,
+                asked: vec![],
+                failed: vec![],
+                lines: vec![],
+                clock: Duration::ZERO,
+                leave_after: None,
+            }
         }
     }
     impl Tries for Script {
@@ -262,7 +318,8 @@ mod tests {
             self.answers.remove(0)
         }
         fn failed(&mut self, release: &Release, reason: &str) {
-            self.failed.push((release.info_hash.clone(), reason.to_string()));
+            self.failed
+                .push((release.info_hash.clone(), reason.to_string()));
         }
         fn progress(&mut self, line: &str) {
             self.lines.push(line.to_string());
@@ -290,12 +347,21 @@ mod tests {
         let mut script = Script::new(vec![unavailable("no peers"), unavailable("refused"), Ok(7)]);
         let (played, prepared) = first_playable(&mut script, &all).unwrap();
         assert_eq!((played.info_hash.as_str(), prepared), ("c", 7));
-        assert_eq!(script.failed, [("a".to_string(), "no peers".to_string()), ("b".to_string(), "refused".to_string())]);
+        assert_eq!(
+            script.failed,
+            [
+                ("a".to_string(), "no peers".to_string()),
+                ("b".to_string(), "refused".to_string())
+            ]
+        );
         let at: Vec<u64> = script.asked.iter().map(|(_, t)| t.as_secs()).collect();
         assert_eq!(at, [0, 1, 2]);
         assert_eq!(
             script.lines,
-            ["That release can't play; trying another (2 of 3)…", "That release can't play; trying another (3 of 3)…"]
+            [
+                "That release can't play; trying another (2 of 3)…",
+                "That release can't play; trying another (3 of 3)…"
+            ]
         );
     }
 
@@ -303,8 +369,14 @@ mod tests {
     fn when_none_plays_the_last_reason_is_given() {
         let all = [release("a"), release("b")];
         let mut script = Script::new(vec![unavailable("no peers"), unavailable("no video")]);
-        assert_eq!(first_playable(&mut script, &all).unwrap_err(), TryError::Unavailable("no video".into()));
-        assert_eq!(first_playable(&mut Script::new(vec![]), &[]).unwrap_err(), TryError::Ended("no release to try".into()));
+        assert_eq!(
+            first_playable(&mut script, &all).unwrap_err(),
+            TryError::Unavailable("no video".into())
+        );
+        assert_eq!(
+            first_playable(&mut Script::new(vec![]), &[]).unwrap_err(),
+            TryError::Ended("no release to try".into())
+        );
     }
 
     #[test]
@@ -319,7 +391,10 @@ mod tests {
         assert_eq!(script.lines[0], "The service is busy; trying again in 2 s…");
         // Busy a fourth time: the choice ends, and no other release is tried.
         let mut script = Script::new(vec![busy(), busy(), busy(), busy()]);
-        assert_eq!(first_playable(&mut script, &all).unwrap_err(), TryError::Busy("busy".into()));
+        assert_eq!(
+            first_playable(&mut script, &all).unwrap_err(),
+            TryError::Busy("busy".into())
+        );
         assert_eq!(script.asked.len(), 4);
         assert!(script.asked.iter().all(|(hash, _)| hash == "a"));
     }
@@ -328,11 +403,17 @@ mod tests {
     fn nothing_more_is_tried_once_it_has_ended_or_nobody_waits() {
         let all = [release("a"), release("b")];
         let mut script = Script::new(vec![Err(TryError::Ended("the companion is down".into()))]);
-        assert_eq!(first_playable(&mut script, &all).unwrap_err(), TryError::Ended("the companion is down".into()));
+        assert_eq!(
+            first_playable(&mut script, &all).unwrap_err(),
+            TryError::Ended("the companion is down".into())
+        );
         assert_eq!(script.asked.len(), 1);
         let mut script = Script::new(vec![unavailable("no peers"), Ok(1)]);
         script.leave_after = Some(1);
-        assert!(matches!(first_playable(&mut script, &all), Err(TryError::Ended(_))));
+        assert!(matches!(
+            first_playable(&mut script, &all),
+            Err(TryError::Ended(_))
+        ));
         assert_eq!(script.asked.len(), 1);
     }
 }

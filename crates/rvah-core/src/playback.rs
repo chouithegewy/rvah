@@ -62,6 +62,15 @@ impl PlaybackCapabilities {
         }
     }
 
+    /// What the desktop app plays with `backend`: as [`Self::for_backend`],
+    /// and the companion's streams when there is a way to a companion.
+    pub fn desktop(backend: &impl PlayerBackend, companion: bool) -> Self {
+        Self {
+            companion,
+            ..Self::for_backend(backend)
+        }
+    }
+
     pub(crate) fn supports(self, protocol: Protocol) -> bool {
         match protocol {
             Protocol::Http | Protocol::Https => self.progressive_http,
