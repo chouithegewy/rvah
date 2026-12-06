@@ -1,5 +1,11 @@
 package com.rvah.tv
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
+import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -8,7 +14,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.rvah_android.CompanionAnswer
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class DebugPanelTest {
     private fun circuit(id: Int, peers: Int, bytes: Long) = JSONObject()
         .put("id", id).put("peers", peers).put("connecting", 0).put("received_bytes", bytes)
@@ -28,13 +36,15 @@ class DebugPanelTest {
         .put("circuits", JSONArray().put(circuit(1, 2, 10_485_760)).put(circuit(2, 1, 2_097_152)).put(circuit(5, 0, 0)))
         .apply(change).toString()
 
+    private fun read(json: String, atMs: Long) = StreamRead.of(CompanionAnswer.Json(json), atMs)
+
     private val waiting = StartClock(tryBeganMs = 0, handedOverMs = 21_000, firstPictureMs = null, limitMs = 60_000)
     private val player = PlayerNumbers(bufferedAheadMs = 6_400, budgetBytes = 15 * 1024 * 1024, stalls = 0)
 
     @Test
     fun twoReadingsASecondApartGiveTheLinesOfTheDesign() {
         val panel = DebugPanel()
-        panel.lines(StreamReading.parse(status(), 33_000), 33_000, waiting, player)
+        panel.lines(read(status(), 33_000), 33_000, waiting, player)
         val second = status {
             put("received_bytes", 104_857_600L + 6_081_741)
             put("circuits", JSONArray().put(circuit(1, 2, 10_485_760 + 325_059)).put(circuit(2, 1, 2_097_152 + 20_972)).put(circuit(5, 0, 0)))
@@ -48,20 +58,20 @@ class DebugPanelTest {
                 "Circuits 3 · 2 swapped · 1 ejected · 0 replaced for bad blocks",
                 "  1 0.31   2 0.02   5 ..",
             ),
-            panel.lines(StreamReading.parse(second, 34_000), 34_000, waiting, player),
+            panel.lines(read(second, 34_000), 34_000, waiting, player),
         )
     }
 
     @Test
     fun afterTheFirstPictureTheStartLineSaysHowLongItTook() {
         val clock = waiting.copy(firstPictureMs = 41_500)
-        val lines = DebugPanel().lines(StreamReading.parse(status(), 50_000), 50_000, clock, player)
+        val lines = DebugPanel().lines(read(status(), 50_000), 50_000, clock, player)
         assertEquals("Start    first picture after 41 s · file known after 21 s · 20.0 GiB · pieces 16 MiB · 22.4 Mbit/s", lines[0])
     }
 
     @Test
     fun theFirstReadingHasNoRates() {
-        val lines = DebugPanel().lines(StreamReading.parse(status(), 22_000), 22_000, waiting, player)
+        val lines = DebugPanel().lines(read(status(), 22_000), 22_000, waiting, player)
         assertEquals("Network  — MiB/s in, needs 2.7 · thrown away 12 MiB · 31 of 190 peers", lines[2])
         assertEquals("  1 new    2 new    5 new", lines[5])
     }
@@ -69,7 +79,7 @@ class DebugPanelTest {
     @Test
     fun aCircuitWithPeersThatBringsNothingForFiveSecondsShowsAsQuiet() {
         val panel = DebugPanel()
-        fun at(ms: Long, json: String = status()) = panel.lines(StreamReading.parse(json, ms), ms, waiting, player)[5]
+        fun at(ms: Long, json: String = status()) = panel.lines(read(json, ms), ms, waiting, player)[5]
         at(0)
         assertEquals("  1 0.00   2 0.00   5 ..", at(4_000))
         assertEquals("  1 --     2 --     5 ..", at(5_000))
@@ -82,13 +92,13 @@ class DebugPanelTest {
     @Test
     fun circuitsThatComeGoOrStartOverNeverGiveARateBelowNothing() {
         val panel = DebugPanel()
-        panel.lines(StreamReading.parse(status(), 0), 0, waiting, player)
+        panel.lines(read(status(), 0), 0, waiting, player)
         val changed = status {
             put("received_bytes", 1000)
             put("tunnels", 2)
             put("circuits", JSONArray().put(circuit(2, 1, 4096)).put(circuit(9, 1, 8192)))
         }
-        val lines = panel.lines(StreamReading.parse(changed, 1_000), 1_000, waiting, player)
+        val lines = panel.lines(read(changed, 1_000), 1_000, waiting, player)
         assertTrue(lines[2], lines[2].startsWith("Network  — MiB/s in"))
         assertEquals("  2 new    9 new", lines[5])
         assertFalse(lines.any { it.contains("-0.") || it.contains("−") })
@@ -101,8 +111,8 @@ class DebugPanelTest {
             put("tunnels", 10)
             put("circuits", JSONArray().apply { (1..10).forEach { put(circuit(it, 0, 0)) } })
         }
-        panel.lines(StreamReading.parse(many, 0), 0, waiting, player)
-        val lines = panel.lines(StreamReading.parse(many, 1_000), 1_000, waiting, player)
+        panel.lines(read(many, 0), 0, waiting, player)
+        val lines = panel.lines(read(many, 1_000), 1_000, waiting, player)
         assertEquals(7, lines.size)
         assertEquals("  1 ..     2 ..     3 ..     4 ..     5 ..     6 ..     7 ..     8 ..", lines[5])
         assertEquals("  9 ..    10 ..", lines[6])
@@ -112,8 +122,8 @@ class DebugPanelTest {
     fun aCompanionFromBeforeTheDisplayShowsWhatItHas() {
         val old = status { remove("piece_bytes"); remove("received_bytes"); remove("circuits") }
         val panel = DebugPanel()
-        panel.lines(StreamReading.parse(old, 30_000), 30_000, waiting, player)
-        val lines = panel.lines(StreamReading.parse(old, 31_000), 31_000, waiting, player)
+        panel.lines(read(old, 30_000), 30_000, waiting, player)
+        val lines = panel.lines(read(old, 31_000), 31_000, waiting, player)
         assertEquals("Start    31 s of 60 · file known after 21 s · 20.0 GiB · 22.4 Mbit/s", lines[0])
         assertTrue(lines[2], lines[2].startsWith("Network  — MiB/s in"))
         assertEquals("Circuits 3 · 2 swapped · 1 ejected · 0 replaced for bad blocks", lines[4])
@@ -123,11 +133,94 @@ class DebugPanelTest {
     @Test
     fun aCompanionThatDoesNotAnswerIsSaidNotGuessed() {
         val panel = DebugPanel()
-        panel.lines(StreamReading.parse(status(), 30_000), 30_000, waiting, player)
+        panel.lines(read(status(), 30_000), 30_000, waiting, player)
         assertEquals(
             listOf("Start    32 s of 60 · file known after 21 s", "Stream   no answer from the RVAH Tor app"),
-            panel.lines(null, 32_000, waiting, player),
+            panel.lines(StreamRead.NoAnswer, 32_000, waiting, player),
         )
+    }
+
+    @Test
+    fun aStreamThatDiedIsSaidToHaveStopped() {
+        // A dead stream's numbers are all nothing: shown as they are, they read as a calm stream without peers.
+        val dead = status { put("state", "dead"); put("dead_reason", "stalled"); put("buffered_s", 0.0); put("peers_live", 0) }
+        assertEquals(
+            listOf(
+                "Start    40 s of 60 · file known after 21 s · 20.0 GiB · pieces 16 MiB · 22.4 Mbit/s",
+                "Stream   stopped: The stream stopped",
+            ),
+            DebugPanel().lines(read(dead, 40_000), 40_000, waiting, player),
+        )
+        val noPeers = status { put("state", "dead"); put("dead_reason", "no_peers") }
+        assertEquals("Stream   stopped: No peers for this release", DebugPanel().lines(read(noPeers, 0), 0, waiting, player)[1])
+    }
+
+    @Test
+    fun aStreamTheCompanionNoLongerHasIsNotCalledNoAnswer() {
+        val gone = read("""{"error":{"code":"unknown_stream","message":"Unknown stream"}}""", 0)
+        assertEquals(StreamRead.Gone, gone)
+        assertEquals(
+            listOf("Start    30 s of 60 · file known after 21 s", "Stream   the RVAH Tor app no longer has this stream"),
+            DebugPanel().lines(gone, 30_000, waiting, player),
+        )
+        assertEquals(StreamRead.NoAnswer, StreamRead.of(null, 0))
+        assertEquals(StreamRead.NoAnswer, StreamRead.of(CompanionAnswer.Failed("DeadObjectException"), 0))
+        assertEquals(StreamRead.NoAnswer, StreamRead.of(CompanionAnswer.Missing, 0))
+        assertEquals(StreamRead.NoAnswer, StreamRead.of(CompanionAnswer.Json("not json"), 0))
+    }
+
+    private val ready get() = read(status(), 0)
+
+    @Test
+    fun theLinesAreShownOnceASecondWhileSwitchedOn() = runTest {
+        val shown = mutableListOf<List<String>>()
+        var asked = 0
+        val job = backgroundScope.launch {
+            watchStreamDetails({ asked += 1; ready }, { true }, { waiting }, { player }, { currentTime }, { shown += it })
+        }
+        advanceTimeBy(3_500)
+        job.cancel()
+        assertEquals(4, asked)
+        assertEquals(4, shown.size)
+        assertTrue(shown.all { it.size == 6 && it[1].startsWith("Stream   held") })
+    }
+
+    @Test
+    fun aCompanionThatHangsIsNotAskedAgainUntilItHasAnswered() = runTest {
+        val shown = mutableListOf<List<String>>()
+        var asked = 0
+        val hung = CompletableDeferred<StreamRead>()
+        val job = backgroundScope.launch {
+            watchStreamDetails(
+                { asked += 1; if (asked == 1) hung.await() else ready },
+                { true }, { waiting }, { player }, { currentTime }, { shown += it },
+            )
+        }
+        advanceTimeBy(10_000)
+        assertEquals("a call that hangs is not followed by more of them", 1, asked)
+        assertTrue(shown.isNotEmpty())
+        assertTrue(shown.all { it.last() == "Stream   no answer from the RVAH Tor app" })
+        hung.complete(ready)
+        advanceTimeBy(4_000)
+        job.cancel()
+        assertTrue(asked >= 2)
+        assertTrue(shown.last()[1], shown.last()[1].startsWith("Stream   held"))
+    }
+
+    @Test
+    fun switchedOffTheLinesGoAwayAndTheCompanionIsLeftAlone() = runTest {
+        val shown = mutableListOf<List<String>>()
+        var asked = 0
+        var on = true
+        val job = backgroundScope.launch {
+            watchStreamDetails({ asked += 1; ready }, { on }, { waiting }, { player }, { currentTime }, { shown += it })
+        }
+        advanceTimeBy(1_500)
+        on = false
+        advanceTimeBy(5_000)
+        job.cancel()
+        assertEquals(2, asked)
+        assertEquals(listOf(6, 6, 0), shown.map { it.size })
     }
 
     @Test
@@ -142,7 +235,7 @@ class DebugPanelTest {
 
     @Test
     fun smallPiecesAreGivenInKib() {
-        val lines = DebugPanel().lines(StreamReading.parse(status { put("piece_bytes", 262_144) }, 0), 0, waiting, player)
+        val lines = DebugPanel().lines(read(status { put("piece_bytes", 262_144) }, 0), 0, waiting, player)
         assertTrue(lines[0], lines[0].contains("pieces 256 KiB"))
     }
 

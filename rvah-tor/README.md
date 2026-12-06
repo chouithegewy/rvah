@@ -74,12 +74,18 @@ cargo build --release -p rvah-tor-desktop --offline --locked
 target/release/rvah-tor-desktop play 'magnet:?xt=urn:btih:…' --runtime-s 7200
 ```
 
-`LINK` is a magnet link or an info hash; its trackers, and any given with
-`--tracker`, go to the engine beside its own list. The stream is served on
+`LINK` is a magnet link or an info hash, or `-` to read it from standard
+input, which keeps it off the command line; its trackers, and any given with
+`--tracker`, go to the engine beside its own list. One runs at a time. The stream is served on
 a loopback address with byte ranges, behind a random path, to one reader at
-a time; mpv is started on it as soon as the file is known, and the stream is
-stopped and the cache emptied when the player ends. `--no-player` prints the
-address instead, for another player on the same machine. Tor's state is kept
+a time; mpv is started on it as soon as the file is known and reads the
+address from a file of the person's own, and the stream is stopped and the
+cache emptied when the player ends, on Ctrl-C, and when the program is killed
+or its terminal closes. `--no-player` prints the address instead, for another
+player on the same machine; `--player` hands another player the address as an
+argument, which others on the machine can read. A player that holds the
+stream open keeps it alive through a pause; a stream no player has open for
+ten minutes is stopped. Tor's state is kept
 under `~/.local/share/rvah-tor`, the cache under `~/.cache/rvah-tor`.
 
 What the stream is doing is drawn on mpv's screen once a second and printed
@@ -104,7 +110,7 @@ cargo fetch --locked
 cargo test --offline --locked
 cargo test --workspace --no-default-features --offline --locked
 cargo clippy --workspace --exclude librqbit --exclude librqbit-tracker-comms --all-targets --offline --locked -- -D warnings
-cargo fmt --check -p rvah-tor -p rvah-tor-cli -p rvah-tor-ffi
+cargo fmt --check -p rvah-tor -p rvah-tor-cli -p rvah-tor-desktop -p rvah-tor-ffi
 cargo build --release -p rvah-tor-cli --offline --locked
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_leakcheck.py
 ```

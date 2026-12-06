@@ -1,7 +1,19 @@
 package com.rvah.tv
 
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import uniffi.rvah_android.CompanionAnswer
 import java.util.Locale
+
+/** How often a companion stream's details are read while they are shown. */
+internal const val STREAM_DETAILS_EVERY_MS = 1_000L
+
+/** How long the companion is given to say how a stream stands. */
+internal const val STREAM_ANSWER_MS = 2_000L
 
 /** One circuit of a companion stream, at one reading. */
 internal data class CircuitReading(val id: Long, val peers: Int, val receivedBytes: Long)
@@ -13,6 +25,9 @@ internal data class CircuitReading(val id: Long, val peers: Int, val receivedByt
  */
 internal data class StreamReading(
     val atMs: Long,
+    /** The stream died; [deadReason] is the companion's word for why. */
+    val dead: Boolean,
+    val deadReason: String?,
     val fileBytes: Long?,
     val pieceBytes: Long?,
     val bitrateBps: Long?,
@@ -41,6 +56,8 @@ internal data class StreamReading(
             val circuits = o.optJSONArray("circuits")
             return StreamReading(
                 atMs = atMs,
+                dead = o.optString("state") == "dead",
+                deadReason = if (o.isNull("dead_reason")) null else o.optString("dead_reason"),
                 fileBytes = long("file_bytes"),
                 pieceBytes = long("piece_bytes"),
                 bitrateBps = long("bitrate_bps"),
@@ -64,6 +81,27 @@ internal data class StreamReading(
                     }
                 },
             )
+        }
+    }
+}
+
+/** What one look at a companion stream gave. */
+internal sealed interface StreamRead {
+    data class Status(val reading: StreamReading) : StreamRead
+
+    /** The companion answered, and it no longer has the stream. */
+    data object Gone : StreamRead
+
+    /** No answer in time, or none that can be read. */
+    data object NoAnswer : StreamRead
+
+    companion object {
+        /** [answer] to `status`, read at [atMs]; null when none came. */
+        fun of(answer: CompanionAnswer?, atMs: Long): StreamRead {
+            val json = (answer as? CompanionAnswer.Json)?.json ?: return NoAnswer
+            StreamReading.parse(json, atMs)?.let { return Status(it) }
+            val error = runCatching { JSONObject(json) }.getOrNull()?.optJSONObject("error")
+            return if (error != null) Gone else NoAnswer
         }
     }
 }
@@ -92,12 +130,17 @@ internal class DebugPanel {
     private var before: Pair<Long, Long>? = null
     private val circuits = HashMap<Long, Pair<Long, Long>>()
 
-    /**
-     * The lines for [now], or for a companion that gave no answer in time
-     * (null), at [nowMs] on the clock [clock] is counted on.
-     */
-    fun lines(now: StreamReading?, nowMs: Long, clock: StartClock, player: PlayerNumbers): List<String> {
-        if (now == null) return listOf(startLine(null, nowMs, clock), "Stream   no answer from the RVAH Tor app")
+    /** The lines for what one look gave, at [nowMs] on the clock [clock] is counted on. */
+    fun lines(read: StreamRead, nowMs: Long, clock: StartClock, player: PlayerNumbers): List<String> {
+        val now = when (read) {
+            is StreamRead.Status -> read.reading
+            StreamRead.Gone ->
+                return listOf(startLine(null, nowMs, clock), "Stream   the RVAH Tor app no longer has this stream")
+            StreamRead.NoAnswer ->
+                return listOf(startLine(null, nowMs, clock), "Stream   no answer from the RVAH Tor app")
+        }
+        // A dead stream's numbers are all nothing: shown, they would read as a calm stream without peers.
+        if (now.dead) return listOf(startLine(now, nowMs, clock), "Stream   stopped: ${deadSentence(now.deadReason)}")
         val stepS = before?.let { (_, atMs) -> (now.atMs - atMs) / 1000.0 }?.takeIf { it > 0 }
         // A total that fell is a stream that started over: no rate from that.
         val rate = before?.let { (bytes, _) ->
@@ -161,5 +204,42 @@ internal class DebugPanel {
         fun whole(value: Double) = decimals(value, 0)
         /** Bytes a second as MiB a second; a dash for none. */
         fun mibPerS(rate: Double?, places: Int) = rate?.let { decimals(it / MIB, places) } ?: "—"
+    }
+}
+
+/**
+ * While [shown] says the details are wanted, [ask] how the stream stands
+ * every [everyMs] and hand [show] the lines for it; when they are no longer
+ * wanted, hand it none, once. Runs until it is cancelled.
+ *
+ * [ask] is given [answerMs]. One that has not answered by then is not
+ * asked again until it has, so that calls to a companion that hangs do not
+ * pile up; the lines say meanwhile that no answer came.
+ */
+internal suspend fun watchStreamDetails(
+    ask: suspend () -> StreamRead,
+    shown: () -> Boolean,
+    clock: () -> StartClock,
+    player: () -> PlayerNumbers,
+    nowMs: () -> Long,
+    show: (List<String>) -> Unit,
+    everyMs: Long = STREAM_DETAILS_EVERY_MS,
+    answerMs: Long = STREAM_ANSWER_MS,
+): Unit = coroutineScope {
+    val panel = DebugPanel()
+    var pending: Deferred<StreamRead>? = null
+    var showing = false
+    while (true) {
+        if (shown()) {
+            val asked = pending?.takeIf { it.isActive } ?: async { ask() }
+            pending = asked
+            val read = withTimeoutOrNull(answerMs) { asked.await() } ?: StreamRead.NoAnswer
+            show(panel.lines(read, nowMs(), clock(), player()))
+            showing = true
+        } else if (showing) {
+            show(emptyList())
+            showing = false
+        }
+        delay(everyMs)
     }
 }

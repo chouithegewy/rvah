@@ -24,7 +24,6 @@ import androidx.media3.session.MediaSession
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -90,9 +89,6 @@ private const val PLAY_LOG_BYTES = 256 * 1024
 
 /** How long a stall's note waits for the companion to say how the stream stands. */
 private const val COMPANION_ANSWER_MS = 2_000L
-
-/** How often a companion stream's details are read while they are shown. */
-private const val STREAM_DETAILS_EVERY_MS = 1_000L
 
 /**
  * Activity-scoped Media3 player. Rust prepares and validates the source;
@@ -227,29 +223,25 @@ class RvahPlayerOwner(
         detailsJob = null
         val stream = spec.companionStream ?: return
         val channel = companion ?: return
-        val panel = DebugPanel()
         detailsJob = scope.launch {
-            var pending: Deferred<StreamReading?>? = null
-            while (isActive) {
-                if (streamDetails()) {
-                    val ask = pending?.takeIf { it.isActive } ?: async(Dispatchers.IO) {
-                        val answer = runCatching { channel.call("status", stream) }.getOrNull()
-                        (answer as? CompanionAnswer.Json)?.let { StreamReading.parse(it.json, SystemClock.elapsedRealtime()) }
+            watchStreamDetails(
+                ask = {
+                    withContext(Dispatchers.IO) {
+                        StreamRead.of(runCatching { channel.call("status", stream) }.getOrNull(), SystemClock.elapsedRealtime())
                     }
-                    pending = ask
-                    val reading = withTimeoutOrNull(COMPANION_ANSWER_MS) { ask.await() }
-                    val clock = StartClock(
+                },
+                shown = { streamDetails() },
+                clock = {
+                    StartClock(
                         tryBeganMs = tryBeganAtMs.takeIf { it > 0 } ?: requestedAtMs,
                         handedOverMs = handedOverAtMs,
                         firstPictureMs = firstPictureAtMs,
                     )
-                    val numbers = PlayerNumbers(player.totalBufferedDuration, bufferBytes, ui.stalls)
-                    ui = ui.copy(debug = panel.lines(reading, SystemClock.elapsedRealtime(), clock, numbers))
-                } else if (ui.debug.isNotEmpty()) {
-                    ui = ui.copy(debug = emptyList())
-                }
-                delay(STREAM_DETAILS_EVERY_MS)
-            }
+                },
+                player = { PlayerNumbers(player.totalBufferedDuration, bufferBytes, ui.stalls) },
+                nowMs = { SystemClock.elapsedRealtime() },
+                show = { lines -> ui = ui.copy(debug = lines) },
+            )
         }
     }
 
