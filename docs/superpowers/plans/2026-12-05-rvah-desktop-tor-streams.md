@@ -42,7 +42,7 @@ rvah-tor workspace `RUSTFLAGS="" CARGO_TARGET_DIR=/mnt/vrdata/rvah-tor-target ca
 - [x] **7. Wiring and delivery** (`crates/rvah-app/src/bootstrap.rs`): build the `SocketCompanion`, attach it to every
       add-on host (`.with_companion`) and hand it to the service. Build `rvah-app` and `rvah` (CLI), copy with
       `rvah-tor-desktop` to the second machine; install the add-on packages there.
-- [ ] Whole-branch review by a fresh reviewer; fix Critical and Important with a failing test first.
+- [x] Whole-branch review by a fresh reviewer; fix Critical and Important with a failing test first.
 
 ## Review of 2026-12-06 (a fresh reviewer, the desktop commits)
 
