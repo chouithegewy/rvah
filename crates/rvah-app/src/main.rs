@@ -2,6 +2,8 @@
 
 mod bootstrap;
 mod embedded_video;
+#[cfg(target_os = "linux")]
+mod xdisplay;
 
 use bootstrap::{bootstrap_with_player, default_data_dir, player_launch, wants_mpv_window};
 use embedded_video::EmbeddedVideo;
@@ -27,11 +29,24 @@ fn main() -> Result<(), String> {
             .with_title("RVAH"),
         ..Default::default()
     };
+    // A Wayland session whose launcher did not pass `DISPLAY` on usually
+    // runs Xwayland all the same: name it, before anything else runs, for
+    // the window and for the player that is started later.
+    #[cfg(target_os = "linux")]
+    if let Some(display) = xdisplay::choose(
+        std::env::var_os("DISPLAY").as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty())
+            || std::env::var_os("XDG_SESSION_TYPE").is_some_and(|kind| kind == "wayland"),
+        &xdisplay::sockets(),
+        xdisplay::opens,
+    ) {
+        std::env::set_var("DISPLAY", display);
+    }
     // mpv's native `--wid` embedding works with an X11 child window. Force
     // eframe onto X11 when Xwayland/X11 is available, even inside a Wayland
     // desktop session.
     #[cfg(target_os = "linux")]
-    if std::env::var_os("DISPLAY").is_some() {
+    if std::env::var_os("DISPLAY").is_some_and(|name| !name.is_empty()) {
         use winit::platform::x11::EventLoopBuilderExtX11;
         options.event_loop_builder = Some(Box::new(|builder| {
             builder.with_x11();

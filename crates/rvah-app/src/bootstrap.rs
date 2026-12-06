@@ -151,9 +151,10 @@ fn select_backend(
     if let PlayerLaunch::Disabled(reason) = &launch {
         return (
             Box::new(MockPlayer::new()),
+            // What to do comes first: the toolbar cuts a long line short.
             Some(format!(
-                "embedded video unavailable ({reason}); playback disabled \
-                 (run with --mpv-window to use a separate mpv window)"
+                "No video: start with --mpv-window to play in a separate mpv window \
+                 (embedded video unavailable: {reason})"
             )),
         );
     }
@@ -347,6 +348,18 @@ mod tests {
             player_launch(Err("no X11".into()), false),
             PlayerLaunch::Disabled(reason) if reason == "no X11"
         ));
+        // Without the opt-in nothing plays: the note says what to do first,
+        // where a narrow window still shows it.
+        let (_, note) = select_backend(
+            std::path::Path::new("/nonexistent"),
+            player_launch(Err("no X11".into()), false),
+        );
+        let note = note.expect("a note says why nothing plays");
+        assert!(
+            note.starts_with("No video: start with --mpv-window"),
+            "{note}"
+        );
+        assert!(note.contains("no X11"), "{note}");
         match player_launch(Err("no X11".into()), true) {
             PlayerLaunch::Standalone { note: Some(note) } => {
                 assert!(note.contains("no X11"), "{note}");

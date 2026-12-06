@@ -21,7 +21,8 @@ symbol stripping for small distributable binaries.
 ## Runtime requirements
 
 - **rvah-app playback:** `mpv` on `PATH` and X11/Xwayland on Linux. Video is
-  embedded in the app's player view. Without an embeddable native surface the
+  embedded in the app's player view. In a Wayland session the app uses
+  Xwayland, and finds it by its socket when `DISPLAY` is not set. Without an embeddable native surface the
   app stays usable with the mock player and never opens a separate mpv window
   unless started with `--mpv-window` (the way to get real playback on
   Windows, macOS, or Wayland-only sessions).
