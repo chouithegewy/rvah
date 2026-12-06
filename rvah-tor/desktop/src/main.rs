@@ -44,6 +44,9 @@ engine beside its own list.
               argument, which others on this machine can read
 A stream that no player has open for ten minutes is stopped.";
 
+/// `serve` ends by itself when no host has asked anything for this long and
+/// no stream runs.
+const IDLE_EXIT: Duration = Duration::from_secs(600);
 /// How often the stream's status is read.
 const POLL: Duration = Duration::from_millis(250);
 /// How often it is shown.
@@ -325,24 +328,60 @@ struct EngineBackend {
     tor: Arc<Tor>,
     /// The loopback address and the random path, up to the stream's id.
     base: String,
+    /// The debug display of each stream, from when it was asked for.
+    panels: std::sync::Mutex<std::collections::HashMap<String, panel::Panel>>,
+    /// When a host last asked anything.
+    asked: std::sync::Mutex<Instant>,
+}
+impl EngineBackend {
+    fn touch(&self) {
+        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
 }
 impl control::Backend for EngineBackend {
     fn prepare(
         &self,
         request: PrepareRequest,
     ) -> http::Boxed<'_, Result<StreamId, rvah_tor::PrepareError>> {
-        Box::pin(self.engine.prepare(request))
+        self.touch();
+        Box::pin(async move {
+            let id = self.engine.prepare(request).await?;
+            self.panels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(id.0.clone())
+                .or_insert_with(|| panel::Panel::new(Instant::now()));
+            Ok(id)
+        })
     }
     fn status(&self, id: &StreamId) -> Option<rvah_tor::StreamStatus> {
+        self.touch();
         self.engine.status(id)
     }
+    fn panel(&self, id: &StreamId) -> Option<Vec<String>> {
+        self.touch();
+        let status = self.engine.status(id)?;
+        let now = Instant::now();
+        let mut panels = self.panels.lock().unwrap_or_else(|e| e.into_inner());
+        let panel = panels
+            .entry(id.0.clone())
+            .or_insert_with(|| panel::Panel::new(now));
+        Some(panel.lines(&status, now))
+    }
     fn list(&self) -> Vec<rvah_tor::StreamStatus> {
+        self.touch();
         self.engine.list()
     }
     fn stop(&self, id: &StreamId) {
+        self.touch();
+        self.panels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id.0);
         self.engine.stop(id);
     }
     fn tor(&self) -> (bool, u8, bool) {
+        self.touch();
         let status = self.tor.status();
         (status.ready, status.progress, status.blocked.is_some())
     }
@@ -388,6 +427,8 @@ async fn run_serve(pool: Option<u32>) -> i32 {
         engine: engine.clone(),
         tor,
         base: format!("{base}{token}/stream/"),
+        panels: Default::default(),
+        asked: std::sync::Mutex::new(Instant::now()),
     });
     let serving = tokio::spawn(http::serve_streams(
         streams,
@@ -395,12 +436,26 @@ async fn run_serve(pool: Option<u32>) -> i32 {
         Arc::new(EngineStreams(engine.clone())),
         http::KEEP_ALIVE_EVERY,
     ));
-    let answering = tokio::spawn(control::serve(control, backend));
+    let answering = tokio::spawn(control::serve(control, backend.clone()));
     println!(
         "rvah-tor-desktop: in the background; control socket {}",
         socket.display()
     );
-    asked_to_end().await;
+    // Like the companion on a TV, it does not stay for ever once nobody
+    // needs it: the host starts it again when it does.
+    let idle = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let asked = *backend.asked.lock().unwrap_or_else(|e| e.into_inner());
+            if engine.list().is_empty() && asked.elapsed() >= IDLE_EXIT {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = asked_to_end() => {}
+        _ = idle => {}
+    }
     answering.abort();
     serving.abort();
     let _ = std::fs::remove_file(&socket);

@@ -27,6 +27,9 @@ pub trait Backend: Send + Sync + 'static {
     fn tor(&self) -> (bool, u8, bool);
     /// Where a player on this machine reads the stream.
     fn address(&self, id: &StreamId) -> String;
+    /// The debug display's lines for the stream as it stands now; none for
+    /// a stream it does not have.
+    fn panel(&self, id: &StreamId) -> Option<Vec<String>>;
 }
 
 fn error(code: &str, message: &str) -> String {
@@ -67,6 +70,10 @@ pub async fn call(backend: &dyn Backend, method: &str, arg: &str) -> String {
                 None => unknown(),
             }
         }
+        "panel" => match backend.panel(&StreamId(arg.to_owned())) {
+            Some(lines) => json!({"lines": lines}).to_string(),
+            None => unknown(),
+        },
         _ => error("bad_request", "Unknown control method"),
     }
 }
@@ -172,6 +179,10 @@ mod tests {
         fn address(&self, id: &StreamId) -> String {
             format!("http://127.0.0.1:1/token/stream/{id}")
         }
+        fn panel(&self, id: &StreamId) -> Option<Vec<String>> {
+            self.status(id)
+                .map(|_| vec!["Start    3 s · finding peers".to_owned()])
+        }
     }
     async fn answer(fake: &Fake, method: &str, arg: &str) -> Value {
         serde_json::from_str(&call(fake, method, arg).await).unwrap()
@@ -231,6 +242,14 @@ mod tests {
         );
         assert_eq!(
             answer(&fake, "address", "ffffffffffffffff").await["error"]["code"],
+            "unknown_stream"
+        );
+        assert_eq!(
+            answer(&fake, "panel", "0123456789abcdef").await,
+            json!({"lines": ["Start    3 s · finding peers"]})
+        );
+        assert_eq!(
+            answer(&fake, "panel", "ffffffffffffffff").await["error"]["code"],
             "unknown_stream"
         );
     }
