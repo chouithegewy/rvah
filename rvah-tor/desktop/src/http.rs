@@ -9,6 +9,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -94,6 +95,8 @@ pub trait Reading: Send {
     /// Some of the next bytes; 0 at the end. An error ends the answer: the
     /// stream was stopped, or a newer reader took over.
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> Boxed<'a, io::Result<usize>>;
+    /// The player still holds this reader, and takes nothing just now.
+    fn keep_alive(&mut self) {}
 }
 
 /// What is served.
@@ -105,6 +108,23 @@ pub trait Source: Send + Sync + 'static {
 /// Answers requests for `/<token>/stream/<id>` on `listener` from `source`
 /// until the task is dropped. Anything else is not found.
 pub async fn serve(listener: TcpListener, token: String, id: String, source: Arc<dyn Source>) {
+    serve_every(listener, token, id, source, KEEP_ALIVE_EVERY).await
+}
+
+/// How often a reader is told that its player is still there while the
+/// player takes nothing: well within the ten minutes after which the engine
+/// stops a stream that nobody reads.
+const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(60);
+
+/// [`serve`], telling a reader every `keep_alive_every` that a player which
+/// takes nothing still holds it.
+pub async fn serve_every(
+    listener: TcpListener,
+    token: String,
+    id: String,
+    source: Arc<dyn Source>,
+    keep_alive_every: Duration,
+) {
     let path: Arc<str> = format!("/{token}/stream/{id}").into();
     loop {
         let Ok((stream, _)) = listener.accept().await else {
@@ -115,7 +135,7 @@ pub async fn serve(listener: TcpListener, token: String, id: String, source: Arc
         let (path, source) = (path.clone(), source.clone());
         tokio::spawn(async move {
             // A player that goes away mid-answer is the usual end of one.
-            let _ = answer(stream, &path, &*source).await;
+            let _ = answer(stream, &path, &*source, keep_alive_every).await;
         });
     }
 }
@@ -125,7 +145,12 @@ const HEAD_LIMIT: usize = 16 * 1024;
 /// How much is read from the stream at a time.
 const CHUNK: usize = 256 * 1024;
 
-async fn answer(mut stream: TcpStream, path: &str, source: &dyn Source) -> io::Result<()> {
+async fn answer(
+    mut stream: TcpStream,
+    path: &str,
+    source: &dyn Source,
+    keep_alive_every: Duration,
+) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let Some(head) = read_head(&mut stream).await? else {
         return refuse(&mut stream, "400 Bad Request", None).await;
@@ -192,7 +217,18 @@ async fn answer(mut stream: TcpStream, path: &str, source: &dyn Source) -> io::R
                 // connection that closed early, and asks again.
                 break;
             }
-            stream.write_all(&buf[..read]).await?;
+            let mut sent = 0;
+            while sent < read {
+                let write = stream.write(&buf[sent..read]);
+                match tokio::time::timeout(keep_alive_every, write).await {
+                    Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(Ok(count)) => sent += count,
+                    Ok(Err(e)) => return Err(e),
+                    // The player takes nothing just now (it is paused, its
+                    // own buffer full): it still holds the stream.
+                    Err(_) => reader.keep_alive(),
+                }
+            }
             left -= read as u64;
         }
     }
@@ -349,6 +385,118 @@ mod tests {
     }
 
     const PATH: &str = "/tok/stream/0123456789abcdef";
+
+    /// As the engine: a reader opened later takes over, and the one before
+    /// fails at its next read. Every byte is 9.
+    struct OneAtATime {
+        newest: Arc<AtomicU64>,
+        kept_alive: Arc<AtomicU64>,
+    }
+    struct Turn {
+        mine: u64,
+        newest: Arc<AtomicU64>,
+        kept_alive: Arc<AtomicU64>,
+    }
+    impl Reading for Turn {
+        fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> Boxed<'a, io::Result<usize>> {
+            Box::pin(async move {
+                if self.newest.load(Ordering::SeqCst) != self.mine {
+                    return Err(io::Error::other("a newer reader took over"));
+                }
+                buf.fill(9);
+                Ok(buf.len())
+            })
+        }
+        fn keep_alive(&mut self) {
+            self.kept_alive.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl Source for OneAtATime {
+        fn len(&self) -> u64 {
+            1 << 40
+        }
+        fn open(&self, _offset: u64) -> Boxed<'_, io::Result<Box<dyn Reading>>> {
+            let mine = self.newest.fetch_add(1, Ordering::SeqCst) + 1;
+            let (newest, kept_alive) = (self.newest.clone(), self.kept_alive.clone());
+            Box::pin(async move {
+                Ok(Box::new(Turn {
+                    mine,
+                    newest,
+                    kept_alive,
+                }) as Box<dyn Reading>)
+            })
+        }
+    }
+    async fn one_at_a_time(keep_alive_every: Duration) -> (std::net::SocketAddr, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let kept_alive = Arc::new(AtomicU64::new(0));
+        let source = Arc::new(OneAtATime {
+            newest: Arc::default(),
+            kept_alive: kept_alive.clone(),
+        });
+        tokio::spawn(serve_every(
+            listener,
+            "tok".into(),
+            "0123456789abcdef".into(),
+            source,
+            keep_alive_every,
+        ));
+        (addr, kept_alive)
+    }
+
+    #[tokio::test]
+    async fn a_newer_connection_takes_over_from_the_one_before() {
+        let (addr, _) = one_at_a_time(Duration::from_secs(60)).await;
+        // A player reads from the start, then seeks: it opens a second
+        // connection while the first is still being answered.
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        first
+            .write_all(format!("GET {PATH} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut some = [0u8; 256];
+        first.read_exact(&mut some).await.unwrap();
+        let (head, body) = ask(
+            addr,
+            &format!("GET {PATH} HTTP/1.1\r\nRange: bytes=1000-1999\r\n\r\n"),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 206 "), "{head}");
+        assert_eq!(body, vec![9u8; 1000]);
+        // The first answer ends short of the terabyte it promised.
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut buf = vec![0u8; 1 << 20];
+            while matches!(first.read(&mut buf).await, Ok(n) if n > 0) {}
+        })
+        .await;
+        assert!(ended.is_ok(), "the older connection was closed");
+    }
+
+    #[tokio::test]
+    async fn a_player_that_holds_the_stream_and_takes_nothing_keeps_it_alive() {
+        let (addr, kept_alive) = one_at_a_time(Duration::from_millis(20)).await;
+        // A paused player with a full buffer: connected, and not reading.
+        let mut player = TcpStream::connect(addr).await.unwrap();
+        player
+            .write_all(format!("GET {PATH} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut some = [0u8; 64];
+        player.read_exact(&mut some).await.unwrap();
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+            while kept_alive.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "kept alive {} times",
+            kept_alive.load(Ordering::SeqCst)
+        );
+        drop(player);
+    }
 
     #[tokio::test]
     async fn the_whole_file_is_sent_when_no_range_is_named() {

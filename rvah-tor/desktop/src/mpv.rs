@@ -14,6 +14,7 @@ use tokio::net::unix::OwnedWriteHalf;
 pub struct Player {
     child: Child,
     socket: Option<PathBuf>,
+    playlist: Option<PathBuf>,
     ipc: Option<OwnedWriteHalf>,
 }
 
@@ -24,17 +25,59 @@ pub fn is_mpv(program: &str) -> bool {
         .is_some_and(|name| name == "mpv")
 }
 
-/// mpv's own arguments for a stream at `url`, before any the person added.
-/// The demuxer's read-ahead is held to what the TV app's player keeps, so
-/// that a start here is like a start there.
-pub fn mpv_arguments(socket: &std::path::Path) -> Vec<String> {
-    vec![
-        "--no-terminal".into(),
-        "--force-window=immediate".into(),
-        "--title=RVAH Tor".into(),
-        "--demuxer-max-bytes=64MiB".into(),
+/// How a player is started: its arguments, and for mpv the file its
+/// address is written to and its control socket, both under `dir`.
+pub struct Launch {
+    pub args: Vec<String>,
+    pub playlist: Option<PathBuf>,
+    pub socket: Option<PathBuf>,
+}
+
+/// How `program` is started on `url` with the person's own arguments `extra`.
+pub fn launch(program: &str, url: &str, extra: &[String], dir: &std::path::Path) -> Launch {
+    if !is_mpv(program) {
+        // Another player has to be told on its command line, where anyone
+        // on the machine can read it.
+        let mut args = extra.to_vec();
+        args.push(url.to_owned());
+        return Launch {
+            args,
+            playlist: None,
+            socket: None,
+        };
+    }
+    let name = format!("rvah-tor-desktop-{}", std::process::id());
+    let playlist = dir.join(format!("{name}.m3u"));
+    let socket = dir.join(format!("{name}.sock"));
+    // The demuxer's read-ahead is held to what the TV app's player keeps,
+    // so that a start here is like a start there.
+    let mut args = vec![
+        "--no-terminal".to_owned(),
+        "--force-window=immediate".to_owned(),
+        "--title=RVAH Tor".to_owned(),
+        "--demuxer-max-bytes=64MiB".to_owned(),
         format!("--input-ipc-server={}", socket.display()),
-    ]
+        format!("--playlist={}", playlist.display()),
+    ];
+    args.extend(extra.iter().cloned());
+    Launch {
+        args,
+        playlist: Some(playlist),
+        socket: Some(socket),
+    }
+}
+
+/// Writes `text` to `path`, readable and writable by the person alone.
+pub fn write_private(path: &std::path::Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(text.as_bytes())
 }
 
 /// The command that puts `ass` on mpv's screen (or takes the overlay away,
@@ -50,29 +93,40 @@ pub fn overlay_command(ass: &str) -> String {
 }
 
 impl Player {
-    /// Starts `program` on `url`. `extra` are the person's own arguments.
-    pub fn spawn(program: &str, url: &str, extra: &[String]) -> io::Result<Player> {
-        let mut command = Command::new(program);
-        let socket = is_mpv(program).then(|| {
-            let dir = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            dir.join(format!("rvah-tor-desktop-{}.sock", std::process::id()))
-        });
-        if let Some(socket) = &socket {
-            let _ = std::fs::remove_file(socket);
-            command.args(mpv_arguments(socket));
+    /// Starts `program` on `url`. `extra` are the person's own arguments;
+    /// `dir` is a folder of the person's own for what mpv is handed.
+    pub fn spawn(
+        program: &str,
+        url: &str,
+        extra: &[String],
+        dir: &std::path::Path,
+    ) -> io::Result<Player> {
+        let plan = launch(program, url, extra, dir);
+        if let Some(playlist) = &plan.playlist {
+            write_private(playlist, &format!("{url}\n"))?;
         }
-        let child = command
-            .args(extra)
-            .arg(url)
+        if let Some(socket) = &plan.socket {
+            let _ = std::fs::remove_file(socket);
+        }
+        let child = Command::new(program)
+            .args(&plan.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn();
+        let child = match child {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(playlist) = &plan.playlist {
+                    let _ = std::fs::remove_file(playlist);
+                }
+                return Err(e);
+            }
+        };
         Ok(Player {
             child,
-            socket,
+            socket: plan.socket,
+            playlist: plan.playlist,
             ipc: None,
         })
     }
@@ -119,8 +173,8 @@ impl Player {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        if let Some(socket) = &self.socket {
-            let _ = std::fs::remove_file(socket);
+        for left in [&self.socket, &self.playlist].into_iter().flatten() {
+            let _ = std::fs::remove_file(left);
         }
     }
 }
@@ -149,10 +203,61 @@ mod tests {
         assert_eq!(clear["command"]["format"], "none");
     }
 
+    const URL: &str = "http://127.0.0.1:4000/tokentokentoken/stream/0123456789abcdef";
+
     #[test]
-    fn mpv_is_told_where_its_socket_is_and_keeps_its_terminal_quiet() {
-        let args = mpv_arguments(std::path::Path::new("/run/user/1/x.sock"));
-        assert!(args.contains(&"--input-ipc-server=/run/user/1/x.sock".to_string()));
-        assert!(args.contains(&"--no-terminal".to_string()));
+    fn the_address_is_kept_off_mpvs_command_line() {
+        // Anyone on the machine can read a command line; the address holds
+        // the path that keeps others out of the stream.
+        let dir = std::path::Path::new("/run/user/1");
+        let plan = launch("/usr/bin/mpv", URL, &["--vo=null".to_string()], dir);
+        assert!(
+            plan.args
+                .iter()
+                .all(|a| !a.contains("tokentoken") && !a.contains("4000")),
+            "{:?}",
+            plan.args
+        );
+        let playlist = plan.playlist.expect("mpv reads the address from a file");
+        assert!(playlist.starts_with(dir));
+        assert!(
+            plan.args
+                .contains(&format!("--playlist={}", playlist.display()))
+        );
+        let socket = plan.socket.expect("mpv is given a control socket");
+        assert!(
+            plan.args
+                .contains(&format!("--input-ipc-server={}", socket.display()))
+        );
+        assert!(plan.args.contains(&"--no-terminal".to_string()));
+        assert_eq!(plan.args.last().map(String::as_str), Some("--vo=null"));
+    }
+
+    #[test]
+    fn another_player_is_given_the_address_itself() {
+        let plan = launch(
+            "vlc",
+            URL,
+            &["-f".to_string()],
+            std::path::Path::new("/run/user/1"),
+        );
+        assert_eq!(plan.args, ["-f", URL]);
+        assert!(plan.playlist.is_none() && plan.socket.is_none());
+    }
+
+    #[test]
+    fn what_is_written_for_the_player_is_the_persons_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("rvah-tor-desktop-test-{}", std::process::id()));
+        write_private(&path, "line\n").unwrap();
+        // Written again over what is there, as a second run would.
+        write_private(&path, "other\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "other\n");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 }

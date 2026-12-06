@@ -25,13 +25,17 @@ const USAGE: &str =
     "usage: rvah-tor-desktop play LINK [--tracker URL]... [--runtime-s N] [--pool N] \
 [--no-osd] [--no-player] [--player PROGRAM] [-- PLAYER-ARGUMENTS...]
 
-LINK is a magnet link or an info hash. Its trackers, and any given with --tracker,\n\
-go to the engine beside its own list.
+LINK is a magnet link or an info hash; - reads it from standard input, which keeps\n\
+it off the command line. Its trackers, and any given with --tracker, go to the\n\
+engine beside its own list.
 --runtime-s   the film's length in seconds: sets the bitrate the engine plans for
 --pool        how many circuits to start with (a power of two, 4 or more)
 --no-osd      do not draw the stream's details on the player's screen
 --no-player   start no player: print the address and serve it until Ctrl-C
---player      the player to start (mpv); only mpv is drawn on";
+--player      the player to start (mpv); only mpv is drawn on, and only mpv is\n\
+              handed the address in a private file: another player gets it as an\n\
+              argument, which others on this machine can read
+A stream that no player has open for ten minutes is stopped.";
 
 /// How often the stream's status is read.
 const POLL: Duration = Duration::from_millis(250);
@@ -49,6 +53,30 @@ struct Args {
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    parse_from(args, || {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        Ok(line)
+    })
+}
+
+/// One at a time: two would share a cache, and each would empty the
+/// other's on its way out. The file is held until the program ends.
+fn instance_lock(state: &std::path::Path) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join("lock"))?;
+    file.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+    Ok(file)
+}
+
+/// [`parse`], with where a link given as `-` is read from.
+fn parse_from(
+    args: impl IntoIterator<Item = String>,
+    read_link: impl FnOnce() -> io::Result<String>,
+) -> Result<Args, String> {
     let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("play") => {}
@@ -93,7 +121,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             _ => return Err("only one link can be played".into()),
         }
     }
-    let link = link.ok_or("no link given")?;
+    let mut link = link.ok_or("no link given")?;
+    if link == "-" {
+        link = read_link().map_err(|_| "no link could be read from standard input")?;
+    }
     Ok(Args {
         release: magnet::parse(&link, &trackers)?,
         runtime_s,
@@ -158,6 +189,9 @@ impl http::Reading for EngineReading {
     fn read<'a>(&'a mut self, buf: &'a mut [u8]) -> http::Boxed<'a, io::Result<usize>> {
         Box::pin(self.0.read(buf))
     }
+    fn keep_alive(&mut self) {
+        self.0.keep_alive();
+    }
 }
 impl http::Source for EngineSource {
     fn len(&self) -> u64 {
@@ -172,6 +206,25 @@ impl http::Source for EngineSource {
                 .map_err(io::Error::other)?;
             Ok(Box::new(EngineReading(reader)) as Box<dyn http::Reading>)
         })
+    }
+}
+
+/// Resolves when the program is asked to end: an interrupt from the
+/// keyboard, a terminal that closed, or a plain kill.
+async fn asked_to_end() {
+    use tokio::signal::unix::{SignalKind, signal};
+    async fn on(kind: SignalKind) {
+        match signal(kind) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = on(SignalKind::terminate()) => {}
+        _ = on(SignalKind::hangup()) => {}
     }
 }
 
@@ -210,6 +263,13 @@ async fn run(args: Args) -> i32 {
             return 1;
         }
     };
+    let _lock = match instance_lock(&state) {
+        Ok(lock) => lock,
+        Err(_) => {
+            eprintln!("rvah-tor-desktop: another one is running; it plays one stream at a time");
+            return 1;
+        }
+    };
     let tor = match Tor::start(&state.join("state"), &state.join("cache")).await {
         Ok(tor) => tor,
         Err(e) => {
@@ -225,6 +285,9 @@ async fn run(args: Args) -> i32 {
         }
     };
     engine.set_pool(args.pool);
+    // What a run that was killed left behind would count against this one's
+    // cache; with the lock held, nothing here is anyone else's.
+    engine.clear_cache().await;
     let request = PrepareRequest {
         info_hash: args.release.info_hash.clone(),
         name: "stream".into(),
@@ -244,7 +307,12 @@ async fn run(args: Args) -> i32 {
             return 1;
         }
     };
-    let code = play(&engine, &id, &args, began).await;
+    // What mpv is handed goes where only the person can read it.
+    let private = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.clone());
+    let code = play(&engine, &id, &args, began, &private).await;
     engine.stop(&id);
     engine.clear_cache().await;
     code
@@ -253,13 +321,21 @@ async fn run(args: Args) -> i32 {
 /// Sees one stream through: waits for its file, serves it, starts the
 /// player, and shows what the stream does until the player ends, the stream
 /// dies or Ctrl-C. Returns the exit code; the caller stops the stream.
-async fn play(engine: &Arc<Engine>, id: &StreamId, args: &Args, began: Instant) -> i32 {
+async fn play(
+    engine: &Arc<Engine>,
+    id: &StreamId,
+    args: &Args,
+    began: Instant,
+    private: &std::path::Path,
+) -> i32 {
     let mut panel = panel::Panel::new(began);
     let mut player: Option<mpv::Player> = None;
     let mut serving = false;
     let mut shown: Option<Instant> = None;
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
+    // Ctrl-C, a closed terminal and a plain kill all end the same way: the
+    // player is stopped and the caller empties the cache.
+    let asked_to_end = asked_to_end();
+    tokio::pin!(asked_to_end);
     let code = loop {
         let Some(status) = engine.status(id) else {
             eprintln!("rvah-tor-desktop: the stream is gone");
@@ -295,13 +371,15 @@ async fn play(engine: &Arc<Engine>, id: &StreamId, args: &Args, began: Instant) 
                 None => {
                     println!("serving at {url}\nopen it in a player on this machine; Ctrl-C ends")
                 }
-                Some(program) => match mpv::Player::spawn(program, &url, &args.player_args) {
-                    Ok(started) => player = Some(started),
-                    Err(e) => {
-                        eprintln!("rvah-tor-desktop: could not start {program}: {e}");
-                        break 1;
+                Some(program) => {
+                    match mpv::Player::spawn(program, &url, &args.player_args, private) {
+                        Ok(started) => player = Some(started),
+                        Err(e) => {
+                            eprintln!("rvah-tor-desktop: could not start {program}: {e}");
+                            break 1;
+                        }
                     }
-                },
+                }
             }
         }
         if shown.is_none_or(|shown| shown.elapsed() >= SHOW_EVERY) {
@@ -320,7 +398,7 @@ async fn play(engine: &Arc<Engine>, id: &StreamId, args: &Args, began: Instant) 
             break if ended.success() { 0 } else { 3 };
         }
         tokio::select! {
-            _ = &mut interrupt => break 130,
+            _ = &mut asked_to_end => break 130,
             _ = tokio::time::sleep(POLL) => {}
         }
     };
@@ -414,6 +492,35 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn a_dash_reads_the_link_from_standard_input() {
+        // A command line can be read by anyone on the machine, and is kept
+        // in the shell's history.
+        let list = ["play", "-", "--runtime-s", "60"].map(String::from);
+        let a = parse_from(list, || Ok(format!("  magnet:?xt=urn:btih:{HASH}\n"))).unwrap();
+        assert_eq!(a.release.info_hash, HASH);
+        assert_eq!(a.runtime_s, Some(60));
+        let failed = parse_from(["play", "-"].map(String::from), || {
+            Err(io::ErrorKind::BrokenPipe.into())
+        });
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn only_one_runs_at_a_time() {
+        let dir =
+            std::env::temp_dir().join(format!("rvah-tor-desktop-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = instance_lock(&dir).unwrap();
+        assert!(instance_lock(&dir).is_err(), "a second one is refused");
+        drop(first);
+        assert!(
+            instance_lock(&dir).is_ok(),
+            "and let in when the first has gone"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

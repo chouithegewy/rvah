@@ -55,6 +55,12 @@ impl Default for Playback {
     }
 }
 impl Playback {
+    /// Counts as a read for the rule that stops a stream nobody has read
+    /// for ten minutes: for a host whose player holds the stream open and
+    /// takes nothing for a while, as a paused one with a full buffer does.
+    pub fn keep_alive(&self) {
+        *crate::engine::lock(&self.last_read) = Instant::now();
+    }
     pub fn cancel(&self) -> u64 {
         let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.active.store(false, Ordering::SeqCst);
@@ -75,6 +81,10 @@ impl Reader {
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+    /// See [`Playback::keep_alive`].
+    pub fn keep_alive(&self) {
+        self.playback.keep_alive();
     }
     pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let cancelled = || std::io::Error::new(std::io::ErrorKind::Interrupted, "reader closed");
@@ -146,5 +156,21 @@ impl Drop for Reader {
                 guard.take();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A player that holds a connection open and reads nothing (it is
+    /// paused, with its own buffer full) still counts as reading.
+    #[test]
+    fn keeping_alive_counts_as_a_read() {
+        let playback = Playback::default();
+        *crate::engine::lock(&playback.last_read) = Instant::now() - Duration::from_secs(590);
+        playback.keep_alive();
+        assert!(crate::engine::lock(&playback.last_read).elapsed() < Duration::from_secs(1));
     }
 }

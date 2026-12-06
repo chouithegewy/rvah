@@ -38,6 +38,16 @@ async fn bare_hash_becomes_ready_from_a_local_seeder() {
     assert_eq!(st.tunnels, rvah_tor::pool::default_pool().start);
     assert_eq!((st.swaps, st.wasted_bytes), (0, 0));
     assert_eq!(st.dead_reason, None);
+    // What a debug display reads: the piece size, what came in, and one
+    // entry for every circuit, whose bytes are all that came in here.
+    assert_eq!(st.piece_bytes, Some(support::PIECE_LENGTH));
+    assert!(st.received_bytes >= 10_000_000, "{st:?}");
+    assert_eq!(st.circuits.len(), st.tunnels as usize);
+    assert_eq!(
+        st.circuits.iter().map(|c| c.received_bytes).sum::<u64>(),
+        st.received_bytes
+    );
+    assert!(st.circuits.iter().any(|c| c.peers == 1 && c.first_byte_s.is_some()));
 
     // The buffered start of the file on disk is the seeder's.
     let on_disk = swarm.tmp("cache").join(&id.0).join("film.mkv");
