@@ -5805,6 +5805,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvah-tor-desktop"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "rvah-tor",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "rvah-tor-ffi"
 version = "0.1.0"
 dependencies = [

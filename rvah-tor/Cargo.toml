@@ -5,6 +5,7 @@ resolver = "3"
 members = [
     "core",
     "cli",
+    "desktop",
     "ffi",
     "vendor/librqbit",
     "vendor/librqbit-tracker-comms",
@@ -17,7 +18,7 @@ members = [
 # are members so that their tests can be run with `-p`. Their test-only and
 # optional dependencies are in the lock file for that reason; nothing here
 # builds them otherwise.
-default-members = ["core", "cli", "ffi"]
+default-members = ["core", "cli", "desktop", "ffi"]
 
 [workspace.package]
 version = "0.1.0"

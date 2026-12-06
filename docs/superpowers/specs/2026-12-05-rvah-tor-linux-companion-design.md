@@ -46,7 +46,9 @@ rvah-tor-desktop play 'magnet:?xt=urn:btih:…&tr=…' [--runtime-s N] [--pool N
   the last, which is what a seeking player does.
 - No new dependencies: the HTTP server is written on the runtime the engine
   already uses.
-- Trackers come from the magnet link; there is no DHT through Tor.
+- The link's trackers are handed to the engine as they are: it asks those it can
+  reach through Tor, tries HTTP(S) in place of UDP ones and adds its own list.
+  There is no DHT through Tor.
 
 ## Open with the owner
 
