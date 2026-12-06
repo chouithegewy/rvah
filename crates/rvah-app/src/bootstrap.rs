@@ -201,7 +201,6 @@ fn select_vault(data_dir: &Path) -> Result<Arc<dyn SecretVault>, String> {
     ))
 }
 
-#[cfg(test)]
 /// The way to the companion (`rvah-tor-desktop serve`): its control socket,
 /// and its program when it can be found, to start it when it does not run.
 /// With neither a running companion nor its program, an add-on that asks for
@@ -231,6 +230,7 @@ fn desktop_companion() -> Option<Arc<dyn rvah_addon_host::Companion>> {
     None
 }
 
+#[cfg(test)]
 pub fn bootstrap(data_dir: &Path) -> Result<Bootstrapped, String> {
     bootstrap_with_player(data_dir, PlayerLaunch::Standalone { note: None })
 }
