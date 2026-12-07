@@ -1141,6 +1141,17 @@ impl AndroidCore {
             .map_err(playback_error)
     }
 
+    /// Where a title would go on from, in milliseconds: zero when it was
+    /// never started, was watched to its end, or cannot be read. Asked
+    /// before playback is prepared, so the person can choose to start from
+    /// the beginning instead.
+    pub fn resume_position_ms(&self, addon_id: String, item_id: String) -> u64 {
+        self.core()
+            .resume_position_secs(&addon_id, &item_id)
+            .map(|secs| (secs.max(0.0) * 1000.0) as u64)
+            .unwrap_or(0)
+    }
+
     /// `title` is the catalog title the user selected, shown in the media
     /// session instead of the resolver's item id.
     pub fn prepare_playback(
@@ -2104,6 +2115,29 @@ genres = { type = "list", default = "Anime,Drama", enum = ["Anime", "Drama", "Sc
         f.core
             .install_signed(f.pkg.clone(), keys, preview.permission_hash)
             .unwrap();
+    }
+
+    #[test]
+    fn a_title_started_before_says_its_position_in_milliseconds_and_others_say_zero() {
+        let f = installed();
+        assert_eq!(f.core.resume_position_ms("a.b".into(), "m1".into()), 0);
+        f.core
+            .core()
+            .db()
+            .set_watch_state(&rvah_data::WatchState {
+                addon_id: "a.b".into(),
+                item_id: "m1".into(),
+                position_secs: 754.5,
+                duration_secs: 8000.0,
+                watched: false,
+                last_played_at: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            f.core.resume_position_ms("a.b".into(), "m1".into()),
+            754_500
+        );
+        assert_eq!(f.core.resume_position_ms("a.b".into(), "m2".into()), 0);
     }
 
     #[test]

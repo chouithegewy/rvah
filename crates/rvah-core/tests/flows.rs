@@ -1192,6 +1192,41 @@ fn a_sources_search_leaves_the_core_free_while_it_runs() {
 }
 
 #[test]
+fn a_title_says_where_it_would_go_on_from_before_anything_is_prepared() {
+    // So that a person can be asked, at the moment they choose to play,
+    // whether to go on or to start from the beginning.
+    let w = World::new();
+    let state = |position_secs: f64, watched: bool| rvah_data::WatchState {
+        addon_id: "org.themoviedb.discover".into(),
+        item_id: "movie:603".into(),
+        position_secs,
+        duration_secs: 8000.0,
+        watched,
+        last_played_at: 1,
+    };
+    let at = |w: &World| {
+        w.core
+            .resume_position_secs("org.themoviedb.discover", "movie:603")
+            .unwrap()
+    };
+    // Never started.
+    assert_eq!(at(&w), 0.0);
+    // Started and left.
+    w.core.db().set_watch_state(&state(754.5, false)).unwrap();
+    assert_eq!(at(&w), 754.5);
+    // Watched to its end: it starts over.
+    w.core.db().set_watch_state(&state(7990.0, true)).unwrap();
+    assert_eq!(at(&w), 0.0);
+    // Another title's position is not this one's.
+    assert_eq!(
+        w.core
+            .resume_position_secs("org.themoviedb.discover", "movie:604")
+            .unwrap(),
+        0.0
+    );
+}
+
+#[test]
 fn a_release_plays_through_the_debrid_add_on_and_resumes_by_title() {
     let debrid = Arc::new(rvah_testkit::DebridProvider::new(
         rvah_addon_sdk::ResolveResult::Playables(vec![rvah_testkit::mp4_source(

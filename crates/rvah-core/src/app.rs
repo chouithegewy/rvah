@@ -627,6 +627,17 @@ impl<B: PlayerBackend> AppCore<B> {
             .collect()
     }
 
+    /// Where a title would go on from, in seconds: the position it was left
+    /// at, or zero when it was never started or was watched to its end.
+    /// Playback is prepared from here; a host that asks first ("go on, or
+    /// from the beginning?") reads it before.
+    pub fn resume_position_secs(&self, addon_id: &str, item_id: &str) -> Result<f64, CoreError> {
+        Ok(match self.db.get_watch_state(addon_id, item_id)? {
+            Some(ws) if !ws.watched && ws.position_secs > 0.0 => ws.position_secs,
+            _ => 0.0,
+        })
+    }
+
     /// Resolve an item and prepare a source for a platform-native player.
     /// No backend command is executed here.
     pub fn prepare_playback(
@@ -819,10 +830,7 @@ impl<B: PlayerBackend> AppCore<B> {
             }
         };
 
-        let start_at = match self.db.get_watch_state(addon_id, item_id)? {
-            Some(ws) if !ws.watched && ws.position_secs > 0.0 => ws.position_secs,
-            _ => 0.0,
-        };
+        let start_at = self.resume_position_secs(addon_id, item_id)?;
 
         let session_id = self
             .tracker()

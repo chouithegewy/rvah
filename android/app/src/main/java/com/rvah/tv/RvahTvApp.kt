@@ -126,6 +126,8 @@ private sealed interface Screen {
         val release: ReleasePick? = null,
         /** When it was asked for, on the elapsed-time clock: debug builds time a start from it. */
         val requestedAtMs: Long = SystemClock.elapsedRealtime(),
+        /** Whether a title started before is asked about: go on, or from the beginning? */
+        val ask: Boolean = true,
     ) : Screen
     data class Details(val addonId: String, val itemId: String, val title: String, val returnTo: Screen) : Screen
     data class Trailer(val url: String, val title: String, val returnTo: Screen) : Screen
@@ -150,6 +152,9 @@ private val Screen.base: Screen get() = when (this) {
 }
 
 internal data class BrowseKey(val addonId: String, val path: String?)
+
+/** The answer to "go on, or from the beginning?", and when it was given (null: nothing was asked). */
+private data class StartAnswer(val fromStart: Boolean, val atMs: Long?)
 
 /** Submitted search: Load more repeats this query, not whatever is typed now. */
 private data class SearchResults(
@@ -300,6 +305,8 @@ private fun AppNavigation(
     var searchBack by remember { mutableStateOf<Screen?>(null) }
     // The last source search, kept while its releases play.
     var sources by remember { mutableStateOf<SourcesState?>(null) }
+    // What was answered to "go on, or from the beginning?", for the releases listed now.
+    val startAnswers = remember { StartAnswers() }
     // The home screen's tabs and boards, kept while titles are open; the
     // add-ons' top levels are listed again when the add-ons change.
     val home = remember(addons.map { it.id to it.status }) { HomeState() }
@@ -349,6 +356,8 @@ private fun AppNavigation(
             returnTo = Screen.Home,
             release = ReleasePick(debrid.id, releases.first(), target),
             requestedAtMs = request.requestedAtMs,
+            // A start timed from adb goes on where it was left, with no question in its way.
+            ask = false,
         )
     }
     // A title opens its details page when its add-on has them; else it plays.
@@ -522,42 +531,82 @@ private fun AppNavigation(
                 if (back != null) screen = back else goHome()
             },
         )
-        is Screen.Player -> PlayerScreen(
-            owner = owner,
-            target = current,
-            prepare = { request, progress, wanted, tryBegan ->
-                // A release that cannot play hands over to the next one listed.
-                prepareForPlayer(
-                    core, current.addonId, current.itemId, current.title, current.release, sources, request,
-                    progress, wanted, companion, { owner.companionStream }, tryBegan,
+        is Screen.Player -> {
+            // A title started before: go on, or from the beginning? Asked at
+            // once, before anything is prepared; and when the release chosen
+            // does not play, not again for another from the same list.
+            var answer by remember(current) {
+                mutableStateOf(
+                    if (current.ask) {
+                        startAnswers.of(current.addonId, current.itemId, sources)?.let { StartAnswer(it, null) }
+                    } else {
+                        StartAnswer(fromStart = false, atMs = null)
+                    },
                 )
-            },
-            companion = companion,
-            // On the queue the next Play waits for: its stream is stopped before another is begun.
-            abandon = { prepared -> RealAheadQueue.run { abandonPrepared(prepared, core, companion) } },
-            // When no release plays, back to the list, each one tried marked.
-            onPrepareFailed = current.release?.let { pick ->
-                { message: String, ofRelease: Boolean ->
-                    prepareFailed(sources, pick.release, message, ofRelease)
-                    screen = current.returnTo
+            }
+            var offer by remember(current) { mutableStateOf<String?>(null) }
+            LaunchedEffect(current) {
+                if (answer == null) {
+                    val saved = onIo { core.resumePositionMs(current.addonId, current.itemId).toLong() }.getOrDefault(0L)
+                    offer = resumeOffer(saved)
+                    if (offer == null) answer = StartAnswer(fromStart = false, atMs = null)
                 }
-            },
-            // A release names its title, so subtitles add-ons can look for it.
-            online = current.release
-                ?.takeIf { addons.any { it.status == "enabled" && "subtitles" in it.capabilities } }
-                ?.let { pick ->
-                    OnlineSubtitles {
-                        // Named after the release that plays, which may not be the one chosen.
-                        val name = (sources?.playing ?: pick.release).name
-                        core.subtitles(pick.target.query, name, listOf(PREFERRED_LANGUAGE))
-                            .map { it.toSubtitleSpec() }
-                    }
-                },
-            onExit = {
-                owner.stop()
-                screen = current.returnTo
-            },
-        )
+            }
+            val chosen = answer
+            if (chosen == null) {
+                offer?.let { goOn ->
+                    ResumeQuestion(
+                        title = current.title,
+                        goOn = goOn,
+                        onAnswer = { fromStart ->
+                            startAnswers.give(current.addonId, current.itemId, sources, fromStart)
+                            answer = StartAnswer(fromStart, SystemClock.elapsedRealtime())
+                        },
+                        onBack = { screen = current.returnTo },
+                    )
+                }
+            } else {
+                PlayerScreen(
+                    owner = owner,
+                    // A start is timed from the answer, not from the question.
+                    target = remember(current, chosen) { chosen.atMs?.let { current.copy(requestedAtMs = it) } ?: current },
+                    fromStart = chosen.fromStart,
+                    onPlays = { startAnswers.played(current.addonId, current.itemId) },
+                    prepare = { request, progress, wanted, tryBegan ->
+                        // A release that cannot play hands over to the next one listed.
+                        prepareForPlayer(
+                            core, current.addonId, current.itemId, current.title, current.release, sources, request,
+                            progress, wanted, companion, { owner.companionStream }, tryBegan,
+                        )
+                    },
+                    companion = companion,
+                    // On the queue the next Play waits for: its stream is stopped before another is begun.
+                    abandon = { prepared -> RealAheadQueue.run { abandonPrepared(prepared, core, companion) } },
+                    // When no release plays, back to the list, each one tried marked.
+                    onPrepareFailed = current.release?.let { pick ->
+                        { message: String, ofRelease: Boolean ->
+                            prepareFailed(sources, pick.release, message, ofRelease)
+                            screen = current.returnTo
+                        }
+                    },
+                    // A release names its title, so subtitles add-ons can look for it.
+                    online = current.release
+                        ?.takeIf { addons.any { it.status == "enabled" && "subtitles" in it.capabilities } }
+                        ?.let { pick ->
+                            OnlineSubtitles {
+                                // Named after the release that plays, which may not be the one chosen.
+                                val name = (sources?.playing ?: pick.release).name
+                                core.subtitles(pick.target.query, name, listOf(PREFERRED_LANGUAGE))
+                                    .map { it.toSubtitleSpec() }
+                            }
+                        },
+                    onExit = {
+                        owner.stop()
+                        screen = current.returnTo
+                    },
+                )
+            }
+        }
         is Screen.AddonSettings -> AddonSettingsScreen(
             core = core,
             addon = current.addon,
@@ -849,6 +898,10 @@ private fun SearchScreen(
 private fun PlayerScreen(
     owner: RvahPlayerOwner,
     target: Screen.Player,
+    /** The person chose to start from the beginning, not where the title was left. */
+    fromStart: Boolean,
+    /** Hears each time something prepared is handed to the player. */
+    onPlays: () -> Unit,
     /**
      * Resolve what to play (on an IO thread), saying what it is doing
      * meanwhile; `wanted` turns false once the player is left, and
@@ -910,7 +963,10 @@ private fun PlayerScreen(
                     }.getOrThrow()
 
                 override fun play(prepared: NativePreparedPlayback, resumeAtMs: Long?) {
-                    val spec = prepared.toSpec().let { spec -> resumeAtMs?.let { spec.copy(resumePositionMs = it) } ?: spec }
+                    val spec = prepared.toSpec().let {
+                        it.copy(resumePositionMs = startPositionMs(it.resumePositionMs, fromStart, resumeAtMs))
+                    }
+                    onPlays()
                     owner.play(
                         spec,
                         scrobble = target.release?.target?.scrobble,
