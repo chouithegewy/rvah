@@ -615,6 +615,56 @@ async fn trimming_lets_go_of_the_slowest_and_keeps_them_waiting() -> anyhow::Res
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peers_that_share_a_tunnel_move_to_tunnels_that_carry_none() -> anyhow::Result<()> {
+    // Four seeds on two tunnels with room for six each: two on each, as
+    // peers come during a start.
+    let t = TurnAway::with(4, 2, 6, Second::Seed).await?;
+    assert!(t.until(Duration::from_secs(10), |t| t.live() == 4).await);
+    // The start is over: one peer a tunnel from now on, four in the stream.
+    t.handle.set_peer_limits(Some(1), Some(4));
+    assert_eq!(t.handle.trim_peers(), 0, "at its limit nobody is let go");
+    // Two fresh tunnels, as when the pool replaces silent ones. The stream
+    // holds all the peers it may: they get nobody.
+    for i in 0..2u8 {
+        t.handle.add_tunnel(TunnelSpec {
+            peer_id: librqbit_core::hash_id::Id20::new([b'Q' + i; 20]),
+            connector: Arc::new(t.routes.clone()),
+            tracker_fetch: None,
+        })?;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let carried: Vec<u32> = t.handle.tunnel_stats().iter().map(|s| s.live_peers).collect();
+    assert_eq!(carried, [2, 2, 0, 0]);
+    // The slower of each pair moves.
+    assert_eq!(t.handle.spread_peers(), 2);
+    assert!(
+        // (Answered: a connection that has only opened is not there yet.)
+        t.until(Duration::from_secs(25), |t| t
+            .handle
+            .tunnel_stats()
+            .iter()
+            .all(|s| s.answered_peers == 1))
+            .await,
+        "every tunnel carries one peer: {:?}",
+        t.handle
+            .tunnel_stats()
+            .iter()
+            .map(|s| s.live_peers)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(t.live(), 4);
+    assert_eq!(t.handle.peer_policy_stats().peers_moved, 2);
+    // Nobody shares a tunnel any more.
+    assert_eq!(t.handle.spread_peers(), 0);
+    let live = t.handle.live().unwrap();
+    for addr in &t.addrs {
+        assert_eq!(live.peer_errors(*addr), Some(0), "no error counted for {addr}");
+    }
+    t.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn peers_of_a_tunnel_just_removed_do_not_count_in_the_trim() -> anyhow::Result<()> {
     // Three seeds on two tunnels with room for six: two on one tunnel and
     // one on the other.

@@ -20,6 +20,7 @@ object Core {
             streams.absolutePath,
             prefs.getLong("budget", 0).takeIf { it > 0 }?.toULong()?.times(1048576u)).also {
                 it.setPool(prefs.getLong("pool", 0).takeIf { value -> value > 0 }?.toUInt())
+                it.setPoolMax(prefs.getLong("pool_max", 0).takeIf { value -> value > 0 }?.toUInt())
                 instance = it
             }
     }

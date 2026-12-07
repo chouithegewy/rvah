@@ -55,7 +55,8 @@ fn better_first(a: &TrimPeer, b: &TrimPeer) -> std::cmp::Ordering {
 /// The peers to let go so that at most `limit` stay, each tunnel keeping its
 /// best, at most `share` of them. Nothing while `limit` or fewer are live.
 ///
-/// The peers are ranked within their tunnel, best first. Every tunnel's
+/// The peers are ranked within their tunnel, best first. Those that have
+/// shown a speed come before those that have not; then every tunnel's
 /// first comes before any tunnel's second, and within a rank the better
 /// comes first: the first `limit` in that order stay. Then, for each of the
 /// `needed` pieces that none of those holds, its best holder stays too,
@@ -79,7 +80,16 @@ pub(crate) fn choose_let_go(
         members.sort_by(|a, b| better_first(a, b));
         ranked.extend(members.iter().take(share).copied().enumerate());
     }
-    ranked.sort_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then(better_first(a, b)));
+    // One that has delivered before one that has not, whatever its tunnel:
+    // a tunnel whose peers answered and brought nothing would otherwise
+    // keep one of them in the place of a peer that delivers.
+    ranked.sort_by(|(rank_a, a), (rank_b, b)| {
+        a.speed
+            .is_none()
+            .cmp(&b.speed.is_none())
+            .then(rank_a.cmp(rank_b))
+            .then(better_first(a, b))
+    });
     let mut kept: Vec<&TrimPeer> = ranked.iter().take(limit).map(|(_, p)| *p).collect();
     // A seeder among those kept holds every piece.
     if !kept.iter().any(|p| matches!(p.holds, Holds::Everything)) {
@@ -100,6 +110,49 @@ pub(crate) fn choose_let_go(
     peers
         .iter()
         .filter(|p| !kept.contains(&p.addr))
+        .map(|p| p.addr)
+        .collect()
+}
+
+/// The peers to move so that tunnels without a peer get one: at most
+/// `free` of those that share a tunnel with more peers than its `share`.
+///
+/// Peers that came during the start stay where they connected, several to
+/// a tunnel, and a stream that holds all the peers it may gives a fresh
+/// tunnel none. A tunnel carries about what one peer delivers, so a peer
+/// that shares one is worth more on a tunnel of its own. Each tunnel keeps
+/// its best, up to its share; of the others the worst go first, since one
+/// that is let go may not answer again. A peer that alone holds a piece the
+/// player needs stays: it would be gone for the seconds the move takes.
+pub(crate) fn choose_spread(
+    peers: &[TrimPeer],
+    needed: usize,
+    share: usize,
+    free: usize,
+) -> Vec<PeerHandle> {
+    if free == 0 {
+        return Vec::new();
+    }
+    let mut tunnels: std::collections::HashMap<TunnelId, Vec<&TrimPeer>> = Default::default();
+    for p in peers {
+        tunnels.entry(p.tunnel).or_default().push(p);
+    }
+    let mut sharing: Vec<&TrimPeer> = Vec::new();
+    for members in tunnels.values_mut() {
+        members.sort_by(|a, b| better_first(a, b));
+        sharing.extend(members.iter().skip(share).copied());
+    }
+    // The worst first.
+    sharing.sort_by(|a, b| better_first(b, a));
+    let alone = |p: &TrimPeer| {
+        (0..needed).any(|piece| {
+            p.holds.has(piece) && peers.iter().filter(|other| other.holds.has(piece)).count() == 1
+        })
+    };
+    sharing
+        .into_iter()
+        .filter(|p| !alone(p))
+        .take(free)
         .map(|p| p.addr)
         .collect()
 }
@@ -134,6 +187,49 @@ mod tests {
     }
 
     #[test]
+    fn peers_bunched_on_a_tunnel_are_moved_while_tunnels_carry_none() {
+        // 32 peers that came during the start can sit on thirteen tunnels.
+        // The stream is full then, and the fresh tunnels that replaced the
+        // silent ones never got a peer: a tunnel carries about what one
+        // peer delivers, so the stream ran on thirteen tunnels' worth.
+        let peers = [
+            peer(1, 0, Some(9.0)),
+            peer(2, 0, Some(3.0)),
+            peer(3, 0, Some(5.0)),
+            peer(11, 1, Some(4.0)),
+            peer(12, 1, Some(8.0)),
+            peer(21, 2, Some(7.0)),
+        ];
+        // Two tunnels carry none: the two slowest of those that share one go.
+        assert_eq!(ports(choose_spread(&peers, 0, 1, 2)), [2, 11]);
+        // With room for every one that shares, all of them go and each
+        // tunnel keeps its fastest.
+        assert_eq!(ports(choose_spread(&peers, 0, 1, 9)), [2, 3, 11]);
+        // No tunnel without a peer: nobody moves.
+        assert!(choose_spread(&peers, 0, 1, 0).is_empty());
+        // Two to a tunnel allowed: only the third of the first tunnel shares.
+        assert_eq!(ports(choose_spread(&peers, 0, 2, 5)), [2]);
+    }
+
+    #[test]
+    fn a_peer_that_alone_holds_a_needed_piece_is_not_moved() {
+        // It would be gone for the seconds the move takes, and with it the
+        // piece the player waits for.
+        let peers = [
+            part(1, 0, Some(9.0), &[false, true]),
+            part(2, 0, Some(1.0), &[true, false]),
+            part(3, 0, Some(2.0), &[false, true]),
+        ];
+        assert_eq!(ports(choose_spread(&peers, 2, 1, 2)), [3]);
+    }
+
+    #[test]
+    fn peers_that_have_shown_no_speed_move_before_those_that_have() {
+        let peers = [peer(1, 0, Some(1.0)), peer(2, 0, None), peer(3, 0, Some(2.0))];
+        assert_eq!(ports(choose_spread(&peers, 0, 1, 1)), [2]);
+    }
+
+    #[test]
     fn nothing_is_let_go_at_or_below_the_limit() {
         let peers = [
             peer(1, 0, Some(3.0)),
@@ -154,6 +250,23 @@ mod tests {
             ports(choose_let_go(&peers, 4, 1, 4)),
             [1, 2, 11, 12, 21, 22, 31, 32]
         );
+    }
+
+    #[test]
+    fn a_peer_that_has_delivered_stays_before_one_that_has_not_whatever_its_tunnel() {
+        // Two tunnels whose peers deliver and one whose peers answered and
+        // brought nothing. With room for four, the four that deliver stay:
+        // a silent tunnel's first peer does not take a delivering one's
+        // place for being first on its tunnel.
+        let peers = [
+            peer(1, 0, None),
+            peer(2, 0, None),
+            peer(11, 1, Some(5.0)),
+            peer(12, 1, Some(4.0)),
+            peer(21, 2, Some(3.0)),
+            peer(22, 2, Some(2.0)),
+        ];
+        assert_eq!(ports(choose_let_go(&peers, 4, 2, 4)), [1, 2]);
     }
 
     #[test]

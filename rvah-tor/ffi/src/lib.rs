@@ -193,6 +193,13 @@ impl RvahTor {
             run.engine.set_pool(start);
         }
     }
+    /// The most circuits a stream may grow to while its film is short;
+    /// none for the default.
+    pub fn set_pool_max(&self, max: Option<u32>) {
+        if let Some(run) = self.running() {
+            run.engine.set_pool_max(max);
+        }
+    }
     pub fn clear_cache(&self) {
         let _control = lock(&self.control);
         self.close_all();

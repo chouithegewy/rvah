@@ -70,6 +70,16 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     })
 }
 
+/// The most circuits a stream may grow to, as `RVAH_TOR_MAX_CIRCUITS` says
+/// it: a number from 4 to 1024. Anything else is the default.
+fn max_circuits(said: Option<&str>) -> Option<u32> {
+    said?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (4..=1024).contains(n))
+}
+
 /// What `serve` takes: how many circuits a stream starts with, if said.
 fn parse_serve(args: &[String]) -> Result<Option<u32>, String> {
     match args {
@@ -522,6 +532,9 @@ async fn start(pool: Option<u32>) -> Result<Started, i32> {
             }
         };
     engine.set_pool(pool);
+    engine.set_pool_max(max_circuits(
+        std::env::var("RVAH_TOR_MAX_CIRCUITS").ok().as_deref(),
+    ));
     // What a run that was killed left behind would count against this one's
     // cache; with the lock held, nothing here is anyone else's.
     engine.clear_cache().await;
@@ -783,6 +796,10 @@ mod tests {
     fn serve_takes_a_pool_and_nothing_else() {
         let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(parse_serve(&list(&[])), Ok(None));
+        assert_eq!(max_circuits(Some(" 512 ")), Some(512));
+        assert_eq!(max_circuits(Some("2000")), None);
+        assert_eq!(max_circuits(Some("many")), None);
+        assert_eq!(max_circuits(None), None);
         assert_eq!(parse_serve(&list(&["--pool", "32"])), Ok(Some(32)));
         assert!(parse_serve(&list(&["--pool", "5"])).is_err());
         assert!(parse_serve(&list(&["--loud"])).is_err());

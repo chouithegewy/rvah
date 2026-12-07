@@ -222,6 +222,9 @@ pub struct StreamStatus {
     /// Peers let go to bring the stream down to its limit.
     #[serde(default)]
     pub peers_let_go: u64,
+    /// Peers that shared a circuit and were moved to one that carried none.
+    #[serde(default)]
+    pub peers_moved: u64,
     /// Answers closed because their circuit, or the stream, held all the
     /// peers it may.
     #[serde(default)]
@@ -318,6 +321,7 @@ mod tests {
             cache_staged_bytes: 0,
             peers_at_ready: 0,
             peers_let_go: 0,
+            peers_moved: 0,
             answers_turned_away: 0,
             answers_dialled_again: 0,
             failed_checks: 0,
@@ -384,6 +388,7 @@ mod tests {
         });
         // What the debug display reads; set apart because one `json!` takes
         // no more keys than it has.
+        expected["peers_moved"] = json!(0);
         expected["piece_bytes"] = json!(4194304);
         expected["received_bytes"] = json!(3000);
         expected["circuits"] = json!([{"id": 7, "peers": 2, "connecting": 1,

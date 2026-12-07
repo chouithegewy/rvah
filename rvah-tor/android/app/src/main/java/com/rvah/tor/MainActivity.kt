@@ -47,6 +47,9 @@ class MainActivity : Activity() {
         }
         setting("Cache size", listOf(64, 128, 256, 512), "budget") { value -> Core.get(this).setBudget(if (value == 0) null else (value.toULong() * 1048576u)) }
         setting("Tunnel pool", listOf(8, 16, 32), "pool") { value -> Core.get(this).setPool(if (value == 0) null else value.toUInt()) }
+        // A stream starts with its pool and opens more while the film is short and every
+        // tunnel carries a peer: one peer to a tunnel. Automatic is 256.
+        setting("Most tunnels", listOf(64, 128, 256, 512), "pool_max") { value -> Core.get(this).setPoolMax(if (value == 0) null else value.toUInt()) }
         body.addView(Button(this).apply { text = "Clear cache"; setOnClickListener { executor.execute { Core.get(this@MainActivity).clearCache() } } })
         debug = DebugPlayback(this, body)
         debug.accept(intent)

@@ -21,6 +21,9 @@ pub struct TunnelSpec {
 pub struct TunnelStats {
     pub id: TunnelId,
     pub live_peers: u32,
+    /// Of those, the peers that have answered: their handshake came back
+    /// through the tunnel.
+    pub answered_peers: u32,
     pub connecting_peers: u32,
     /// Addresses known to answer, being dialled again in places kept for them.
     pub known_peers: u32,
@@ -40,6 +43,8 @@ pub(crate) struct Tunnel {
 #[derive(Default)]
 struct Counters {
     live: u32,
+    /// Live peers whose handshake came back through the tunnel.
+    answered: u32,
     connecting: u32,
     /// Addresses known to answer being dialled again: each holds a place.
     known: u32,
@@ -164,6 +169,7 @@ impl TunnelPool {
             addr,
             tunnel,
             live: false,
+            answered: false,
             known: true,
         })
     }
@@ -244,6 +250,7 @@ impl TunnelPool {
             addr,
             tunnel,
             live: false,
+            answered: false,
             known: false,
         })
     }
@@ -256,6 +263,19 @@ impl TunnelPool {
             .filter(|t| t.counters.lock().live > 0)
             .count()
     }
+    /// How many tunnels carry no peer and hold no place for one that is
+    /// being dialled again: a peer moved now would find them free.
+    pub fn without_peers(&self) -> usize {
+        self.table
+            .lock()
+            .tunnels
+            .values()
+            .filter(|t| {
+                let c = t.counters.lock();
+                c.live == 0 && c.known == 0
+            })
+            .count()
+    }
     pub fn stats(&self) -> Vec<TunnelStats> {
         self.entries()
             .into_iter()
@@ -264,6 +284,7 @@ impl TunnelPool {
                 TunnelStats {
                     id: t.id,
                     live_peers: c.live,
+                    answered_peers: c.answered,
                     connecting_peers: c.connecting,
                     known_peers: c.known,
                     fetched_bytes: c.bytes,
@@ -279,6 +300,8 @@ pub(crate) struct TunnelLease {
     addr: SocketAddr,
     pub tunnel: Arc<Tunnel>,
     live: bool,
+    /// Its handshake came back.
+    answered: bool,
     /// The address is known to answer and holds a place until it does.
     known: bool,
 }
@@ -322,6 +345,16 @@ impl TunnelLease {
         !full
     }
 }
+impl TunnelLease {
+    /// The peer's handshake came back through the tunnel: it carries a
+    /// peer now, not just an open connection.
+    pub fn answered(&mut self) {
+        if self.live && !self.answered {
+            self.answered = true;
+            self.tunnel.counters.lock().answered += 1;
+        }
+    }
+}
 impl Tunnel {
     pub fn received(&self, bytes: u64) {
         let mut c = self.counters.lock();
@@ -338,6 +371,9 @@ impl Drop for TunnelLease {
             t.owners.remove(&self.addr);
         }
         let mut c = self.tunnel.counters.lock();
+        if self.answered {
+            c.answered -= 1;
+        }
         if self.live {
             c.live -= 1;
         } else if self.known {
@@ -375,6 +411,22 @@ mod tests {
     }
     fn addr(n: u16) -> SocketAddr {
         (std::net::Ipv4Addr::LOCALHOST, n).into()
+    }
+    #[test]
+    fn a_tunnel_carries_a_peer_once_one_has_answered_through_it() {
+        // A connection that opens through a tunnel and never carries
+        // anything is no peer: the tunnel's path is dead, and it is one the
+        // pool must still be able to replace.
+        let pool = table(Some(6));
+        pool.add(spec()).unwrap();
+        let mut lease = pool.assign(addr(1)).unwrap();
+        assert!(lease.connected());
+        assert_eq!((pool.stats()[0].live_peers, pool.stats()[0].answered_peers), (1, 0));
+        lease.answered();
+        lease.answered();
+        assert_eq!(pool.stats()[0].answered_peers, 1, "counted once");
+        drop(lease);
+        assert_eq!((pool.stats()[0].live_peers, pool.stats()[0].answered_peers), (0, 0));
     }
     #[test]
     fn a_new_address_goes_to_the_tunnel_with_the_fewest_peers() {

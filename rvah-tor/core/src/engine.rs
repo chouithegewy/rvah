@@ -100,10 +100,10 @@ const PEER_ID_VERSION: (u8, u8, u8, u8) = (5, 0, 4, 0);
 
 /// The most peers a tunnel holds until the stream is ready.
 const PEERS_PER_TUNNEL: usize = 6;
-/// The most live peers a stream holds once it is ready. On a swarm of
-/// hundreds of seeders, about 32 live peers pulled two and a half times
-/// what about 200 did: docs/measurements/2026-11-shield-many-peers.md.
-const STREAM_PEERS: usize = 32;
+/// How long after peers were moved off a shared tunnel nothing more is
+/// moved: they wait ten seconds, are dialled again and need a moment to
+/// answer, and are in no tunnel's count meanwhile.
+const SPREAD_SETTLE: Duration = Duration::from_secs(30);
 
 /// How many of a ready stream's `limit` peers one tunnel takes: its share
 /// of them, and never more than two. Two peers to a tunnel delivered what
@@ -117,10 +117,19 @@ fn peer_share(limit: usize, circuits: usize) -> usize {
 /// every peer it may hold. At two peers a tunnel, sixteen tunnels have a
 /// place for all 32; more would add none, whether or not every place is
 /// taken at this moment.
-fn peer_room(limit: usize, circuits: usize, full: bool) -> crate::pool::PeerRoom {
-    crate::pool::PeerRoom {
-        full,
-        placed: circuits * peer_share(limit, circuits) >= limit,
+fn peer_room(limit: Option<usize>, circuits: usize, full: bool) -> crate::pool::PeerRoom {
+    match limit {
+        Some(limit) => crate::pool::PeerRoom {
+            full,
+            placed: circuits * peer_share(limit, circuits) >= limit,
+            follows: false,
+        },
+        // One peer for every tunnel: a new tunnel brings its own place.
+        None => crate::pool::PeerRoom {
+            full,
+            placed: false,
+            follows: true,
+        },
     }
 }
 /// The most addresses a tunnel tries at a time. Most addresses a tracker
@@ -152,9 +161,12 @@ pub struct Engine {
     cache: Arc<Cache>,
     clearing: std::sync::atomic::AtomicBool,
     pool_start: AtomicU32,
-    /// The limit of live peers for streams prepared from now on; 0 for
-    /// `STREAM_PEERS`.
+    /// The limit of live peers for streams prepared from now on; 0 for one
+    /// peer to every tunnel the stream has.
     stream_peers: AtomicU32,
+    /// The most tunnels a stream of the default pool grows to; 0 for the
+    /// default.
+    pool_max: AtomicU32,
     /// Peer addresses added to every stream prepared from now on; empty
     /// outside the leak audit.
     extra_peers: Mutex<Vec<std::net::SocketAddr>>,
@@ -224,8 +236,12 @@ struct Stream {
     applied: Mutex<Option<Applied>>,
     folder: PathBuf,
     pool_start: u32,
+    /// The most tunnels the stream grows to.
+    pool_max: u32,
     /// The most live peers this stream holds once it is ready.
-    stream_peers: usize,
+    /// The limit of live peers once the start is over; none for one peer
+    /// to every tunnel the stream has.
+    stream_peers: Option<usize>,
     /// Peers to try beside those the trackers name; see `set_extra_peers`.
     extra_peers: Vec<std::net::SocketAddr>,
     /// The read-ahead of the plan last applied, in seconds (an `f32`'s bits).
@@ -349,6 +365,7 @@ impl Engine {
             clearing: std::sync::atomic::AtomicBool::new(false),
             pool_start: AtomicU32::new(0),
             stream_peers: AtomicU32::new(0),
+            pool_max: AtomicU32::new(0),
             extra_peers: Mutex::default(),
             cache_sink: Mutex::default(),
             // Fetching for the cache costs a small device about one core per
@@ -433,9 +450,19 @@ impl Engine {
                 0 => crate::pool::default_pool().start,
                 n => n,
             },
+            pool_max: {
+                let start = self.pool_start.load(Ordering::Relaxed);
+                match (self.pool_max.load(Ordering::Relaxed), start) {
+                    // A size that was asked for stays what it is.
+                    (0, start) if start != 0 => start,
+                    (0, _) => crate::pool::default_pool().max,
+                    (max, 0) => max.max(crate::pool::default_pool().start),
+                    (max, start) => max.max(start),
+                }
+            },
             stream_peers: match self.stream_peers.load(Ordering::Relaxed) {
-                0 => STREAM_PEERS,
-                n => n as usize,
+                0 => None,
+                n => Some(n as usize),
             },
             extra_peers: lock(&self.extra_peers).clone(),
             read_ahead_s: AtomicU32::new(0),
@@ -517,6 +544,7 @@ impl Engine {
             cache_staged_bytes: 0,
             peers_at_ready: stream.peers_at_ready.load(Ordering::Relaxed),
             peers_let_go: 0,
+            peers_moved: 0,
             answers_turned_away: 0,
             answers_dialled_again: 0,
             failed_checks: 0,
@@ -569,7 +597,9 @@ impl Engine {
                     .into_iter()
                     .map(|c| crate::api::CircuitStatus {
                         id: u64::from(c.id.0),
-                        peers: c.live_peers,
+                        // Those that answered: a connection that only
+                        // opened is no peer.
+                        peers: c.answered_peers,
                         connecting: c.connecting_peers,
                         received_bytes: c.fetched_bytes,
                         age_s: c.age.as_secs().min(u64::from(u32::MAX)) as u32,
@@ -592,6 +622,7 @@ impl Engine {
                 status.unscheduled_requests = waste.unscheduled_requests;
                 let peers = chosen.handle.peer_policy_stats();
                 status.peers_let_go = peers.peers_let_go;
+                status.peers_moved = peers.peers_moved;
                 status.answers_turned_away = peers.answers_turned_away;
                 status.answers_dialled_again = peers.answers_dialled_again;
                 status.failed_checks = peers.failed_checks;
@@ -739,8 +770,17 @@ impl Engine {
             Ordering::Relaxed,
         );
     }
+    /// Sets the most tunnels a stream may grow to while its film is short,
+    /// for streams prepared from now on; `None` for the default (256, or the
+    /// size given to `set_pool`). From 4 to 1024.
+    pub fn set_pool_max(&self, max: Option<u32>) {
+        self.pool_max.store(
+            max.filter(|n| (4..=1024).contains(n)).unwrap_or(0),
+            Ordering::Relaxed,
+        );
+    }
     /// Sets the most live peers a stream holds once it is ready, for streams
-    /// prepared from now on; `None` for the default of 32.
+    /// prepared from now on; `None` for one peer to every tunnel it has.
     pub fn set_stream_peers(&self, peers: Option<u32>) {
         self.stream_peers
             .store(peers.unwrap_or(0), Ordering::Relaxed);
@@ -1020,7 +1060,8 @@ impl StreamTask {
                 .collect(),
             peers_per_tunnel: Some(PEERS_PER_TUNNEL),
             attempts_per_tunnel: Some(ATTEMPTS_PER_TUNNEL),
-            peer_limit: Some(PEER_LIMIT),
+            // (Room for a peer on every tunnel the stream may grow to.)
+            peer_limit: Some(PEER_LIMIT + self.stream.pool_max as usize),
             initial_peers: (!self.stream.extra_peers.is_empty())
                 .then(|| self.stream.extra_peers.clone()),
             ..Default::default()
@@ -1142,7 +1183,7 @@ impl StreamTask {
         let mut pool = Pool::new(PoolConfig {
             start: self.stream.pool_start,
             min_active: 4,
-            max: self.stream.pool_start,
+            max: self.stream.pool_max,
         });
         // Metadata already opened the complete initial pool.
         let _ = pool.tick(
@@ -1160,6 +1201,7 @@ impl StreamTask {
         // The number of tunnels the peer limits were last set for; `None`
         // until the stream is ready, when they are first set.
         let mut limits_for: Option<usize> = None;
+        let mut spread_after = epoch;
         let mut history: HashMap<u32, VecDeque<(Instant, u64)>> = HashMap::new();
         // Hands verified pieces to the cache for as long as the stream lives.
         let _hand_off = self.stream.duty.clone().map(|duty| {
@@ -1225,7 +1267,9 @@ impl StreamTask {
                         id: t.id.0,
                         age_s: age.as_secs_f32(),
                         bytes_10s: bytes,
-                        live_peers: t.live_peers,
+                        // A tunnel carries a peer once one has answered
+                        // through it.
+                        live_peers: t.answered_peers,
                     }
                 })
                 .collect();
@@ -1354,7 +1398,9 @@ impl StreamTask {
             if ready || pool.started() {
                 let circuits = chosen.handle.tunnel_stats().len();
                 if limits_for != Some(circuits) {
-                    let limit = self.stream.stream_peers;
+                    // One peer to every tunnel, unless a number was asked
+                    // for: more tunnels are more peers.
+                    let limit = self.stream.stream_peers.unwrap_or(circuits);
                     chosen
                         .handle
                         .set_peer_limits(Some(peer_share(limit, circuits)), Some(limit));
@@ -1371,6 +1417,14 @@ impl StreamTask {
                         chosen.handle.trim_peers();
                     }
                     limits_for = Some(circuits);
+                }
+                // Peers that came during the start sit several to a tunnel,
+                // and tunnels opened since carry none: a stream that holds
+                // all the peers it may gives them nobody. A tunnel carries
+                // about what one peer delivers, so those that share one are
+                // moved to the empty ones.
+                if now >= spread_after && chosen.handle.spread_peers() > 0 {
+                    spread_after = now + SPREAD_SETTLE;
                 }
             }
         }
@@ -1987,20 +2041,25 @@ mod tests {
         assert_eq!(peer_share(32, 0), 2);
         // A limit below the number of circuits: one each.
         assert_eq!(peer_share(1, 2), 1);
-        assert_eq!(STREAM_PEERS, 32);
     }
 
     #[test]
     fn the_pool_stops_growing_where_every_peer_has_a_place() {
         // Sixteen tunnels of two: a place for all 32, with 31 live or 32.
-        assert!(peer_room(32, 16, false).placed);
-        assert!(peer_room(32, 20, false).placed);
-        assert!(peer_room(32, 32, false).placed);
+        assert!(peer_room(Some(32), 16, false).placed);
+        assert!(peer_room(Some(32), 20, false).placed);
+        assert!(peer_room(Some(32), 32, false).placed);
         // Eight tunnels have sixteen places, four have eight: room to grow.
-        assert!(!peer_room(32, 8, false).placed);
-        assert!(!peer_room(32, 4, false).placed);
-        assert!(!peer_room(32, 4, false).full);
-        assert!(peer_room(32, 4, true).full);
+        assert!(!peer_room(Some(32), 8, false).placed);
+        assert!(!peer_room(Some(32), 4, false).placed);
+        assert!(!peer_room(Some(32), 4, false).full);
+        assert!(peer_room(Some(32), 4, true).full);
+        // Without a number of its own the stream may hold a peer for every
+        // tunnel: a new tunnel brings its place, however many there are.
+        for circuits in [4, 32, 256] {
+            let room = peer_room(None, circuits, true);
+            assert!(room.follows && !room.placed && room.full);
+        }
     }
 
     #[test]

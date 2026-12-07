@@ -53,9 +53,9 @@ class DebugPanelTest {
             listOf(
                 "Start    34 s of 60 · file known after 21 s · 20.0 GiB · pieces 16 MiB · 22.4 Mbit/s",
                 "Stream   held 11 s · read-ahead 28 s · calm · player 6 s of 15 MiB · 0 stalls",
-                "Network  5.8 MiB/s in, needs 2.7 · thrown away 12 MiB · 31 of 190 peers",
+                "Network  5.8 MiB/s in, needs 2.7 · thrown away 12 MiB · 31 peers connected · 190 addresses known",
                 "Storage  cache 96 of 137 MiB · low storage",
-                "Circuits 3 · 2 swapped · 1 ejected · 0 replaced for bad blocks",
+                "Circuits 3 open, 2 with a peer · 1 closed as idle · 0 for bad blocks · all swapped 2 times",
                 "  1 0.31   2 0.02   5 ..",
             ),
             panel.lines(read(second, 34_000), 34_000, waiting, player),
@@ -72,7 +72,7 @@ class DebugPanelTest {
     @Test
     fun theFirstReadingHasNoRates() {
         val lines = DebugPanel().lines(read(status(), 22_000), 22_000, waiting, player)
-        assertEquals("Network  — MiB/s in, needs 2.7 · thrown away 12 MiB · 31 of 190 peers", lines[2])
+        assertEquals("Network  — MiB/s in, needs 2.7 · thrown away 12 MiB · 31 peers connected · 190 addresses known", lines[2])
         assertEquals("  1 new    2 new    5 new", lines[5])
     }
 
@@ -126,7 +126,7 @@ class DebugPanelTest {
         val lines = panel.lines(read(old, 31_000), 31_000, waiting, player)
         assertEquals("Start    31 s of 60 · file known after 21 s · 20.0 GiB · 22.4 Mbit/s", lines[0])
         assertTrue(lines[2], lines[2].startsWith("Network  — MiB/s in"))
-        assertEquals("Circuits 3 · 2 swapped · 1 ejected · 0 replaced for bad blocks", lines[4])
+        assertEquals("Circuits 3 open · 1 closed as idle · 0 for bad blocks · all swapped 2 times", lines[4])
         assertEquals(5, lines.size)
     }
 

@@ -153,11 +153,17 @@ internal class DebugPanel {
             "player ${player.bufferedAheadMs / 1000} s of ${player.budgetBytes / MIB} MiB · ${player.stalls} stalls"
         val needs = now.bitrateBps?.let { ", needs ${decimals(it / 8.0 / MIB, 1)}" }.orEmpty()
         lines += "Network  ${mibPerS(rate, 1)} MiB/s in$needs · thrown away ${whole(now.wastedBytes.toDouble() / MIB)} MiB · " +
-            "${now.peersLive} of ${now.peersFound} peers"
+            "${now.peersLive} peers connected · ${now.peersFound} addresses known"
         lines += "Storage  cache ${whole(now.cacheBytes.toDouble() / MIB)} of ${whole(now.cacheCapBytes.toDouble() / MIB)} MiB" +
             if (now.lowStorage) " · low storage" else ""
-        lines += "Circuits ${now.tunnels} · ${now.swaps} swapped · ${now.ejected} ejected · " +
-            "${now.replacedForBadBlocks} replaced for bad blocks"
+        // How many there are and how many of them carry a peer: a circuit that was
+        // closed is gone from the list below, and the one opened in its place is at
+        // the end of it under a new number.
+        // (A companion from before the display names no circuits: nothing is said of
+        // their peers then.)
+        val carrying = if (now.circuits.isEmpty()) "" else ", ${now.circuits.count { it.peers > 0 }} with a peer"
+        lines += "Circuits ${now.tunnels} open$carrying · " +
+            "${now.ejected} closed as idle · ${now.replacedForBadBlocks} for bad blocks · all swapped ${now.swaps} times"
 
         val cells = now.circuits.map { circuit ->
             val seen = circuits[circuit.id]

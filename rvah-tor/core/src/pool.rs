@@ -1,21 +1,25 @@
 //! Relative tunnel rating and pool sizing, with no networking or wall-clock reads.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
+/// How long nothing is opened after a step that did not help.
+const GROWTH_PAUSE: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, Copy)]
 pub struct PoolConfig {
     pub start: u32,
     pub min_active: u32,
     pub max: u32,
 }
-/// 32 tunnels on every device. On a four-core TV (with the faster relay
-/// crypto), 32 delivered a fifth more than 8 and cost no more CPU per MiB:
-/// docs/measurements/2026-11-shield-circuits.md.
+/// 32 tunnels to start with on every device, and up to 256 while the film
+/// is short and the tunnels carry peers: one peer to a tunnel, so that is
+/// up to 256 peers (the owner's figure for a TV, 2026-12-07; `set_pool_max`
+/// changes it). On a four-core TV (with the faster relay crypto), 32
+/// delivered a fifth more than 8 and cost no more CPU per MiB.
 pub fn default_pool() -> PoolConfig {
-    let n = 32;
     PoolConfig {
-        start: n,
+        start: 32,
         min_active: 4,
-        max: n,
+        max: 256,
     }
 }
 #[derive(Debug, Clone)]
@@ -36,6 +40,9 @@ pub struct PeerRoom {
     /// The tunnels already have a place for every peer the stream may hold:
     /// more tunnels would add none.
     pub placed: bool,
+    /// The stream may hold one peer for every tunnel it has: its limit
+    /// follows the pool, and a new tunnel brings a place with it.
+    pub follows: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -67,7 +74,8 @@ pub struct Pool {
     ejected: u32,
     behind_since: Option<Instant>,
     growth: Option<(Instant, u64, HashSet<u32>)>,
-    growth_stopped: bool,
+    /// No step is taken before this: the last one did not help.
+    growth_paused_until: Option<Instant>,
 }
 impl Pool {
     pub fn new(cfg: PoolConfig) -> Self {
@@ -86,7 +94,7 @@ impl Pool {
             ejected: 0,
             behind_since: None,
             growth: None,
-            growth_stopped: false,
+            growth_paused_until: None,
         }
     }
     /// A rolling ten-second rate cannot prove cumulative silence. The engine
@@ -202,9 +210,11 @@ impl Pool {
         }
         if !self.startup_done && (ready || now.duration_since(start) >= Duration::from_secs(15)) {
             self.startup_done = true;
+            // A tunnel with a connected peer stays, whatever it has brought
+            // so far: the peer answered through it.
             let zeros = tunnels
                 .iter()
-                .filter(|s| !self.rated[&s.id].seen_data)
+                .filter(|s| !self.rated[&s.id].seen_data && s.live_peers == 0)
                 .map(|s| s.id)
                 .collect();
             let actions = self.eject(zeros, now, true);
@@ -261,7 +271,12 @@ impl Pool {
             } else {
                 r.weak = 0;
             }
+            // A tunnel is replaced when it carries no peer, or when its peer
+            // has brought nothing at all in this window. One whose peer
+            // delivers stays, however slowly: more tunnels are opened
+            // instead when the film is short.
             if r.weak >= 3
+                && (s.live_peers == 0 || s.bytes_10s == 0)
                 && Some(s.id) != best
                 && now.duration_since(r.refilled) >= Duration::from_secs(20)
             {
@@ -286,12 +301,19 @@ impl Pool {
             let old = old.clone();
             self.growth = None;
             if failed {
-                self.growth_stopped = true;
-                let mut newest: Vec<_> = tunnels.iter().filter(|s| !old.contains(&s.id)).collect();
-                newest.sort_by(|a, b| a.age_s.total_cmp(&b.age_s));
-                let n = (tunnels.len() / 2)
-                    .min(tunnels.len().saturating_sub(self.cfg.min_active as usize));
-                let ids = newest.into_iter().take(n).map(|s| s.id).collect();
+                // The step did not help. Its tunnels that got a peer stay;
+                // those that got none are closed, and nothing more is
+                // opened for a minute. (Growth once stopped for the rest of
+                // the stream, and the step's tunnels were closed with their
+                // peers.)
+                self.growth_paused_until = Some(now + GROWTH_PAUSE);
+                let spare = tunnels.len().saturating_sub(self.cfg.min_active as usize);
+                let ids: Vec<u32> = tunnels
+                    .iter()
+                    .filter(|s| !old.contains(&s.id) && s.live_peers == 0)
+                    .map(|s| s.id)
+                    .take(spare)
+                    .collect();
                 return self.eject(ids, now, false);
             }
         }
@@ -300,13 +322,24 @@ impl Pool {
         let behind = player_buffer_s < read_ahead_target_s / 2.0
             || (player_buffer_s < read_ahead_target_s
                 && u128::from(arrival_bps) * 2 < u128::from(bitrate_bps) * 3);
-        // A stream gains nothing from more tunnels while it holds all the
-        // peers it may, or while its tunnels already have a place for every
-        // one of them: the new tunnels could take no peer, the step would be
-        // judged useless, and growth would stop for the rest of the stream.
-        if behind && !self.growth_stopped && !peers.full && !peers.placed {
+        // Where the limit follows the pool, a new tunnel brings a place for
+        // a peer: more help once nearly every tunnel carries one. While many
+        // are empty, more would be as empty.
+        // Where the limit is fixed, a stream gains nothing from more tunnels
+        // while it holds all the peers it may, or while its tunnels already
+        // have a place for every one of them: the new tunnels could take no
+        // peer and the step would be judged useless.
+        let empty = tunnels.iter().filter(|s| s.live_peers == 0).count();
+        let room = if peers.follows {
+            empty * 8 <= tunnels.len()
+        } else {
+            !peers.full && !peers.placed
+        };
+        let paused = self.growth_paused_until.is_some_and(|until| now < until);
+        if behind && room {
             let since = self.behind_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_secs(15)
+            if !paused
+                && now.duration_since(*since) >= Duration::from_secs(15)
                 && self.growth.is_none()
                 && (tunnels.len() as u32) < self.cfg.max
             {
@@ -423,23 +456,27 @@ mod tests {
             vec![Action::Open(8)]
         );
         let d = default_pool();
-        assert_eq!((d.start, d.min_active, d.max), (32, 4, 32));
+        assert_eq!((d.start, d.min_active, d.max), (32, 4, 256));
     }
     #[test]
-    fn startup_zeros_are_ejected_once_at_ready_or_fifteen_seconds() {
+    fn tunnels_without_a_peer_at_the_end_of_the_start_are_replaced_once() {
         for ready_time in [6, 15] {
             let b = Instant::now();
             let mut p = Pool::new(cfg(8, 8));
             tick(&mut p, b, 0, &[], 0., 0, false);
             let mut s = samples(8, 15., 1000);
+            // Three brought nothing: one of them carries a peer that has
+            // not delivered yet, two carry none.
             for t in &mut s[5..] {
                 t.bytes_10s = 0;
             }
+            (s[6].live_peers, s[7].live_peers) = (0, 0);
+            // A tunnel with a connected peer stays: only the two without go.
             assert_eq!(
                 tick(&mut p, b, ready_time, &s, 10., 2_000_000, ready_time == 6),
-                vec![Action::Eject(vec![5, 6, 7]), Action::Open(3)]
+                vec![Action::Eject(vec![6, 7]), Action::Open(2)]
             );
-            assert_eq!(p.ejected(), 3);
+            assert_eq!(p.ejected(), 2);
             assert!(
                 !tick(&mut p, b, 16, &s, 10., 2_000_000, true)
                     .iter()
@@ -448,19 +485,54 @@ mod tests {
         }
     }
     #[test]
-    fn weak_requires_three_distinct_ten_second_windows() {
+    fn a_tunnel_without_a_peer_is_replaced_after_three_ten_second_windows() {
         let b = Instant::now();
         let mut p = Pool::new(cfg(8, 8));
         tick(&mut p, b, 0, &[], 0., 0, false);
+        // Every tunnel brought something during the start; then one loses
+        // its peer and gets no other.
         let mut s = samples(8, 20., 1000);
-        s[0].bytes_10s = 100;
-        for t in 1..30 {
+        assert!(tick(&mut p, b, 1, &s, 15., 2_000_000, true).is_empty());
+        (s[0].bytes_10s, s[0].live_peers) = (0, 0);
+        for t in 2..30 {
             assert!(tick(&mut p, b, t, &s, 15., 2_000_000, true).is_empty());
         }
         assert_eq!(
             tick(&mut p, b, 30, &s, 15., 2_000_000, true),
             vec![Action::Eject(vec![0]), Action::Open(1)]
         );
+    }
+    #[test]
+    fn a_tunnel_whose_peer_brings_nothing_for_three_windows_is_replaced() {
+        // A peer answered through it and nothing has come since, while the
+        // film wants more and the others deliver: the path is dead.
+        let b = Instant::now();
+        let mut p = Pool::new(cfg(8, 8));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        let mut s = samples(8, 20., 1000);
+        assert!(tick(&mut p, b, 1, &s, 15., 2_000_000, true).is_empty());
+        s[0].bytes_10s = 0;
+        for t in 2..30 {
+            assert!(tick(&mut p, b, t, &s, 15., 2_000_000, true).is_empty());
+        }
+        assert_eq!(
+            tick(&mut p, b, 30, &s, 15., 2_000_000, true),
+            vec![Action::Eject(vec![0]), Action::Open(1)]
+        );
+    }
+    #[test]
+    fn a_slow_tunnel_that_carries_a_peer_is_kept() {
+        // The owner's rule: a circuit with a connected peer stays. More
+        // circuits are opened instead when the stream is short.
+        let b = Instant::now();
+        let mut p = Pool::new(cfg(8, 8));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        let mut s = samples(8, 20., 1000);
+        s[0].bytes_10s = 100;
+        for t in 1..120 {
+            let actions = tick(&mut p, b, t, &s, 15., 2_000_000, true);
+            assert!(actions.is_empty(), "{actions:?} at {t}");
+        }
     }
     #[test]
     fn equal_slow_tunnels_are_not_rotated() {
@@ -472,16 +544,19 @@ mod tests {
         }
     }
     #[test]
-    fn never_best_and_at_most_a_quarter() {
+    fn at_most_a_quarter_of_the_tunnels_is_replaced_at_a_time() {
         let b = Instant::now();
         let mut p = Pool::new(cfg(8, 8));
         tick(&mut p, b, 0, &[], 0., 0, false);
+        // After a start in which all delivered, four tunnels carry no peer
+        // and four carry one.
+        assert!(tick(&mut p, b, 1, &samples(8, 20., 1000), 15., 2_000_000, true).is_empty());
         let s: Vec<_> = (0..8)
             .map(|id| Sample {
                 id,
                 age_s: 20.,
-                bytes_10s: 4u64.pow(id),
-                live_peers: 1,
+                bytes_10s: if id < 4 { 0 } else { 1000 },
+                live_peers: u32::from(id >= 4),
             })
             .collect();
         for t in [10, 20] {
@@ -561,6 +636,7 @@ mod tests {
                 PeerRoom {
                     full: peers_full,
                     placed: false,
+                    follows: false,
                 },
             )
         };
@@ -578,7 +654,7 @@ mod tests {
         assert_eq!(behind(&mut roomy, 16, false), vec![Action::Open(4)]);
     }
     #[test]
-    fn doubles_and_undoes_unhelpful_growth() {
+    fn a_step_that_does_not_help_keeps_what_carries_a_peer_and_pauses_growth_for_a_minute() {
         let b = Instant::now();
         let mut p = Pool::new(cfg(4, 16));
         tick(&mut p, b, 0, &[], 0., 0, false);
@@ -588,15 +664,81 @@ mod tests {
             tick(&mut p, b, 16, &s, 5., 1_000_000, true),
             vec![Action::Open(4)]
         );
+        // Of the four new tunnels two got a peer.
         let mut s = samples(8, 30., 100);
         for v in &mut s[4..] {
             v.age_s = 15.;
         }
+        (s[6].live_peers, s[7].live_peers) = (0, 0);
         assert_eq!(
             tick(&mut p, b, 31, &s, 5., 1_050_000, true),
-            vec![Action::Eject(vec![4, 5, 6, 7])]
+            vec![Action::Eject(vec![6, 7])],
+            "only the new tunnels without a peer are closed"
         );
-        assert!(tick(&mut p, b, 60, &samples(4, 30., 100), 5., 1_000_000, true).is_empty());
+        // Still behind: nothing for a minute, then it grows again. (It once
+        // stopped for the rest of the stream.)
+        let s = samples(6, 60., 100);
+        for t in 32..91 {
+            let actions = tick(&mut p, b, t, &s, 5., 1_050_000, true);
+            assert!(actions.is_empty(), "{actions:?} at {t}");
+        }
+        assert_eq!(
+            tick(&mut p, b, 91, &s, 5., 1_050_000, true),
+            vec![Action::Open(6)]
+        );
+    }
+    #[test]
+    fn a_pool_whose_limit_follows_it_grows_when_its_tunnels_carry_peers_and_the_film_is_short() {
+        // One peer to a tunnel, and as many peers as tunnels: every tunnel
+        // carrying its peer is a stream that holds all it may. That is when
+        // more tunnels help, each bringing a place for one more peer.
+        let follows = PeerRoom {
+            full: true,
+            placed: true,
+            follows: true,
+        };
+        let step = |p: &mut Pool, b: Instant, t: u64, s: &[Sample]| {
+            p.tick(
+                b + Duration::from_secs(t),
+                s,
+                5.,
+                5.,
+                30.,
+                1_000_000,
+                4_000_000,
+                true,
+                false,
+                follows,
+            )
+        };
+        let b = Instant::now();
+        let mut p = Pool::new(cfg(32, 256));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        let s = samples(32, 30., 1000);
+        assert!(step(&mut p, b, 1, &s).is_empty());
+        assert_eq!(
+            step(&mut p, b, 16, &s),
+            vec![Action::Open(32)],
+            "32 become 64"
+        );
+        // With many of them empty, more tunnels would be as empty.
+        let mut p = Pool::new(cfg(32, 256));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        let mut s = samples(32, 30., 1000);
+        assert!(step(&mut p, b, 1, &s).is_empty());
+        for v in &mut s[..5] {
+            (v.bytes_10s, v.live_peers) = (0, 0);
+        }
+        for t in 2..29 {
+            let actions = step(&mut p, b, t, &s);
+            assert!(actions.is_empty(), "{actions:?} at {t}");
+        }
+        // Never past the most it may have.
+        let mut p = Pool::new(cfg(32, 40));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        let s = samples(32, 30., 1000);
+        step(&mut p, b, 1, &s);
+        assert_eq!(step(&mut p, b, 16, &s), vec![Action::Open(8)]);
     }
     #[test]
     fn productive_growth_can_double_again_to_max() {
@@ -652,11 +794,13 @@ mod tests {
                     live_peers: 1,
                 })
                 .collect();
+            // One tunnel never gets a peer, and neither does any that
+            // takes its place.
             current.push(Sample {
                 id: weak_id,
                 age_s: (t - born) as f32,
-                bytes_10s: 100,
-                live_peers: 1,
+                bytes_10s: 0,
+                live_peers: 0,
             });
             for action in tick(&mut p, b, t, &current, 15., 2_000_000, true) {
                 if let Action::Eject(ids) = action {
@@ -669,7 +813,6 @@ mod tests {
         }
         assert_eq!(p.ejected(), 4, "useless replacements must stop");
     }
-
     /// A pool driven a second at a time, its actions applied as the engine
     /// applies them.
     struct Sim {
@@ -756,6 +899,7 @@ mod tests {
         let all_placed = PeerRoom {
             full: false,
             placed: true,
+            follows: false,
         };
         let mut sim = Sim::growing(4, 32);
         // Behind: each doubling doubles what arrives, up to sixteen tunnels.
@@ -792,6 +936,7 @@ mod tests {
         let full = PeerRoom {
             full: true,
             placed: true,
+            follows: false,
         };
         let mut sim = Sim::new(32);
         sim.step(15., 2_000_000, full, 0);
@@ -810,22 +955,17 @@ mod tests {
             0,
             "tunnels that could take no peer were replaced"
         );
-        // A tunnel with a peer turns weak, a hundredth of the others: it is
-        // still replaced.
-        let weak = 12;
+        // A tunnel with a peer turns slow, a hundredth of the others: it
+        // carries a connected peer, and stays.
+        let slow = 12;
         sim.tunnels
             .iter_mut()
-            .find(|s| s.id == weak)
+            .find(|s| s.id == slow)
             .unwrap()
             .bytes_10s = 10;
-        let mut replaced = false;
         for _ in 0..120 {
-            for a in sim.step(15., 2_000_000, full, 0) {
-                if let Action::Eject(ids) = a {
-                    replaced |= ids.contains(&weak);
-                }
-            }
+            sim.step(15., 2_000_000, full, 0);
         }
-        assert!(replaced, "a weak tunnel with a peer was not replaced");
+        assert_eq!(sim.pool.ejected(), 0, "a tunnel with a peer was closed");
     }
 }

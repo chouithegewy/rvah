@@ -325,6 +325,13 @@ impl ManagedTorrent {
     pub fn trim_peers(&self) -> usize {
         self.live().map_or(0, |live| live.trim_peers())
     }
+    /// Moves peers that share a tunnel to tunnels that carry none: lets go
+    /// of as many as there are such tunnels, each tunnel keeping its best up
+    /// to its share. They are dialled again as peers known to answer, and
+    /// only a tunnel with a free place takes them. Returns how many moved.
+    pub fn spread_peers(&self) -> usize {
+        self.live().map_or(0, |live| live.spread_peers())
+    }
     /// The stream has a limit of live peers and holds that many.
     pub fn peers_full(&self) -> bool {
         self.shared.tunnels.full()

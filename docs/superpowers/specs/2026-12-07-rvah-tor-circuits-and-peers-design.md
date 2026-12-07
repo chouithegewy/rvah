@@ -1,0 +1,98 @@
+# rvah-tor: circuits and peers that follow the film
+
+**Status:** approved by the owner on 2026-12-07 ("build"), with his figures
+added the same hour. Built on `rvah-tor-peers`.
+
+## What the owner saw and said
+
+Watching the debug display on a TV, on a swarm of more than 600 addresses:
+32 peers, 19 circuits ejected, and the circuits opened in their place
+without a peer for the rest of the film. His words, in order: "don't shrink
+to 4 circuits", "keep all circuits alive", "let a higher bandwidth circuit
+handle more peers", "more peers in general", "32 peers is too few", "keep
+circuits with connected peers, start more circuits", "dynamically", and
+then the figures: 256 circuits for 256 peers on the TV, and a way to try
+512 of each.
+
+## What was wrong
+
+- Peers that came during the start stayed where they connected, up to six
+  on a circuit. When the limit of 32 peers first applied they were spread
+  only if the stream held more than 32. With 32 or fewer, the stream was
+  full, a circuit took new peers only up to its share of one, and every
+  circuit opened afterwards got nobody. A circuit carries about what one
+  peer delivers, so such a stream ran on a dozen circuits with the rest idle.
+- Circuits that had brought nothing by the end of the start were closed
+  with the peers on them, although those peers had answered and had simply
+  not been asked for anything yet.
+- A full minute of a full read-ahead closed all but four circuits; growth
+  back took fifteen seconds a step and ended for good after one step that
+  did not help.
+- 32 peers were the most a stream held, whatever its swarm.
+
+## Approaches
+
+- **A, built:** one peer to a circuit, as many peers as circuits, and more
+  circuits while the film is short. The unit that carries traffic is the
+  pair of a circuit and its peer.
+- **B:** keep 32 circuits and raise the peers on each. Measured earlier:
+  two peers on a circuit delivered what one did, and about 200 peers on 32
+  circuits delivered less than half of what 32 did.
+- **C:** a fixed larger pool (256 circuits from the start). It pays for 256
+  circuits on every film, also where a tenth of them would do.
+
+## The rules
+
+1. **Spread.** A circuit carries a peer once one has answered through it
+   (its handshake came back; a connection that only opened is not one).
+   While circuits carry none, peers that share a circuit are moved to them:
+   the worst of each sharing group first, as many as there are free
+   circuits, never one that alone holds a piece the player needs. They are
+   let go without an error and dialled again as peers known to answer, and
+   only a circuit with a free place takes them. Nothing more is moved for
+   thirty seconds after a move.
+2. **The limit follows the circuits.** A stream holds one peer for every
+   circuit it has. (A number set with `set_stream_peers` still fixes it,
+   for experiments.) When the limit first applies, peers that have
+   delivered stay before peers that have not, whatever their circuit.
+3. **Growth.** A stream starts with 32 circuits. While the player is behind
+   for fifteen seconds and no more than an eighth of the circuits are
+   without a peer, the pool doubles, up to the most it may have: 256 by
+   default, set with "Most tunnels" in the companion's settings (64 to 512)
+   or `RVAH_TOR_MAX_CIRCUITS` on Linux (4 to 1024). A step is judged after
+   fifteen seconds: if what arrives has not risen by a tenth, the step's
+   circuits that got no peer are closed, those that got one stay, and
+   nothing is opened for a minute.
+4. **What is closed.** At the end of the start, circuits through which no
+   peer answered are replaced once. Later a circuit is replaced when it
+   carries no peer, or when its peer has brought nothing at all for three
+   ten-second windows while the film wants more and the others deliver. A
+   circuit whose peer delivers stays, however slowly. Nothing is closed
+   because the read-ahead is full.
+5. **The display** says "N peers connected · M addresses known" and
+   "N open, K with a peer · E closed as idle …".
+
+## Not built
+
+The second peer on the fastest circuits once the pool is at its ceiling
+(item 5 of the proposal): with a ceiling of 256 it would rarely apply, and
+the earlier measurement says a second peer on a circuit adds nothing.
+
+## What is not known
+
+- Whether more than 32 pairs of circuit and peer raise what a TV receives.
+  Its own client was the limit at about 5 to 7 MiB/s in the measurements of
+  2026-12-03/04; the earlier figure of 200 peers against 32 was taken with
+  six peers to a circuit, not one. To be measured on the TV.
+- What 256 or 512 circuits cost there in memory and processor time.
+- Whether a step's fifteen seconds are enough on a slow device for new
+  circuits to show a gain; a step judged too early costs a minute.
+- A slow path with a peer that delivers a little is never replaced now.
+
+## Tests
+
+`trim` (which peers move, who stays at the limit), `tunnels` (a peer that
+answered), `e2e_tunnels::peers_that_share_a_tunnel_move_to_tunnels_that_carry_none`,
+`pool` (what is closed, growth with a limit that follows, the pause),
+`local_swarm::a_short_film_whose_tunnels_all_carry_a_peer_gets_more_tunnels_and_more_peers`,
+and the earlier tests rewritten where the owner's rule reverses them.

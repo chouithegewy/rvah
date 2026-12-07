@@ -1316,15 +1316,46 @@ impl TorrentStateLive {
         let (share, Some(limit)) = self.shared.tunnels.limits() else {
             return 0;
         };
+        let Some((peers, needed)) = self.peers_on_tunnels() else {
+            return 0;
+        };
+        if peers.len() <= limit {
+            return 0;
+        }
+        let share = share.unwrap_or(usize::MAX);
+        let let_go = crate::trim::choose_let_go(&peers, needed, share, limit);
+        self.let_go(let_go, |policy| policy.add_peers_let_go())
+    }
+
+    /// Moves peers that share a tunnel to tunnels that carry none (see
+    /// `trim.rs`): as many as there are such tunnels are closed without an
+    /// error and stay known as peers that answer, and a tunnel with a free
+    /// place takes them when they are dialled again. Returns how many.
+    pub(crate) fn spread_peers(&self) -> usize {
+        let (Some(share), _) = self.shared.tunnels.limits() else {
+            return 0;
+        };
+        let free = self.shared.tunnels.without_peers();
+        if free == 0 {
+            return 0;
+        }
+        let Some((peers, needed)) = self.peers_on_tunnels() else {
+            return 0;
+        };
+        let moved = crate::trim::choose_spread(&peers, needed, share, free);
+        self.let_go(moved, |policy| policy.add_peers_moved())
+    }
+
+    /// The live peers on the stream's tunnels as the trim sees them, and
+    /// how many pieces the player needs that are not held yet.
+    fn peers_on_tunnels(&self) -> Option<(Vec<crate::trim::TrimPeer>, usize)> {
         // What the player needs and is not held yet. The state lock is
         // released before the peer table is touched: a dying peer holds its
         // shard of the table while it takes that lock.
         let scheduled = self.shared.urgent.lock().ids();
         let needed: Vec<usize> = {
             let g = self.lock_read("trim_peers");
-            let Ok(chunks) = g.get_chunks() else {
-                return 0;
-            };
+            let chunks = g.get_chunks().ok()?;
             let have = chunks.get_have_pieces().as_slice();
             scheduled
                 .into_iter()
@@ -1355,23 +1386,28 @@ impl TorrentStateLive {
             };
             live.push((*pe.key(), tunnel, holds));
         }
-        if live.len() <= limit {
-            return 0;
-        }
-        let peers: Vec<crate::trim::TrimPeer> = {
-            let urgent = self.shared.urgent.lock();
-            live.into_iter()
-                .map(|(addr, tunnel, holds)| crate::trim::TrimPeer {
-                    addr,
-                    tunnel,
-                    speed: urgent.peer_speed(addr),
-                    holds,
-                })
-                .collect()
-        };
-        let share = share.unwrap_or(usize::MAX);
+        let urgent = self.shared.urgent.lock();
+        let peers = live
+            .into_iter()
+            .map(|(addr, tunnel, holds)| crate::trim::TrimPeer {
+                addr,
+                tunnel,
+                speed: urgent.peer_speed(addr),
+                holds,
+            })
+            .collect();
+        Some((peers, needed.len()))
+    }
+
+    /// Closes these live peers without an error: they stay known as peers
+    /// that answer. Returns how many were closed, each counted by `count`.
+    fn let_go(
+        &self,
+        peers: Vec<PeerHandle>,
+        count: impl Fn(&crate::peer_policy::PeerPolicyCounters),
+    ) -> usize {
         let mut let_go = 0;
-        for addr in crate::trim::choose_let_go(&peers, needed.len(), share, limit) {
+        for addr in peers {
             let closing = self.peers.with_peer_mut(addr, "trim_peers", |p| {
                 let tx = match p.get_state() {
                     PeerState::Live(l) => l.tx.clone(),
@@ -1381,7 +1417,7 @@ impl TorrentStateLive {
                 tx.send(WriterRequest::Disconnect(Ok(()))).is_ok()
             });
             if closing == Some(true) {
-                self.shared.peer_policy.add_peers_let_go();
+                count(&self.shared.peer_policy);
                 let_go += 1;
             }
         }
@@ -1630,6 +1666,11 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
         self.state.set_peer_live(self.addr, handshake, ckind);
+        // Its tunnel carries a peer from now on: a connection that only
+        // opened does not make it one.
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.lock().answered();
+        }
         Ok(())
     }
 

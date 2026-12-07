@@ -104,6 +104,7 @@ mod tests {
             cache_staged_bytes: 0,
             peers_at_ready: 0,
             peers_let_go: 0,
+            peers_moved: 0,
             answers_turned_away: 0,
             answers_dialled_again: 0,
             failed_checks: 0,

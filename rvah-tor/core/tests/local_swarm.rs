@@ -861,7 +861,38 @@ async fn an_explicit_pool_of_four_is_respected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_weak_tunnel_is_replaced_after_three_rating_windows() {
+async fn a_short_film_whose_tunnels_all_carry_a_peer_gets_more_tunnels_and_more_peers() {
+    // Eight peers, and a pool that starts with four tunnels of 1 MiB/s and
+    // may grow to eight. The film needs 16 MiB/s. Once the start is over
+    // each tunnel keeps one peer; the film is short and every tunnel
+    // carries its peer, so four more are opened, and the peers that were
+    // let go take them: one peer to a tunnel, as many peers as tunnels.
+    let swarm = support::Swarm::new(256 << 20).await;
+    let transport = support::PerTunnelTransport::with_silent(swarm.seeder_addr(), 0);
+    let engine =
+        Engine::with_ladder_scale(transport.clone(), swarm.tmp("cache"), Some(256 << 20), 0.2)
+            .await
+            .unwrap();
+    engine.set_pool(Some(4));
+    engine.set_pool_max(Some(8));
+    let mut request = swarm.request();
+    request.runtime_s = Some(16);
+    let id = engine.prepare(request).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.tunnels == 8 && s.peers_live == 8, WAIT).await;
+    assert!(st.circuits.iter().all(|c| c.peers == 1), "{st:?}");
+    // Never past the most it may have.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let st = engine.status(&id).unwrap();
+    assert_eq!(st.tunnels, 8, "{st:?}");
+    assert_ne!(st.state, State::Dead);
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_tunnel_whose_peer_delivers_is_kept() {
+    // One of eight paths is far slower than the others. It carries a peer
+    // that delivers, and stays (the owner's rule: keep circuits with
+    // connected peers). It was once replaced after three rating windows.
     let swarm = support::Swarm::new(256 << 20).await;
     let transport = support::PerTunnelTransport::with_one_weak(swarm.seeder_addr());
     let engine =
@@ -872,16 +903,13 @@ async fn one_weak_tunnel_is_replaced_after_three_rating_windows() {
     let mut request = swarm.request();
     request.runtime_s = Some(32);
     let id = engine.prepare(request).await.unwrap();
-    let began = Instant::now();
-    let st = support::wait_for(&engine, &id, |s| s.tunnels_ejected > 0, WAIT).await;
-    assert!(
-        began.elapsed() >= Duration::from_secs(6),
-        "a weak path must survive three rating windows"
-    );
-    assert_eq!(st.tunnels_ejected, 1);
-    assert_eq!(st.tunnels, 8);
-    assert_eq!(transport.created.load(Ordering::SeqCst), 9);
     support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    // Five rating windows at a fifth of their length.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let st = engine.status(&id).unwrap();
+    assert_eq!(st.tunnels_ejected, 0, "{st:?}");
+    assert_eq!(st.tunnels, 8);
+    assert_eq!(transport.created.load(Ordering::SeqCst), 8);
     engine.clear_cache().await;
 }
 
@@ -1517,18 +1545,18 @@ async fn the_stream_holds_its_limit_after_ready() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stream_at_its_limit_loses_no_peer_when_ready_ejects_silent_tunnels() {
+async fn a_stream_over_its_limit_at_ready_lets_go_of_the_peers_that_deliver_nothing() {
     let swarm = support::Swarm::new(64 << 20).await;
-    // Eight tunnels with two peers each. Three tunnels' peers connect and
+    // Eight tunnels with two peers each. Three tunnels' peers answer and
     // deliver nothing; the ten others deliver.
     let transport = support::PerTunnelTransport::two_a_tunnel(swarm.seeder_addr(), 3);
     let engine = Engine::new(transport.clone(), swarm.tmp("cache"), Some(128 << 20))
         .await
         .unwrap();
     engine.set_pool(Some(8));
-    // Ten peers deliver, and the stream may hold ten: it is to lose none.
-    // At ready the pool removes the three silent tunnels in the same turn
-    // that sets the limit; their six peers are still live for a moment.
+    // Ten peers deliver, and the stream may hold ten. A tunnel through which
+    // a peer answered stays at ready (it was once removed there, with its
+    // peers): the limit lets go of the six that have shown no speed.
     engine.set_stream_peers(Some(10));
     let id = engine.prepare(swarm.request()).await.unwrap();
     let st = support::wait_for(
@@ -1538,11 +1566,18 @@ async fn a_stream_at_its_limit_loses_no_peer_when_ready_ejects_silent_tunnels() 
         WAIT,
     )
     .await;
-    assert_eq!(st.peers_at_ready, 10, "{st:?}");
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let st = engine.status(&id).unwrap();
-    assert!(st.tunnels_ejected >= 3, "{st:?}");
-    assert_eq!((st.peers_live, st.peers_let_go), (10, 0), "{st:?}");
+    assert_eq!(st.peers_at_ready, 16, "{st:?}");
+    let st = support::wait_for(&engine, &id, |s| s.peers_live == 10, WAIT).await;
+    assert_eq!(st.peers_let_go, 6, "{st:?}");
+    assert_eq!(st.tunnels_ejected, 0, "{st:?}");
+    // Every tunnel that still carries a peer has delivered.
+    assert!(
+        st.circuits
+            .iter()
+            .filter(|c| c.peers > 0)
+            .all(|c| c.received_bytes > 0),
+        "{st:?}"
+    );
     engine.clear_cache().await;
 }
 

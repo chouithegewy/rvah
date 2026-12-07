@@ -68,7 +68,7 @@ impl Panel {
             .map(|bps| format!(", needs {:.1}", bps as f64 / 8.0 / MIB))
             .unwrap_or_default();
         lines.push(format!(
-            "Network  {} MiB/s in{needs} · thrown away {:.0} MiB · {} of {} peers",
+            "Network  {} MiB/s in{needs} · thrown away {:.0} MiB · {} peers connected · {} addresses known",
             mib_s(self.rate, 1),
             status.wasted_bytes as f64 / MIB,
             status.peers_live,
@@ -84,12 +84,25 @@ impl Panel {
                 ""
             }
         ));
+        // How many there are and how many of them carry a peer: a circuit
+        // that was closed is gone from the list below, and the one opened
+        // in its place is at the end of it under a new number.
+        // (A companion from before the display names no circuits: nothing
+        // is said of their peers then.)
+        let carrying = if status.circuits.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", {} with a peer",
+                status.circuits.iter().filter(|c| c.peers > 0).count()
+            )
+        };
         lines.push(format!(
-            "Circuits {} · {} swapped · {} ejected · {} replaced for bad blocks",
+            "Circuits {} open{carrying} · {} closed as idle · {} for bad blocks · all swapped {} times",
             status.tunnels,
-            status.swaps,
             status.tunnels_ejected,
-            status.circuits_replaced_for_bad_blocks
+            status.circuits_replaced_for_bad_blocks,
+            status.swaps
         ));
 
         let mut cells = Vec::with_capacity(status.circuits.len());
@@ -271,9 +284,9 @@ mod tests {
             [
                 "Start    file known after 21 s · 20.0 GiB · pieces 16 MiB · 22.4 Mbit/s",
                 "Stream   held 11 s · read-ahead 28 s · calm · player 30 s ahead",
-                "Network  5.8 MiB/s in, needs 2.7 · thrown away 12 MiB · 31 of 190 peers",
+                "Network  5.8 MiB/s in, needs 2.7 · thrown away 12 MiB · 31 peers connected · 190 addresses known",
                 "Storage  cache 96 of 137 MiB · low storage",
-                "Circuits 3 · 2 swapped · 1 ejected · 0 replaced for bad blocks",
+                "Circuits 3 open, 2 with a peer · 1 closed as idle · 0 for bad blocks · all swapped 2 times",
                 "  1 0.31   2 0.02   5 ..",
             ]
         );
@@ -287,7 +300,7 @@ mod tests {
         let lines = panel.lines(&status(json!({})), t0 + Duration::from_secs(3));
         assert_eq!(
             lines[2],
-            "Network  — MiB/s in, needs 2.7 · thrown away 12 MiB · 31 of 190 peers"
+            "Network  — MiB/s in, needs 2.7 · thrown away 12 MiB · 31 peers connected · 190 addresses known"
         );
         assert_eq!(lines[5], "  1 new    2 new    5 new");
         assert_eq!(panel.rate(), None);
@@ -364,7 +377,7 @@ mod tests {
         assert!(lines[2].starts_with("Network  — MiB/s in"), "{}", lines[2]);
         assert_eq!(
             lines[4],
-            "Circuits 3 · 2 swapped · 1 ejected · 0 replaced for bad blocks"
+            "Circuits 3 open · 1 closed as idle · 0 for bad blocks · all swapped 2 times"
         );
         assert_eq!(lines.len(), 5);
     }

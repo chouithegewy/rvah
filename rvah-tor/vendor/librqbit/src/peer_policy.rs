@@ -13,6 +13,9 @@ pub struct PeerPolicyStats {
     pub answers_dialled_again: u64,
     /// Peers let go to bring the stream down to its limit.
     pub peers_let_go: u64,
+    /// Peers that shared a tunnel and were let go to be dialled again
+    /// through a tunnel that carried none.
+    pub peers_moved: u64,
     /// Pieces whose check failed.
     pub failed_checks: u64,
     /// Strikes given to the senders of bad blocks.
@@ -30,6 +33,7 @@ pub(crate) struct PeerPolicyCounters {
     answers_turned_away: AtomicU64,
     answers_dialled_again: AtomicU64,
     peers_let_go: AtomicU64,
+    peers_moved: AtomicU64,
     failed_checks: AtomicU64,
     peers_struck: AtomicU64,
     peers_banned: AtomicU64,
@@ -45,6 +49,9 @@ impl PeerPolicyCounters {
     }
     pub fn add_peers_let_go(&self) {
         self.peers_let_go.fetch_add(1, Relaxed);
+    }
+    pub fn add_peers_moved(&self) {
+        self.peers_moved.fetch_add(1, Relaxed);
     }
     pub fn add_failed_checks(&self) {
         self.failed_checks.fetch_add(1, Relaxed);
@@ -63,6 +70,7 @@ impl PeerPolicyCounters {
             answers_turned_away: self.answers_turned_away.load(Relaxed),
             answers_dialled_again: self.answers_dialled_again.load(Relaxed),
             peers_let_go: self.peers_let_go.load(Relaxed),
+            peers_moved: self.peers_moved.load(Relaxed),
             failed_checks: self.failed_checks.load(Relaxed),
             peers_struck: self.peers_struck.load(Relaxed),
             peers_banned: self.peers_banned.load(Relaxed),
