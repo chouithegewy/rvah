@@ -417,8 +417,19 @@ mod tests {
         for t in 1..40 {
             let at = b + Duration::from_secs(t);
             assert!(
-                p.tick(at, &s, 2., 40., 30., 1_000_000, 1_000_000, true, false, PeerRoom::default())
-                    .is_empty()
+                p.tick(
+                    at,
+                    &s,
+                    2.,
+                    40.,
+                    30.,
+                    1_000_000,
+                    1_000_000,
+                    true,
+                    false,
+                    PeerRoom::default()
+                )
+                .is_empty()
             );
         }
     }
@@ -551,7 +562,18 @@ mod tests {
         // The read-ahead is full, but the tunnels are fetching for the cache.
         for t in 1..200 {
             let at = b + Duration::from_secs(t);
-            let actions = p.tick(at, &s, 30., 30., 30., 2_000_000, 1_000_000, true, true, PeerRoom::default());
+            let actions = p.tick(
+                at,
+                &s,
+                30.,
+                30.,
+                30.,
+                2_000_000,
+                1_000_000,
+                true,
+                true,
+                PeerRoom::default(),
+            );
             assert!(actions.is_empty(), "{actions:?} at {t}");
         }
         // Without it they would have been closed after a minute.
