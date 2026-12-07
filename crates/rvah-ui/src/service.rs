@@ -249,6 +249,16 @@ impl CoreHandle {
     }
 }
 
+impl Drop for CoreHandle {
+    /// Whoever let go of the handle (the app, a start that failed before a
+    /// window opened, a test) need not have shut the service down: it ends
+    /// here, and its player with it. Tests that started a real player left
+    /// its process running after them.
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Builds the runtime + host bridge for a freshly installed add-on so it is
 /// usable without restarting the app. Args: addon id, declared capabilities.
 pub type RuntimeFactory = Box<
@@ -384,6 +394,10 @@ impl<B: PlayerBackend + Send + 'static> CoreService<B> {
             // Nobody watches any more: neither the stream nor the player goes on.
             service.leave_stream();
             let _ = service.core.stop_desktop_playback();
+            // The core goes, and its player with it, before the end is said:
+            // a program that ends on hearing it would leave the player's
+            // process running.
+            drop(service);
             let _ = ended_tx.send(());
         });
         CoreHandle {
