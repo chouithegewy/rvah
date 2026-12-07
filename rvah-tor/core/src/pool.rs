@@ -65,7 +65,6 @@ pub struct Pool {
     outcomes: VecDeque<bool>,
     rotation_stopped: bool,
     ejected: u32,
-    full_since: Option<Instant>,
     behind_since: Option<Instant>,
     growth: Option<(Instant, u64, HashSet<u32>)>,
     growth_stopped: bool,
@@ -85,7 +84,6 @@ impl Pool {
             outcomes: VecDeque::new(),
             rotation_stopped: false,
             ejected: 0,
-            full_since: None,
             behind_since: None,
             growth: None,
             growth_stopped: false,
@@ -275,27 +273,11 @@ impl Pool {
             weak.truncate((tunnels.len() / 4).max(1));
             return self.eject(weak.into_iter().map(|(_, id)| id).collect(), now, true);
         }
-        if buffered_s >= read_ahead_target_s {
-            let since = self.full_since.get_or_insert(now);
-            // Tunnels playback does not need stay while they have work to
-            // do for the cache.
-            if now.duration_since(*since) >= Duration::from_secs(60)
-                && tunnels.len() > self.cfg.min_active as usize
-                && !spare_work
-            {
-                let mut sorted = tunnels.to_vec();
-                sorted.sort_by_key(|s| s.bytes_10s);
-                let ids = sorted
-                    .iter()
-                    .take(tunnels.len() - self.cfg.min_active as usize)
-                    .map(|s| s.id)
-                    .collect();
-                self.behind_since = None;
-                return self.eject(ids, now, false);
-            }
-        } else {
-            self.full_since = None;
-        }
+        // A full read-ahead closes nothing. The pool once closed all but
+        // `min_active` tunnels after a minute of it; a film that then needed
+        // more had those few, grew back fifteen seconds at a time, and
+        // stopped growing for good after one step that did not help. An
+        // idle tunnel costs an open circuit and is there when it is needed.
         if let Some((since, baseline, old)) = &self.growth
             && now.duration_since(*since) >= Duration::from_secs(15)
         {
@@ -541,57 +523,21 @@ mod tests {
         );
     }
     #[test]
-    fn full_for_sixty_seconds_shrinks_to_four() {
+    fn a_full_read_ahead_keeps_every_tunnel_however_long_it_lasts() {
+        // The pool used to close all but four after a minute of a full
+        // read-ahead. When the film then needed more (a seek, a stretch of
+        // higher bitrate, peers that left) it had four tunnels and eight
+        // peers, grew back in steps of fifteen seconds, and stopped growing
+        // for good after one step that did not help.
         let b = Instant::now();
         let mut p = Pool::new(cfg(8, 8));
         tick(&mut p, b, 0, &[], 0., 0, false);
         let s = samples(8, 30., 100);
-        assert!(tick(&mut p, b, 1, &s, 30., 2_000_000, true).is_empty());
-        assert!(tick(&mut p, b, 60, &s, 30., 2_000_000, true).is_empty());
-        assert_eq!(
-            tick(&mut p, b, 61, &s, 30., 2_000_000, true),
-            vec![Action::Eject(vec![0, 1, 2, 3])]
-        );
-    }
-    #[test]
-    fn spare_work_keeps_the_pool_from_shrinking() {
-        let b = Instant::now();
-        let mut p = Pool::new(cfg(8, 8));
-        tick(&mut p, b, 0, &[], 0., 0, false);
-        let s = samples(8, 30., 100);
-        // The read-ahead is full, but the tunnels are fetching for the cache.
-        for t in 1..200 {
-            let at = b + Duration::from_secs(t);
-            let actions = p.tick(
-                at,
-                &s,
-                30.,
-                30.,
-                30.,
-                2_000_000,
-                1_000_000,
-                true,
-                true,
-                PeerRoom::default(),
-            );
+        for t in 1..600 {
+            let actions = tick(&mut p, b, t, &s, 30., 2_000_000, true);
             assert!(actions.is_empty(), "{actions:?} at {t}");
         }
-        // Without it they would have been closed after a minute.
-        assert_eq!(
-            p.tick(
-                b + Duration::from_secs(261),
-                &s,
-                30.,
-                30.,
-                30.,
-                2_000_000,
-                1_000_000,
-                true,
-                false,
-                PeerRoom::default()
-            ),
-            vec![Action::Eject(vec![0, 1, 2, 3])]
-        );
+        assert_eq!(p.ejected(), 0);
     }
     #[test]
     fn a_full_stream_does_not_grow_the_pool() {
@@ -679,21 +625,14 @@ mod tests {
         );
     }
     #[test]
-    fn a_full_buffer_never_regrows_idle_tunnels() {
+    fn idle_tunnels_of_a_full_buffer_are_neither_closed_nor_replaced() {
         let b = Instant::now();
         let mut p = Pool::new(cfg(8, 8));
         tick(&mut p, b, 0, &[], 0., 0, false);
         tick(&mut p, b, 1, &samples(8, 1., 100), 30., 0, true);
-        assert_eq!(
-            tick(&mut p, b, 61, &samples(8, 61., 0), 30., 0, true),
-            vec![Action::Eject(vec![0, 1, 2, 3])]
-        );
-        let remaining: Vec<_> = samples(8, 100., 0).into_iter().skip(4).collect();
-        for t in 62..180 {
-            assert!(
-                tick(&mut p, b, t, &remaining, 30., 0, true).is_empty(),
-                "idle full buffer reopened tunnels at {t}"
-            );
+        for t in 2..180 {
+            let actions = tick(&mut p, b, t, &samples(8, t as f32, 0), 30., 0, true);
+            assert!(actions.is_empty(), "{actions:?} at {t}");
         }
     }
     #[test]
@@ -742,8 +681,12 @@ mod tests {
     }
     impl Sim {
         fn new(start: u32) -> Sim {
+            Sim::growing(start, start)
+        }
+        /// A pool that starts with `start` tunnels and may grow to `max`.
+        fn growing(start: u32, max: u32) -> Sim {
             let base = Instant::now();
-            let mut pool = Pool::new(cfg(start, start));
+            let mut pool = Pool::new(cfg(start, max));
             assert_eq!(
                 tick(&mut pool, base, 0, &[], 0., 0, false),
                 vec![Action::Open(start)]
@@ -804,26 +747,17 @@ mod tests {
 
     #[test]
     fn a_stream_one_peer_short_does_not_grow_into_nothing() {
-        // A film that four tunnels cannot feed. The pool shrinks to four
-        // after a minute of full read-ahead and grows back while the player
-        // is behind: eight tunnels, then sixteen, which at two peers each
-        // have a place for all 32. One of the 32 is still being dialled, so
-        // the stream is not full; but sixteen more tunnels would add no
-        // place. Opening them would be judged useless fifteen seconds later
-        // and stop growth for the rest of the stream.
+        // A pool that starts with four tunnels and a film they cannot feed.
+        // It grows while the player is behind: eight tunnels, then sixteen,
+        // which at two peers each have a place for all 32. One of the 32 is
+        // still being dialled, so the stream is not full; but sixteen more
+        // tunnels would add no place. Opening them would be judged useless
+        // fifteen seconds later and stop growth for the rest of the stream.
         let all_placed = PeerRoom {
             full: false,
             placed: true,
         };
-        let full = PeerRoom {
-            full: true,
-            placed: true,
-        };
-        let mut sim = Sim::new(32);
-        while sim.tunnels.len() > 4 {
-            sim.step(30., 4_000_000, full, 100);
-            assert!(sim.t < 100);
-        }
+        let mut sim = Sim::growing(4, 32);
         // Behind: each doubling doubles what arrives, up to sixteen tunnels.
         for _ in 0..120 {
             let (arrival, peers) = match sim.tunnels.len() {
@@ -839,15 +773,10 @@ mod tests {
             );
         }
         assert_eq!(sim.tunnels.len(), 16);
-        // The read-ahead fills and stays full for a minute: four again.
-        while sim.tunnels.len() > 4 {
-            sim.step(30., 4_000_000, full, 100);
-            assert!(sim.t < 400);
-        }
-        // Behind again, with room for 24 more peers: it must still grow.
+        // Behind still, and now with room for more peers: it must grow.
         let mut grew = false;
         for _ in 0..60 {
-            let actions = sim.step(5., 1_000_000, PeerRoom::default(), 100);
+            let actions = sim.step(5., 4_000_000, PeerRoom::default(), 100);
             grew |= actions.iter().any(|a| matches!(a, Action::Open(_)));
         }
         assert!(grew, "growth had been stopped for good");

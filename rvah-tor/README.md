@@ -22,9 +22,10 @@ This directory is an independent Cargo workspace.
 | `vendor/` | Engine patch series; see [UPSTREAM.md](vendor/UPSTREAM.md) |
 | `scripts/` | Measurements and network audits |
 
-The default pool starts with 8 tunnels on up to four logical CPUs, otherwise
-16. Each tunnel has a separate Tor isolation group and peer identity. The pool
-replaces silent or persistently weak paths and shrinks a full buffer to four.
+The default pool has 32 tunnels on every device. Each tunnel has a separate
+Tor isolation group and peer identity. The pool replaces silent or
+persistently weak paths, and keeps every tunnel while the buffer is full: it
+no longer closes all but four after a minute of that.
 One distinct stream is active at a time. Opening another reader replaces the
 previous reader. Stop, clear-cache and shutdown cancel blocked reads.
 

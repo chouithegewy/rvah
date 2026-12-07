@@ -196,8 +196,9 @@ Limits and what is left open:
 - Open in the design: a peer's speed is measured over the round trip; the
   pinned head and tail are fetched outside the scheduler; a pool cannot
   rotate away circuits that are slow together.
-- Smaller things known and not done: the pool's shrink picks by the last
-  10 s of bytes, which mean little when the read-ahead is full; the
+- Smaller things known and not done: (the pool's shrink, which picked by
+  the last 10 s of bytes, is gone since 2026-12-07: a full read-ahead keeps
+  its tunnels;) the
   read-ahead can see a false dip when the measured rate jumps, when a
   player gulps, and at the end of a film; the last reading-rate measurement
   never expires and the lead is not rescaled when the rate changes; a

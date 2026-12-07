@@ -793,7 +793,10 @@ async fn stop_wakes_a_read_waiting_on_a_missing_piece() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_full_read_ahead_shrinks_the_live_pool_and_stays_ready() {
+async fn a_full_read_ahead_keeps_its_tunnels_and_stays_ready() {
+    // (The ladder runs at a twentieth of its times here: the minute after
+    // which a full stream used to close all but four tunnels is three
+    // seconds.)
     let swarm = support::Swarm::new(64 << 20).await;
     let engine = Engine::with_ladder_scale(swarm.transport(), swarm.tmp("cache"), None, 0.05)
         .await
@@ -805,14 +808,14 @@ async fn a_full_read_ahead_shrinks_the_live_pool_and_stays_ready() {
     support::wait_for(
         &engine,
         &id,
-        |s| s.state == State::Ready && s.tunnels == 4,
+        |s| s.state == State::Ready,
         Duration::from_secs(15),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
     let st = engine.status(&id).unwrap();
     assert_eq!(st.state, State::Ready);
-    assert_eq!(st.tunnels, 4);
+    assert_eq!(st.tunnels, 8, "{st:?}");
     engine.clear_cache().await;
 }
 
