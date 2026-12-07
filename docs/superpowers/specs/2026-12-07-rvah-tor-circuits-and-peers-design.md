@@ -72,6 +72,31 @@ then the figures: 256 circuits for 256 peers on the TV, and a way to try
 5. **The display** says "N peers connected · M addresses known" and
    "N open, K with a peer · E closed as idle …".
 
+## Changed by the review of the first build (the same night)
+
+- Growth does not begin before the start is over, and counts its fifteen
+  seconds from there. Grown in the tick the start ended, the first step was
+  judged before the peers let go at that moment were back.
+- A step that fails closes no circuit a peer is on its way to: one that
+  holds a place for a peer being dialled again, or has a connection that
+  has not answered yet. Nor is such a circuit replaced as idle.
+- The pause after a failed step doubles with every further one in a row
+  (60, 120, 240, 480, 960 seconds). Without that, a swarm with nobody left
+  had 32 circuits opened and closed every 75 seconds, each announcing to
+  every tracker, and a device that is itself the limit was at 256 circuits
+  in under three minutes.
+- Replacing idle circuits pauses for five minutes after four replacements
+  that did not help. It once stopped for the rest of the stream.
+- Nothing is moved in the turn in which the limit lets peers go.
+- The low-storage mark is shown when the cache is under 128 MiB or the
+  read-ahead is cut, not whenever the cache is under its full 256 MiB.
+
+Known and left: a pool that was swapped whole restarts with 32 circuits; a
+pool whose size is set ("Tunnel pool" in the companion) does not grow and
+holds one peer to a circuit, where it held two; with one peer to a circuit
+the rule that peers who delivered stay first decides nothing, and a circuit
+of silent peers keeps one until the thirty-second rule replaces it.
+
 ## Not built
 
 The second peer on the fastest circuits once the pool is at its ceiling

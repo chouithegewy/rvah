@@ -2,8 +2,11 @@
 //!
 //! Each tunnel keeps its best peers, up to its share, so that the peers kept
 //! are spread over the tunnels; of those, the stream keeps as many as it
-//! may. A peer that has the whole file comes before one that has part of
-//! it, and after that the faster comes first. No piece the player needs is
+//! may. Among them a peer that has delivered comes before one that has
+//! not (this decides only where a tunnel's share is more than one: with one
+//! peer to a tunnel and as many peers as tunnels, every tunnel's best
+//! stays). Within a tunnel a peer that has the whole file comes before one
+//! that has part of it, and after that the faster comes first. No piece the player needs is
 //! left without a holder: where none of the peers kept has it, its best
 //! holder stays as well, whatever the limit.
 use crate::{tunnels::TunnelId, type_aliases::PeerHandle};
@@ -225,7 +228,11 @@ mod tests {
 
     #[test]
     fn peers_that_have_shown_no_speed_move_before_those_that_have() {
-        let peers = [peer(1, 0, Some(1.0)), peer(2, 0, None), peer(3, 0, Some(2.0))];
+        let peers = [
+            peer(1, 0, Some(1.0)),
+            peer(2, 0, None),
+            peer(3, 0, Some(2.0)),
+        ];
         assert_eq!(ports(choose_spread(&peers, 0, 1, 1)), [2]);
     }
 
@@ -244,7 +251,9 @@ mod tests {
         // Tunnel t holds the peers 10t+1, 10t+2 and 10t+3; the third is the
         // fastest.
         let peers: Vec<_> = (0..4u16)
-            .flat_map(|t| (1..=3u16).map(move |i| peer(t * 10 + i, u32::from(t), Some(f64::from(i)))))
+            .flat_map(|t| {
+                (1..=3u16).map(move |i| peer(t * 10 + i, u32::from(t), Some(f64::from(i))))
+            })
             .collect();
         assert_eq!(
             ports(choose_let_go(&peers, 4, 1, 4)),

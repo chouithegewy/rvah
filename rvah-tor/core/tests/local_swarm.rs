@@ -737,6 +737,23 @@ async fn the_cache_stays_capped_through_512_mib_and_refetches_a_deleted_seek() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_cache_a_little_under_the_most_is_not_called_low_storage() {
+    // The most is 256 MiB, a fifth of 1.28 GB free. A device with a little
+    // less free has a cache of 240 MiB, which cuts nothing short: it was
+    // marked "low storage" on every film all the same.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(200 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state == State::Ready, WAIT).await;
+    assert_eq!(st.cache_cap_bytes, 200 << 20);
+    assert!(!st.low_storage, "{st:?}");
+    assert_eq!(st.warning, None);
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn shrinking_a_budget_sets_the_exact_warning_and_keeps_reading() {
     let swarm = support::Swarm::new(128 << 20).await;
     let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(128 << 20))
@@ -867,10 +884,12 @@ async fn a_short_film_whose_tunnels_all_carry_a_peer_gets_more_tunnels_and_more_
     // each tunnel keeps one peer; the film is short and every tunnel
     // carries its peer, so four more are opened, and the peers that were
     // let go take them: one peer to a tunnel, as many peers as tunnels.
+    // (At half the ladder's times: the peers let go wait their ten real
+    // seconds, and the step must be judged after they are back.)
     let swarm = support::Swarm::new(256 << 20).await;
     let transport = support::PerTunnelTransport::with_silent(swarm.seeder_addr(), 0);
     let engine =
-        Engine::with_ladder_scale(transport.clone(), swarm.tmp("cache"), Some(256 << 20), 0.2)
+        Engine::with_ladder_scale(transport.clone(), swarm.tmp("cache"), Some(256 << 20), 0.5)
             .await
             .unwrap();
     engine.set_pool(Some(4));
@@ -878,12 +897,22 @@ async fn a_short_film_whose_tunnels_all_carry_a_peer_gets_more_tunnels_and_more_
     let mut request = swarm.request();
     request.runtime_s = Some(16);
     let id = engine.prepare(request).await.unwrap();
-    let st = support::wait_for(&engine, &id, |s| s.tunnels == 8 && s.peers_live == 8, WAIT).await;
+    let st = support::wait_for(
+        &engine,
+        &id,
+        |s| s.tunnels == 8 && s.peers_live == 8,
+        Duration::from_secs(60),
+    )
+    .await;
     assert!(st.circuits.iter().all(|c| c.peers == 1), "{st:?}");
+    // In one step that helped: nothing was closed on the way.
+    assert_eq!(st.tunnels_ejected, 0, "{st:?}");
+    assert_eq!(st.peers_let_go, 4, "{st:?}");
     // Never past the most it may have.
     tokio::time::sleep(Duration::from_secs(8)).await;
     let st = engine.status(&id).unwrap();
-    assert_eq!(st.tunnels, 8, "{st:?}");
+    assert_eq!((st.tunnels, st.tunnels_ejected), (8, 0), "{st:?}");
+    assert_eq!(transport.created.load(Ordering::SeqCst), 8);
     assert_ne!(st.state, State::Dead);
     engine.clear_cache().await;
 }

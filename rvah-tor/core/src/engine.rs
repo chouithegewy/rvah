@@ -100,6 +100,12 @@ const PEER_ID_VERSION: (u8, u8, u8, u8) = (5, 0, 4, 0);
 
 /// The most peers a tunnel holds until the stream is ready.
 const PEERS_PER_TUNNEL: usize = 6;
+/// A cache under this is called low storage, whatever the plan (which
+/// says so itself when it has to cut the read-ahead). It was the full 256
+/// MiB, which takes 1.28 GB free: a device a little under that was marked
+/// on every film with a cache that cut nothing short.
+const LOW_STORAGE_CAP: u64 = 128 * MIB;
+
 /// How long after peers were moved off a shared tunnel nothing more is
 /// moved: they wait ten seconds, are dialled again and need a moment to
 /// answer, and are in no tunnel's count meanwhile.
@@ -138,8 +144,10 @@ fn peer_room(limit: Option<usize>, circuits: usize, full: bool) -> crate::pool::
 /// for ten seconds or more. Counted as peers, six to a tunnel, they left a
 /// start with two or three peers for its first ten seconds.
 const ATTEMPTS_PER_TUNNEL: usize = 32;
-/// The most addresses tried or connected per torrent, and the most asked
-/// at a time for a torrent's file list: what sixteen tunnels can hold.
+/// The most addresses tried or connected per torrent before its pool's
+/// room is added (a peer for every tunnel it may grow to), and the most
+/// asked at a time for a torrent's file list: what sixteen tunnels can
+/// hold while they try addresses.
 const PEER_LIMIT: usize = 16 * (PEERS_PER_TUNNEL + ATTEMPTS_PER_TUNNEL);
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1270,6 +1278,8 @@ impl StreamTask {
                         // A tunnel carries a peer once one has answered
                         // through it.
                         live_peers: t.answered_peers,
+                        known_peers: t.known_peers,
+                        unanswered_peers: t.live_peers.saturating_sub(t.answered_peers),
                     }
                 })
                 .collect();
@@ -1414,7 +1424,12 @@ impl StreamTask {
                             .map(|t| t.live_peers)
                             .sum();
                         self.stream.peers_at_ready.store(live, Ordering::Relaxed);
-                        chosen.handle.trim_peers();
+                        // Those let go now are live for a moment longer:
+                        // counted again as sharing a tunnel, some would be
+                        // moved that are already on their way out.
+                        if chosen.handle.trim_peers() > 0 {
+                            spread_after = now + SPREAD_SETTLE;
+                        }
                     }
                     limits_for = Some(circuits);
                 }
@@ -1717,7 +1732,9 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .cache
         .cap()
         .saturating_sub(stream.cache.outside(&stream.folder));
-    stream.low_storage.store(cap < 256 * MIB, Ordering::Relaxed);
+    stream
+        .low_storage
+        .store(cap < LOW_STORAGE_CAP, Ordering::Relaxed);
     let rate = rate_bps(stream, chosen);
     let plan_from = |pos: u64| {
         let wanted = lock(&stream.read_ahead).target_s();
@@ -1759,7 +1776,7 @@ fn refresh_window_locked(stream: &Stream, chosen: &Chosen) -> anyhow::Result<()>
         .store(plan.read_ahead_s.to_bits(), Ordering::Relaxed);
     stream
         .low_storage
-        .store(plan.low_storage || cap < 256 * MIB, Ordering::Relaxed);
+        .store(plan.low_storage || cap < LOW_STORAGE_CAP, Ordering::Relaxed);
     // Pieces staged for the cache join the window, unless playback has moved
     // onto them since they were chosen.
     let will_play = chosen.layout.pieces(pos, chosen.layout.file_len);
