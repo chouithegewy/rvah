@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A drawing of our own that stands for the service; not its logo. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#202830"
+        android:pathData="M4,3h16a1,1 0 0 1 1,1v16a1,1 0 0 1 -1,1H4a1,1 0 0 1 -1,-1V4a1,1 0 0 1 1,-1z" />
+    <path
+        android:fillColor="#FF8000"
+        android:pathData="M6,8h3v8H6z" />
+    <path
+        android:fillColor="#00E054"
+        android:pathData="M10.5,8h3v8h-3z" />
+    <path
+        android:fillColor="#40BCF4"
+        android:pathData="M15,8h3v8h-3z" />
+</vector>

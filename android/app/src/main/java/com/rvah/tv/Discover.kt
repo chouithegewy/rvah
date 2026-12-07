@@ -226,5 +226,9 @@ internal fun DetailsScreen(
 internal fun ratingIcon(source: String): Int? = when (source) {
     "rotten_tomatoes" -> R.drawable.ic_rating_tomato
     "rt_audience" -> R.drawable.ic_rating_popcorn
+    "imdb" -> R.drawable.ic_rating_imdb
+    "metacritic" -> R.drawable.ic_rating_metacritic
+    "letterboxd" -> R.drawable.ic_rating_letterboxd
+    "tmdb" -> R.drawable.ic_rating_tmdb
     else -> null
 }

@@ -26,4 +26,22 @@ class DetailsTextTest {
         assertEquals("Coyote vs. Acme 2026", findQuery("Coyote vs. Acme", 2026u))
         assertEquals("Coyote vs. Acme", findQuery("Coyote vs. Acme", null))
     }
+
+    @Test
+    fun every_rating_source_with_a_name_has_an_icon_and_an_unknown_one_keeps_its_word() {
+        // The page shows the icon in place of the word; a source nobody drew
+        // an icon for still says who it is.
+        for (source in listOf("rotten_tomatoes", "rt_audience", "imdb", "metacritic", "letterboxd", "tmdb")) {
+            org.junit.Assert.assertNotNull(source, ratingIcon(source))
+        }
+        org.junit.Assert.assertNull(ratingIcon("someone_new"))
+    }
+
+    @Test
+    fun a_card_shows_the_critics_and_the_audience_scores_of_rotten_tomatoes_in_that_order() {
+        val ratings = listOf("imdb" to "7.8/10", "rt_audience" to "88%", "rotten_tomatoes" to "93%")
+        assertEquals(listOf("rotten_tomatoes" to "93%", "rt_audience" to "88%"), cardRatings(ratings))
+        assertEquals(listOf("rt_audience" to "88%"), cardRatings(listOf("rt_audience" to "88%")))
+        assertEquals(emptyList<Pair<String, String>>(), cardRatings(listOf("imdb" to "7.8/10")))
+    }
 }

@@ -14,6 +14,13 @@ fun detailsLine(year: UShort?, runtimeSecs: UInt?, genres: List<String>): String
     return listOfNotNull(year?.toString(), runtime, genreList).joinToString(" · ")
 }
 
+/**
+ * The ratings a card has room for, as source and value: the critics' score
+ * of Rotten Tomatoes and its audience score, in that order, whichever there are.
+ */
+fun cardRatings(ratings: List<Pair<String, String>>): List<Pair<String, String>> =
+    listOf("rotten_tomatoes", "rt_audience").mapNotNull { source -> ratings.firstOrNull { it.first == source } }
+
 /** How a rating's source is named on screen. */
 fun ratingLabel(source: String): String = when (source) {
     "rotten_tomatoes" -> "Rotten Tomatoes"

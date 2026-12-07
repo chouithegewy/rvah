@@ -317,15 +317,20 @@ private fun PosterCard(
             }
             Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val rotten = details?.ratings?.firstOrNull { it.source == "rotten_tomatoes" }
-                if (rotten != null) {
+                // Both scores of Rotten Tomatoes: the critics' and the audience's.
+                val scores = cardRatings(details?.ratings.orEmpty().map { it.source to it.value })
+                if (scores.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Image(
-                            painter = painterResource(R.drawable.ic_rating_tomato),
-                            contentDescription = ratingLabel(rotten.source),
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(rotten.value, fontSize = 12.sp)
+                        scores.forEach { (source, value) ->
+                            ratingIcon(source)?.let {
+                                Image(
+                                    painter = painterResource(it),
+                                    contentDescription = ratingLabel(source),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Text(value, fontSize = 12.sp, modifier = Modifier.padding(end = 4.dp))
+                        }
                     }
                 } else if (line.isNotEmpty()) {
                     Text(line, fontSize = 12.sp, maxLines = 1, color = LocalContentColor.current.copy(alpha = 0.75f))

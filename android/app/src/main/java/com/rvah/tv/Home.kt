@@ -1,5 +1,8 @@
 package com.rvah.tv
 
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -242,7 +245,19 @@ private fun HomeHeader(
                 onValueChange = onQueryChange,
                 label = { FieldLabel("Search films, series and downloads") },
                 singleLine = true,
-                modifier = Modifier.weight(1f),
+                // Enter, or the keyboard's own search key, searches: the Search
+                // button need not be reached for.
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSearch() }, onDone = { onSearch() }, onGo = { onSearch() }),
+                modifier = Modifier.weight(1f).onPreviewKeyEvent { event ->
+                    val enter = event.key == Key.Enter || event.key == Key.NumPadEnter
+                    if (enter && event.type == KeyEventType.KeyUp && query.isNotBlank()) {
+                        onSearch()
+                        true
+                    } else {
+                        enter
+                    }
+                },
             )
             Button(onClick = onSearch) { Text("Search") }
             Button(onClick = onSettings) { Text("Settings") }
