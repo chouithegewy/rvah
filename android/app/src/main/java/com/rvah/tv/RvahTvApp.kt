@@ -325,7 +325,7 @@ private fun AppNavigation(
     val hasDetails: (String) -> Boolean = { id -> addons.any { it.id == id && "details" in it.capabilities } }
     // A debug build told to play a release: through the first enabled debrid
     // add-on, with no list behind it. Each request is a title of its own, so
-    // that none resumes where another stopped.
+    // that none resumes where another stopped, unless it names its title.
     LaunchedEffect(debugPlay, addonsListed, addons) {
         val request = debugPlay ?: return@LaunchedEffect
         if (!addonsListed) return@LaunchedEffect
@@ -339,7 +339,7 @@ private fun AppNavigation(
         sources?.dropAhead(companion)
         val target = SourcesTarget(
             titleAddonId = debrid.id,
-            titleItemId = "debug:${request.requestedAtMs}",
+            titleItemId = request.titleItemId,
             heading = request.name,
             query = SourceQuery(null, request.name, null, request.season, request.episode),
             runtimeSecs = request.runtimeSecs,
@@ -356,8 +356,9 @@ private fun AppNavigation(
             returnTo = Screen.Home,
             release = ReleasePick(debrid.id, releases.first(), target),
             requestedAtMs = request.requestedAtMs,
-            // A start timed from adb goes on where it was left, with no question in its way.
-            ask = false,
+            // A start timed from adb has no question in its way, unless it
+            // names a title to go on with.
+            ask = request.title != null,
         )
     }
     // A title opens its details page when its add-on has them; else it plays.

@@ -20,14 +20,25 @@ data class DebugPlay(
      * to the next as it does from a sources list.
      */
     val infoHashes: List<String> = listOf(infoHash),
-)
+    /**
+     * A name its progress is kept under. Requests with the same one are one
+     * title: a later one goes on where an earlier stopped, and is asked
+     * about as any title started before. Without it each request is a title
+     * of its own, and none resumes where another stopped.
+     */
+    val title: String? = null,
+) {
+    /** The item its progress is kept under. */
+    val titleItemId: String get() = title?.let { "debug:title:$it" } ?: "debug:$requestedAtMs"
+}
 
 /**
  * The release an intent asks for: null from a build that is not a debug
  * build, and unless `rvah.play_hash` is 40 hex digits, or several such
  * hashes with commas between them. [extra] reads one string extra.
- * `rvah.play_name`, `rvah.play_runtime_s`, `rvah.play_season` and
- * `rvah.play_episode` are optional, and ignored when they do not read.
+ * `rvah.play_name`, `rvah.play_runtime_s`, `rvah.play_season`,
+ * `rvah.play_episode` and `rvah.play_title` are optional, and ignored when
+ * they do not read.
  */
 internal fun debugPlayRequest(debug: Boolean, extra: (String) -> String?, nowMs: Long): DebugPlay? {
     if (!debug) return null
@@ -42,5 +53,6 @@ internal fun debugPlayRequest(debug: Boolean, extra: (String) -> String?, nowMs:
         season = number("rvah.play_season"),
         episode = number("rvah.play_episode"),
         requestedAtMs = nowMs,
+        title = extra("rvah.play_title")?.trim()?.takeIf { it.isNotEmpty() },
     )
 }

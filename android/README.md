@@ -200,7 +200,11 @@ adb shell am start -n com.rvah.tv.debug/com.rvah.tv.MainActivity --activity-sing
 ```
 
 `rvah.play_season` and `rvah.play_episode` pick an episode from a pack;
-`--ez rvah.silent true` plays without sound. Several hashes with commas
+`--ez rvah.silent true` plays without sound. `--es rvah.play_title <name>`
+keeps the request's progress under that name: a later request with the
+same name goes on where the earlier one stopped, after asking as the app
+asks about any title started before (without it, each request is a title
+of its own and starts at the beginning). Several hashes with commas
 between them are a list: the first is played, and the others are behind
 it as the releases of a sources list are, so that a release that cannot
 play gives way to the next. Every playback in a debug

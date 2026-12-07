@@ -52,4 +52,15 @@ class DebugPlayTest {
         val odd = request(true, "rvah.play_hash" to hash, "rvah.play_name" to " ", "rvah.play_runtime_s" to "long", "rvah.play_season" to "-1")!!
         assertEquals(DebugPlay(hash, "release", null, null, null, 42), odd)
     }
+
+    @Test fun aTitleKeepsRequestsUnderOneTitleSoThatALaterOneGoesOnWhereAnEarlierStopped() {
+        // Without one, each request is a title of its own and none resumes.
+        val bare = request(true, "rvah.play_hash" to hash)!!
+        assertNull(bare.title)
+        assertEquals("debug:42", bare.titleItemId)
+        val named = request(true, "rvah.play_hash" to hash, "rvah.play_title" to " sintel ")!!
+        assertEquals("sintel", named.title)
+        assertEquals("debug:title:sintel", named.titleItemId)
+        assertNull(request(true, "rvah.play_hash" to hash, "rvah.play_title" to "  ")!!.title)
+    }
 }
