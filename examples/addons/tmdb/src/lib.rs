@@ -222,11 +222,11 @@ mod tests {
         assert_eq!(m.rating, Some(7.4));
         assert_eq!(
             m.artwork.poster.as_deref(),
-            Some("https://image.tmdb.org/t/p/w342/p603.jpg")
+            Some("https://image.tmdb.org/t/p/w500/p603.jpg")
         );
         assert_eq!(
             m.artwork.fanart.as_deref(),
-            Some("https://image.tmdb.org/t/p/w780/b603.jpg")
+            Some("https://image.tmdb.org/t/p/w1280/b603.jpg")
         );
         assert_eq!(m.provider_ids["tmdb"], "603");
         assert_eq!(listing.cursor_next.as_deref(), Some("2"));
@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(first.runtime_secs, Some(62 * 60));
         assert_eq!(
             first.artwork.poster.as_deref(),
-            Some("https://image.tmdb.org/t/p/w300/e1.jpg")
+            Some("https://image.tmdb.org/t/p/w500/e1.jpg")
         );
         assert_eq!(media(&episodes.items[1]).synopsis, None);
         assert_eq!(episodes.cursor_next, None);
@@ -594,11 +594,11 @@ mod tests {
         assert_eq!(details.genres, ["Drama"]);
         assert_eq!(
             details.item.artwork.fanart.as_deref(),
-            Some("https://image.tmdb.org/t/p/w780/e2.jpg")
+            Some("https://image.tmdb.org/t/p/w1280/e2.jpg")
         );
         assert_eq!(
             details.item.artwork.poster.as_deref(),
-            Some("https://image.tmdb.org/t/p/w342/show.jpg")
+            Some("https://image.tmdb.org/t/p/w500/show.jpg")
         );
         assert_eq!(details.ratings[0].value, "8.0/10");
     }

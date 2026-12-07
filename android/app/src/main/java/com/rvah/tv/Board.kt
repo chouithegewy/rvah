@@ -74,6 +74,12 @@ internal class BoardState {
 
 private val PosterBlank = Color(0xFF1E2633)
 
+/**
+ * The pixel sizes of the pictures seen so far, by address: a card takes its
+ * picture's shape, and takes it at once the next time it is shown.
+ */
+private val pictureSizes = mutableStateMapOf<String, Pair<Int, Int>>()
+
 private sealed interface BoardItem {
     val spec: ColumnSpec
     val key: String
@@ -336,9 +342,19 @@ private fun PosterCard(
         scale = CardDefaults.scale(focusedScale = 1.06f),
     ) {
         Column {
-            Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).background(PosterBlank)) {
-                poster?.let {
-                    AsyncImage(model = it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            val shape = cardShape((entry as? CatalogEntry.Media)?.kind, poster?.let { pictureSizes[it] })
+            Box(Modifier.fillMaxWidth().aspectRatio(shape).background(PosterBlank)) {
+                poster?.let { url ->
+                    AsyncImage(
+                        model = url,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        onSuccess = { loaded ->
+                            if (pictureSizes.size > 4000) pictureSizes.clear()
+                            pictureSizes[url] = loaded.result.image.width to loaded.result.image.height
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
             }
             Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
