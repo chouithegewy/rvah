@@ -127,4 +127,15 @@ class HomeLayoutTest {
         assertEquals(false, firstLevelBoard(depth = 2, entries = folders, listFirst = false))
         assertEquals(false, firstLevelBoard(depth = 1, entries = folders + media("m"), listFirst = false))
     }
+
+    @Test
+    fun a_board_of_several_columns_heads_each_of_them_and_a_board_of_one_heads_none() {
+        // A series' seasons came as one run of cards, with nothing to say
+        // where one season ended and the next began.
+        assertEquals(listOf("Season 1 · 10 episodes", "Season 2"), boardHeadings(listOf("Season 1" to "10 episodes", "Season 2" to null)))
+        assertEquals(listOf("Season 2"), boardHeadings(listOf("Season 1" to null, "Season 2" to "  ")).drop(1))
+        // One column is the whole board: its name is the screen's title already.
+        assertEquals(emptyList<String>(), boardHeadings(listOf("Popular" to "TMDB")))
+        assertEquals(emptyList<String>(), boardHeadings(emptyList()))
+    }
 }

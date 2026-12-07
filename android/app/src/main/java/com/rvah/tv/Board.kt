@@ -1,5 +1,8 @@
 package com.rvah.tv
 
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.layout.height
 import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -86,6 +89,11 @@ private sealed interface BoardItem {
     data class More(override val spec: ColumnSpec, val listing: Listing<CatalogEntry>) : BoardItem {
         override val key = spec.key + "\u0000more"
     }
+
+    /** The line that says where a column begins: a season of a series, say. */
+    data class Heading(override val spec: ColumnSpec, val text: String) : BoardItem {
+        override val key = spec.key + "\u0000heading"
+    }
 }
 
 private fun CatalogEntry.idForBoard(): String = when (this) {
@@ -127,9 +135,13 @@ internal fun Board(
         }
     }
 
+    // Where one column ends and the next begins is said in so many words:
+    // a series' seasons came as one run of cards.
+    val headings = boardHeadings(columns.map { it.title to it.tag })
     val boardItems = buildList {
-        columns.forEach { spec ->
+        columns.forEachIndexed { at, spec ->
             state.listings[spec.key]?.let { listing ->
+                headings.getOrNull(at)?.takeIf { listing.entries.isNotEmpty() }?.let { add(BoardItem.Heading(spec, it)) }
                 listing.entries.forEachIndexed { index, entry -> add(BoardItem.Entry(spec, entry, index)) }
                 if (listing.hasMore) add(BoardItem.More(spec, listing))
             }
@@ -230,8 +242,22 @@ internal fun Board(
                     contentPadding = PaddingValues(8.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(boardItems, key = { it.key }) { item ->
+                    items(
+                        boardItems,
+                        key = { it.key },
+                        span = { if (it is BoardItem.Heading) GridItemSpan(maxLineSpan) else GridItemSpan(1) },
+                    ) { item ->
                         when (item) {
+                            is BoardItem.Heading -> Column(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp)) {
+                                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x33FFFFFF)))
+                                Text(
+                                    item.text,
+                                    color = Primary,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(top = 8.dp),
+                                )
+                            }
                             is BoardItem.Entry -> {
                                 val details = (item.entry as? CatalogEntry.Media)?.let { state.details[detailKey(item.spec, it)] }
                                 PosterCard(
