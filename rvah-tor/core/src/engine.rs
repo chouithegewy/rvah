@@ -1201,7 +1201,6 @@ impl StreamTask {
             0.0,
             READ_AHEAD_S,
             0,
-            chosen.bitrate_bps,
             false,
             false,
             crate::pool::PeerRoom::default(),
@@ -1344,7 +1343,6 @@ impl StreamTask {
                 player,
                 target,
                 arrival_bps,
-                rate,
                 ready,
                 spare_work,
                 match limits_for {

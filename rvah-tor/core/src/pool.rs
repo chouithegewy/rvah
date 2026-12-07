@@ -154,7 +154,6 @@ impl Pool {
         player_buffer_s: f32,
         read_ahead_target_s: f32,
         arrival_bps: u64,
-        bitrate_bps: u64,
         ready: bool,
         spare_work: bool,
         peers: PeerRoom,
@@ -358,11 +357,16 @@ impl Pool {
             }
             self.growth_failures = 0;
         }
-        // Behind is judged with what the player already holds: one that is
-        // filling its own buffer is not about to run dry.
-        let behind = player_buffer_s < read_ahead_target_s / 2.0
-            || (player_buffer_s < read_ahead_target_s
-                && u128::from(arrival_bps) * 2 < u128::from(bitrate_bps) * 3);
+        // The pool grows for a stream that is short of film: with less in
+        // hand (ready behind its read position, and already taken by the
+        // player) than half its read-ahead. A stream that holds its
+        // read-ahead asks for nothing until the player has taken some, so
+        // for seconds at a time nothing arrives, and for half a minute when
+        // the player's own reading stalls. That once counted as behind
+        // ("under the target and arriving slower than one and a half times
+        // the bitrate"): a film that was never short grew from 32 tunnels
+        // to 200, and the peers it took on slowed its player's reads.
+        let behind = player_buffer_s < read_ahead_target_s / 2.0;
         // Where the limit follows the pool, a new tunnel brings a place for
         // a peer: more help once nearly every tunnel carries one. While many
         // are empty, more would be as empty.
@@ -439,7 +443,6 @@ mod tests {
             buf,
             30.,
             rate,
-            1_000_000,
             ready,
             false,
             PeerRoom::default(),
@@ -481,7 +484,6 @@ mod tests {
                     2.,
                     40.,
                     30.,
-                    1_000_000,
                     1_000_000,
                     true,
                     false,
@@ -675,7 +677,6 @@ mod tests {
                 5.,
                 30.,
                 1_000_000,
-                1_000_000,
                 true,
                 false,
                 PeerRoom {
@@ -731,6 +732,59 @@ mod tests {
             tick(&mut p, b, 91, &s, 5., 1_050_000, true),
             vec![Action::Open(6)]
         );
+    }
+    #[test]
+    fn a_stream_that_holds_its_read_ahead_and_waits_for_the_player_does_not_grow() {
+        // Seen on a TV, 2026-12-07: a 26 GiB film, 31 s of read-ahead, 28 s
+        // of it held, the stream calm. A full cache asks for nothing until
+        // the player has taken some, so for seconds at a time nothing
+        // arrives. That counted as behind ("under the target and arriving
+        // slower than one and a half times the bitrate"): the pool grew
+        // from 32 tunnels to 200 on a film that was never short, and the
+        // peers it took on slowed the reads of its own player.
+        let follows = PeerRoom {
+            full: false,
+            placed: false,
+            follows: true,
+        };
+        let b = Instant::now();
+        let mut p = Pool::new(cfg(32, 256));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        let s = samples(32, 60., 1000);
+        for t in 1..180 {
+            // A burst refills the cache now and then; in between, and for
+            // half a minute while the player's own reading stalls, nothing
+            // arrives.
+            let arrival = if t % 40 < 34 { 0 } else { 80_000_000 };
+            let actions = p.tick(
+                b + Duration::from_secs(t),
+                &s,
+                28.,
+                30.,
+                31.,
+                arrival,
+                true,
+                false,
+                follows,
+            );
+            assert!(actions.is_empty(), "{actions:?} at {t}");
+        }
+        // Short of film (a third of the read-ahead in hand) it does grow.
+        let mut opened = Vec::new();
+        for t in 180..220 {
+            opened.extend(p.tick(
+                b + Duration::from_secs(t),
+                &s,
+                8.,
+                10.,
+                31.,
+                2_000_000,
+                true,
+                false,
+                follows,
+            ));
+        }
+        assert_eq!(opened, vec![Action::Open(32)]);
     }
     #[test]
     fn the_pool_does_not_grow_before_the_start_is_over_and_counts_from_there() {
@@ -883,7 +937,6 @@ mod tests {
                 5.,
                 30.,
                 1_000_000,
-                4_000_000,
                 true,
                 false,
                 follows,
@@ -1044,7 +1097,6 @@ mod tests {
                 buffered,
                 30.,
                 arrival,
-                1_000_000,
                 true,
                 false,
                 peers,

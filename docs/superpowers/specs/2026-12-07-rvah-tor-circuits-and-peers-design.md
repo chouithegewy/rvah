@@ -104,6 +104,27 @@ that have not answered. No test of the engine covers the limit after a
 failed step, a pool swapped whole after it grew, the thirty seconds between
 two spreads, or a pool size set together with a most.
 
+## Changed after the first film watched with it (2026-12-07, afternoon)
+
+A 26 GiB film on the TV stalled 31 times in nine minutes, every time with
+14 to 47 seconds held by the engine and about three in the player: the
+bytes did not reach the player in time. Arrival came in bursts of up to
+19 MiB/s with seconds of nothing between them, because the cache was full
+and asked for nothing until the player had taken some. The pool counted
+that as behind ("under the read-ahead and arriving slower than one and a
+half times the bitrate") and grew from 32 circuits to 200 on a film that
+was never short; the peers it took on slowed the reads of its own player.
+
+- The pool now grows only for a stream that is short of film: with less in
+  hand than half its read-ahead. The bitrate is no longer part of that.
+
+Open, and the owner's to decide: a pool that grew while a film was short
+stays large when the film is calm again (nothing is closed, by his word),
+and on a device whose reads slow down with the number of peers that costs
+the player. The reads themselves (the window recomputed for every read,
+and the lock every peer's task takes) are the write-path design's
+unbuilt request side.
+
 ## Not built
 
 The second peer on the fastest circuits once the pool is at its ceiling
