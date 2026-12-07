@@ -18,7 +18,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.rvah_android.AndroidCore
 import uniffi.rvah_android.setDebugLogging
-import uniffi.rvah_android.uniffiEnsureInitialized
 
 class MainActivity : ComponentActivity() {
     private lateinit var owner: RvahPlayerOwner
@@ -55,8 +54,9 @@ class MainActivity : ComponentActivity() {
         val openCore = {
             // Refuse a native library that is not the one these bindings were made
             // from, here and with a sentence: an old one otherwise runs until the
-            // first call that changed, and dies there.
-            uniffiEnsureInitialized()
+            // first call that changed, and dies there. (Loaded once, with anyone
+            // else who needs it waiting: see [nativeLibrary].)
+            nativeLibrary.ensure()
             // Core debug lines in logcat (`adb logcat -s rvah`) for debug builds.
             if (BuildConfig.DEBUG) setDebugLogging(true)
             AndroidCore.open(filesDir.absolutePath, AndroidKeystoreSecretStore(applicationContext), companion)

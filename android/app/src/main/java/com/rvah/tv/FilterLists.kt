@@ -58,6 +58,10 @@ internal object FilterLists {
             file.takeIf { it.isFile && it.length() > 0 }?.readText()
         }
         if (texts.isEmpty()) return null
+        // The rules are built in the core, and this runs while the core is
+        // being opened: the library is loaded by one of the two, and the other
+        // waits. A library that cannot be loaded is the start-up's to report.
+        if (runCatching { nativeLibrary.ensure() }.isFailure) return null
         return AdBlocker(texts).also { Log.i("rvah", "ad blocker: ${it.ruleCount()} rules") }
     }
 
