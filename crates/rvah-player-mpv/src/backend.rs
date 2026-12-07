@@ -54,6 +54,8 @@ pub struct MpvBackend {
     child: Option<Child>,
     /// `Loaded` is emitted once per `load`, on the first duration report.
     loaded_emitted: bool,
+    /// The request id of the load mpv has not answered yet.
+    load_request: Option<u64>,
     logs: LogBuffer,
 }
 
@@ -181,6 +183,7 @@ impl MpvBackend {
             ipc,
             child,
             loaded_emitted: false,
+            load_request: None,
             logs,
         })
     }
@@ -200,6 +203,22 @@ impl MpvBackend {
     }
 
     fn translate(&mut self, value: &Value) -> Option<PlayerEvent> {
+        // mpv's answer to the load: a refusal is the end of it. Unread, the
+        // app waited for a stream to open that mpv had turned down.
+        if value.get("event").is_none() {
+            if self.load_request.is_none() || value["request_id"].as_u64() != self.load_request {
+                return None;
+            }
+            self.load_request = None;
+            return match value["error"].as_str() {
+                Some("success") | None => None,
+                Some(refusal) => Some(PlayerEvent::Error(PlayerError {
+                    code: PlayerErrorCode::Internal,
+                    message: format!("The player (mpv) would not load this: {refusal}."),
+                    fatal: true,
+                })),
+            };
+        }
         match value["event"].as_str()? {
             "property-change" => match value["name"].as_str()? {
                 "playback-time" => value["data"]
@@ -260,14 +279,18 @@ impl PlayerBackend for MpvBackend {
         self.ipc
             .set_property("pause", json!(true))
             .map_err(|e| io_error(e, false))?;
+        // The start is a property and the load carries no option. mpv 0.38
+        // put a playlist index where loadfile's options were: a load with
+        // its options third is refused from then on, and one with them
+        // fourth is refused before.
         self.ipc
-            .command(&[
-                "loadfile".into(),
-                json!(source.url),
-                "replace".into(),
-                json!(format!("start={start_at}")),
-            ])
+            .set_property("start", json!(format!("{start_at}")))
+            .map_err(|e| io_error(e, false))?;
+        let request = self
+            .ipc
+            .request(&["loadfile".into(), json!(source.url), "replace".into()])
             .map_err(|e| io_error(e, true))?;
+        self.load_request = Some(request);
         // Attach resolver-provided subtitle tracks (FR-064 direction); the
         // UI selects among them via `select_subtitle`.
         for track in &source.subtitles {
@@ -430,6 +453,12 @@ mod tests {
                 .collect()
         }
 
+        /// Every message received, whole: a command with its request id.
+        fn messages(&self) -> Vec<Value> {
+            std::thread::sleep(Duration::from_millis(100));
+            self.received.try_iter().collect()
+        }
+
         fn emit(&self, line: &str) {
             self.event_tx.send(line.to_string()).unwrap();
         }
@@ -526,9 +555,141 @@ mod tests {
         assert!(cmds
             .iter()
             .any(|c| c[0] == "set_property" && c[1] == "pause" && c[2] == json!(true)));
-        let load = cmds.iter().find(|c| c[0] == "loadfile").unwrap();
-        assert_eq!(load[1], "https://cdn.example.com/movie.mp4");
-        assert_eq!(load[3], "start=42.5");
+        // mpv 0.38 put a playlist index where loadfile's options were: a
+        // load with its options third is refused from then on ("invalid
+        // parameter"), and one with them fourth is refused before. So the
+        // start is a property, set before a load that carries no option.
+        let start = cmds
+            .iter()
+            .position(|c| c[0] == "set_property" && c[1] == "start")
+            .expect("the start is set as a property");
+        assert_eq!(cmds[start][2], "42.5");
+        let load = cmds.iter().position(|c| c[0] == "loadfile").unwrap();
+        assert!(start < load);
+        assert_eq!(
+            cmds[load],
+            vec![
+                json!("loadfile"),
+                json!("https://cdn.example.com/movie.mp4"),
+                json!("replace")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_load_mpv_refuses_is_an_error_and_not_a_wait_without_end() {
+        // The app showed "Opening stream" for ever: mpv had answered the
+        // load with an error, and nobody read the answer.
+        let (fake, mut backend) = setup();
+        backend.load(&source_with_headers(), 0.0).unwrap();
+        let messages = fake.messages();
+        let id = |name: &str| {
+            messages
+                .iter()
+                .find(|m| m["command"][0] == name)
+                .unwrap_or_else(|| panic!("no {name} in {messages:?}"))["request_id"]
+                .clone()
+        };
+        // Another command's refusal is not the load's.
+        fake.emit(&format!(
+            r#"{{"request_id":{},"error":"property not found"}}"#,
+            id("observe_property")
+        ));
+        assert_eq!(
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                backend.poll_events()
+            },
+            vec![]
+        );
+        fake.emit(&format!(
+            r#"{{"request_id":{},"error":"invalid parameter"}}"#,
+            id("loadfile")
+        ));
+        std::thread::sleep(Duration::from_millis(100));
+        let events = backend.poll_events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let PlayerEvent::Error(err) = &events[0] else {
+            panic!("expected an error, got {events:?}");
+        };
+        assert!(err.fatal);
+        assert!(err.message.contains("invalid parameter"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_load_mpv_takes_is_no_error() {
+        let (fake, mut backend) = setup();
+        backend.load(&source_with_headers(), 0.0).unwrap();
+        let messages = fake.messages();
+        let id = messages
+            .iter()
+            .find(|m| m["command"][0] == "loadfile")
+            .unwrap()["request_id"]
+            .clone();
+        fake.emit(&format!(
+            r#"{{"request_id":{id},"error":"success","data":{{"playlist_entry_id":1}}}}"#
+        ));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(backend.poll_events(), vec![]);
+    }
+
+    /// The fake takes whatever it is sent. This asks the mpv installed
+    /// here, when there is one: a load in a shape it refuses, or a start it
+    /// does not honour, shows only against the real program.
+    #[cfg(unix)]
+    #[test]
+    fn the_mpv_installed_here_takes_the_load_and_starts_where_it_is_told() {
+        let Some(mpv) = MpvBackend::find_mpv() else {
+            eprintln!("no mpv on this machine: not checked against the real one");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("mpv.sock");
+        // No window, no sound, no settings of the person's own.
+        let mut child = Command::new(mpv)
+            .args([
+                "--no-config",
+                "--idle=yes",
+                "--no-terminal",
+                "--vo=null",
+                "--ao=null",
+            ])
+            .arg(format!("--input-ipc-server={}", socket.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut backend = MpvBackend::connect(&socket).unwrap();
+        let mut source = source_with_headers();
+        source.headers.clear();
+        // A picture mpv makes itself: eight seconds, nothing fetched.
+        source.url = "av://lavfi:testsrc=duration=8:size=64x64:rate=10".into();
+        backend.load(&source, 3.0).unwrap();
+        backend.play().unwrap();
+        let mut seen = Vec::new();
+        let mut first_position = None;
+        while first_position.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            for event in backend.poll_events() {
+                if let PlayerEvent::Progress { position_secs } = &event {
+                    first_position.get_or_insert(*position_secs);
+                }
+                seen.push(event);
+            }
+        }
+        drop(backend);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            !seen.iter().any(|e| matches!(e, PlayerEvent::Error(_))),
+            "{seen:?}"
+        );
+        let first = first_position.unwrap_or_else(|| panic!("nothing played: {seen:?}"));
+        assert!((3.0..4.0).contains(&first), "started at {first}: {seen:?}");
     }
 
     #[test]
