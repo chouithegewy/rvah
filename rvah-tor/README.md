@@ -22,10 +22,16 @@ This directory is an independent Cargo workspace.
 | `vendor/` | Engine patch series; see [UPSTREAM.md](vendor/UPSTREAM.md) |
 | `scripts/` | Measurements and network audits |
 
-The default pool has 32 tunnels on every device. Each tunnel has a separate
-Tor isolation group and peer identity. The pool replaces silent or
-persistently weak paths, and keeps every tunnel while the buffer is full: it
-no longer closes all but four after a minute of that.
+The pool starts with 32 tunnels on every device and holds one peer to a
+tunnel: the stream may have as many peers as it has tunnels. Each tunnel has
+a separate Tor isolation group and peer identity. While the player is short
+of film and nearly every tunnel carries a peer, the pool doubles, up to 256
+tunnels ("Most tunnels" in the companion's settings: 64, 128, 256 or 512;
+`RVAH_TOR_MAX_CIRCUITS` for the desktop companion: 4 to 1024). A
+step that brings nothing closes the tunnels it opened that no peer is on its
+way to, and the next is tried after a pause that doubles each time. The pool
+replaces silent paths and paths whose peer brings nothing, and keeps every
+tunnel while the buffer is full.
 One distinct stream is active at a time. Opening another reader replaces the
 previous reader. Stop, clear-cache and shutdown cancel blocked reads.
 

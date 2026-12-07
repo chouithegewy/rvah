@@ -97,6 +97,13 @@ holds one peer to a circuit, where it held two; with one peer to a circuit
 the rule that peers who delivered stay first decides nothing, and a circuit
 of silent peers keeps one until the thirty-second rule replaces it.
 
+Also left, from the same review: with a peer limit set by hand, a peer that
+has the whole file and no measured speed yet ranks after peers that have
+part of it and a speed; the count of peers at ready includes connections
+that have not answered. No test of the engine covers the limit after a
+failed step, a pool swapped whole after it grew, the thirty seconds between
+two spreads, or a pool size set together with a most.
+
 ## Not built
 
 The second peer on the fastest circuits once the pool is at its ceiling
