@@ -71,6 +71,7 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import androidx.media3.common.C
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
@@ -1076,6 +1077,32 @@ private fun PlayerScreen(
     val primary = rememberInitialFocus(controls, enabled = controls)
     // With the controls gone, the screen itself holds focus for key events.
     val screen = rememberInitialFocus(controls, enabled = !controls)
+    // Left and Right with the controls hidden: ten seconds a press, one seek
+    // once the presses stop. `nudged` is where the film is being sent, and
+    // `landed` where it was sent, shown for a moment after.
+    val nudge = remember(target) { SeekNudge() }
+    var nudged by remember(target) { mutableStateOf<Long?>(null) }
+    var nudgedFrom by remember(target) { mutableStateOf(0L) }
+    var landed by remember(target) { mutableStateOf<Long?>(null) }
+    // Counts the steps: each one starts the wait for the seek again, also a
+    // step that leaves the target where it was (at the start or the end).
+    var steps by remember(target) { mutableStateOf(0) }
+    LaunchedEffect(steps) {
+        if (steps == 0) return@LaunchedEffect
+        while (nudge.targetMs != null) {
+            delay(NUDGE_SETTLE_MS)
+            nudge.due(SystemClock.elapsedRealtime())?.let { to ->
+                owner.player.seekTo(to)
+                nudged = null
+                landed = to
+            }
+        }
+    }
+    LaunchedEffect(landed) {
+        if (landed == null) return@LaunchedEffect
+        delay(NUDGE_SHOWN_AFTER_MS)
+        landed = null
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -1085,6 +1112,19 @@ private fun PlayerScreen(
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 touched++
+                val direction = nudgeDirection(event.key == Key.DirectionLeft, event.key == Key.DirectionRight, controls)
+                if (direction != null && started && ui.failure == null) {
+                    val now = SystemClock.elapsedRealtime()
+                    val duration = owner.player.duration.takeIf { it != C.TIME_UNSET }
+                    val position = owner.player.currentPosition
+                    if (nudge.targetMs == null) nudgedFrom = position
+                    if (nudge.press(direction, event.nativeKeyEvent.repeatCount > 0, now, position, duration)) {
+                        nudged = nudge.targetMs
+                        landed = null
+                        steps++
+                    }
+                    return@onPreviewKeyEvent true
+                }
                 if (controls || event.key == Key.Back) return@onPreviewKeyEvent false
                 controls = true
                 // The first D-pad or Select press only reveals the controls;
@@ -1142,6 +1182,21 @@ private fun PlayerScreen(
                 Text(line, color = Secondary, fontSize = 12.sp, lineHeight = 15.sp, fontFamily = FontFamily.Monospace)
             }
         }
+        // Where Left and Right are sending the film, and where it went.
+        val shownAt = nudged ?: landed
+        if (!controls && shownAt != null) {
+            val steps = if (nudged != null) nudgeSum(shownAt - nudgedFrom) + "   " else ""
+            Text(
+                steps + "${formatPosition(shownAt)} / ${formatPosition(ui.durationMs)}",
+                color = Primary,
+                fontSize = 22.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 48.dp)
+                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+        }
         if (controls) Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(40.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1154,6 +1209,7 @@ private fun PlayerScreen(
                 else -> starting ?: ui.status
             }
             if (status.isNotEmpty()) Text(status, color = if (failure != null) ErrorText else Secondary)
+            if (started && failure == null) Text("${formatPosition(ui.positionMs)} / ${formatPosition(ui.durationMs)}", color = Secondary)
             if (BuildConfig.DEBUG && started) Text(bufferLine(ui.bufferedAheadMs, owner.bufferBytes, ui.stalls, ui.stalledMs), color = Secondary)
             Spacer(Modifier.height(12.dp))
             menu?.let { open ->
