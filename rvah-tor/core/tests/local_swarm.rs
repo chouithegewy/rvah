@@ -912,8 +912,19 @@ async fn the_window_is_not_recomputed_for_every_read() {
     let took = began.elapsed();
     let refreshes = engine.status(&id).unwrap().window_refreshes - before;
     assert!(reads >= 64, "{reads} reads");
-    // One for every tenth of a second the reading took, and one to spare.
-    let most = took.as_millis() as u64 / 100 + 2;
+    // Ten seconds of film were read, in a fraction of a second. The window
+    // follows the reader a second of film at a time: a reader that races
+    // ahead and then waits must find the piece it waits for among the next
+    // ten seconds the schedule puts first. (Recomputed by the clock alone
+    // it was left where the reader had been a tenth of a second before,
+    // many seconds of film back, and the wait was long.)
+    assert!(
+        refreshes >= 9,
+        "{refreshes} recomputations for ten seconds of film read in {took:?}"
+    );
+    // And not for every read: one for each second of film, one for every
+    // tenth of a second the reading took, and one to spare.
+    let most = 10 + took.as_millis() as u64 / 100 + 2;
     assert!(
         refreshes <= most,
         "{refreshes} recomputations for {reads} reads in {took:?}"

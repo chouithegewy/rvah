@@ -80,6 +80,12 @@ impl Playback {
 /// (looking at the end of the file, or past what is planned) has its
 /// window computed before every read, as before: such a read may wait for
 /// a piece that only a new window asks for.
+///
+/// And it is recomputed whenever the reader has moved a second of film
+/// since the last time, however quickly: the schedule puts the next ten
+/// seconds from where the window was computed first, and a reader that
+/// races through held film and then waits must find the piece it waits
+/// for among them.
 const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 pub struct Reader {
     pub(crate) engine: Weak<Engine>,
@@ -87,8 +93,10 @@ pub struct Reader {
     pub(crate) id: StreamId,
     pub(crate) generation: u64,
     pub(crate) len: u64,
-    /// When the window was last computed for this reader.
+    /// When the window was last computed for this reader, and where the
+    /// reader was then.
     pub(crate) refreshed: Instant,
+    pub(crate) refreshed_at: u64,
 }
 impl Reader {
     pub fn len(&self) -> u64 {
@@ -104,12 +112,20 @@ impl Reader {
     pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let cancelled = || std::io::Error::new(std::io::ErrorKind::Interrupted, "reader closed");
         let engine = self.engine.upgrade().ok_or_else(cancelled)?;
-        if !engine.settled_inside(&self.id) || self.refreshed.elapsed() >= REFRESH_EVERY {
+        let at = self.playback.position.load(Ordering::SeqCst);
+        // A second of film; of a film whose rate is not known, a piece of
+        // what a player reads at a time.
+        let second = (self.playback.lead_rate_bps.load(Ordering::Relaxed) / 8).max(64 << 10);
+        if !engine.settled_inside(&self.id)
+            || self.refreshed.elapsed() >= REFRESH_EVERY
+            || at.abs_diff(self.refreshed_at) >= second
+        {
             engine
                 .refresh_reader(&self.id)
                 .await
                 .map_err(std::io::Error::other)?;
             self.refreshed = Instant::now();
+            self.refreshed_at = at;
         }
         let mut guard = self.playback.io.lock().await;
         let notified = self.playback.changed.notified();

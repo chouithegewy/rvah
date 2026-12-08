@@ -768,6 +768,7 @@ impl Engine {
             generation,
             len: chosen.file_bytes,
             refreshed: Instant::now(),
+            refreshed_at: stream.playback.position.load(Ordering::SeqCst),
         })
     }
     pub fn list(&self) -> Vec<StreamStatus> {
