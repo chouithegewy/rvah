@@ -96,7 +96,10 @@ use crate::{
     session::CheckedIncomingConnection,
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
-    torrent_state::{peer::Peer, utils::atomic_inc},
+    torrent_state::{
+        peer::Peer,
+        utils::{atomic_dec, atomic_inc},
+    },
     type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
 };
 
@@ -1517,6 +1520,8 @@ struct PeerFlowControl {
     /// The peer sent a choke, as opposed to never having unchoked us yet.
     /// Only then has it dropped requests of ours.
     peer_choked_us: bool,
+    /// Held while the peer lets us download.
+    unchoked: Option<Unchoked>,
 }
 
 impl PeerFlowControl {
@@ -1525,7 +1530,27 @@ impl PeerFlowControl {
             i_am_choked: true,
             request_window: max_request_window,
             peer_choked_us: false,
+            unchoked: None,
         }
+    }
+}
+
+/// Counts a connection among those whose peer lets us download, for as long
+/// as it is kept: until the peer chokes us, or the connection ends and its
+/// handler goes. A stream with peers connected and none of them counted
+/// here is waiting for their leave, not for the network.
+struct Unchoked(Arc<TorrentStateLive>);
+
+impl Unchoked {
+    fn new(state: &Arc<TorrentStateLive>) -> Self {
+        atomic_inc(&state.peers.stats.live_unchoked);
+        Self(state.clone())
+    }
+}
+
+impl Drop for Unchoked {
+    fn drop(&mut self) {
+        atomic_dec(&self.0.peers.stats.live_unchoked);
     }
 }
 
@@ -2433,6 +2458,7 @@ impl PeerHandler {
             let mut flow = self.lock_flow_control("i_am_choked = true");
             flow.i_am_choked = true;
             flow.peer_choked_us = true;
+            flow.unchoked = None;
         }
         // A choking peer drops the requests it has not answered, but what it
         // had already sent may still arrive. The scheduler keeps its requests
@@ -2452,6 +2478,9 @@ impl PeerHandler {
         let was_choked = {
             let mut flow = self.lock_flow_control("i_am_choked = false");
             flow.i_am_choked = false;
+            if flow.unchoked.is_none() {
+                flow.unchoked = Some(Unchoked::new(&self.state));
+            }
             std::mem::take(&mut flow.peer_choked_us)
         };
         // What it was asked before it choked us should be gone on its side,

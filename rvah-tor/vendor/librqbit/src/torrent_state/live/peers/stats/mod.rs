@@ -17,6 +17,7 @@ gen_stats!(AggregatePeerStatsAtomic AggregatePeerStats, [
     live_utp u32,
     live_socks u32,
     live_seeders u32,
+    live_unchoked u32,
     seen u32,
     dead u32,
     not_needed u32,

@@ -74,6 +74,19 @@ impl Panel {
             status.peers_live,
             status.peers_found
         ));
+        // What became of the addresses that are not connected, and whether
+        // the peers that are let us download: with two peers of seventy
+        // addresses a stream is starved by its swarm when the rest failed,
+        // and by this program when they were never dialled.
+        lines.push(format!(
+            "Peers    {} connected, {} choking us · {} with the whole file · {} being dialled · {} queued · {} failed, to be tried again",
+            status.peers_live,
+            status.peers_live.saturating_sub(status.peers_unchoked),
+            status.peers_seeding,
+            status.peers_connecting,
+            status.peers_queued,
+            status.peers_failed
+        ));
         lines.push(format!(
             "Storage  cache {:.0} of {:.0} MiB{}",
             status.cache_bytes as f64 / MIB,
@@ -241,6 +254,7 @@ mod tests {
         let mut v = json!({
             "stream_id": "0123456789abcdef", "state": "ready", "stage": null, "tor_progress": 100,
             "peers_found": 190, "peers_live": 31, "buffered_s": 11.4, "needed_s": 10.0,
+            "peers_queued": 1, "peers_connecting": 4, "peers_failed": 150, "peers_unchoked": 29, "peers_seeding": 30,
             "file_name": "film.mkv", "file_bytes": 21474836480u64, "bitrate_bps": 22_400_000,
             "cache_bytes": 100_663_296, "cache_cap_bytes": 143_654_912, "low_storage": true, "warning": null,
             "tunnels": 3, "swaps": 2, "tunnels_ejected": 1, "wasted_bytes": 12_582_912,
@@ -285,6 +299,7 @@ mod tests {
                 "Start    file known after 21 s · 20.0 GiB · pieces 16 MiB · 22.4 Mbit/s",
                 "Stream   held 11 s · read-ahead 28 s · calm · player 30 s ahead",
                 "Network  5.8 MiB/s in, needs 2.7 · thrown away 12 MiB · 31 peers connected · 190 addresses known",
+                "Peers    31 connected, 2 choking us · 30 with the whole file · 4 being dialled · 1 queued · 150 failed, to be tried again",
                 "Storage  cache 96 of 137 MiB · low storage",
                 "Circuits 3 open, 2 with a peer · 1 closed as idle · 0 for bad blocks · all swapped 2 times",
                 "  1 0.31   2 0.02   5 ..",
@@ -302,7 +317,7 @@ mod tests {
             lines[2],
             "Network  — MiB/s in, needs 2.7 · thrown away 12 MiB · 31 peers connected · 190 addresses known"
         );
-        assert_eq!(lines[5], "  1 new    2 new    5 new");
+        assert_eq!(lines[6], "  1 new    2 new    5 new");
         assert_eq!(panel.rate(), None);
     }
 
@@ -313,11 +328,11 @@ mod tests {
         panel.lines(&status(json!({})), t0);
         let same = status(json!({}));
         let after = |s: u64| t0 + Duration::from_secs(s);
-        assert_eq!(panel.lines(&same, after(4))[5], "  1 0.00   2 0.00   5 ..");
-        assert_eq!(panel.lines(&same, after(5))[5], "  1 --     2 --     5 ..");
+        assert_eq!(panel.lines(&same, after(4))[6], "  1 0.00   2 0.00   5 ..");
+        assert_eq!(panel.lines(&same, after(5))[6], "  1 --     2 --     5 ..");
         // Bytes again: a rate again.
         let again = status(json!({"circuits": circuits([10_485_760 + 1_048_576, 2_097_152, 0])}));
-        assert_eq!(panel.lines(&again, after(6))[5], "  1 1.00   2 --     5 ..");
+        assert_eq!(panel.lines(&again, after(6))[6], "  1 1.00   2 --     5 ..");
     }
 
     #[test]
@@ -337,7 +352,7 @@ mod tests {
         }));
         let lines = panel.lines(&changed, t0 + Duration::from_secs(1));
         assert!(lines[2].starts_with("Network  — MiB/s in"), "{}", lines[2]);
-        assert_eq!(lines[5], "  2 new    9 new");
+        assert_eq!(lines[6], "  2 new    9 new");
         assert_eq!(panel.rate(), None);
     }
 
@@ -351,12 +366,12 @@ mod tests {
         let s = status(json!({"circuits": many, "tunnels": 10}));
         panel.lines(&s, t0);
         let lines = panel.lines(&s, t0 + Duration::from_secs(1));
-        assert_eq!(lines.len(), 7);
+        assert_eq!(lines.len(), 8);
         assert_eq!(
-            lines[5],
+            lines[6],
             "  1 ..     2 ..     3 ..     4 ..     5 ..     6 ..     7 ..     8 .."
         );
-        assert_eq!(lines[6], "  9 ..    10 ..");
+        assert_eq!(lines[7], "  9 ..    10 ..");
     }
 
     #[test]
@@ -376,10 +391,10 @@ mod tests {
         );
         assert!(lines[2].starts_with("Network  — MiB/s in"), "{}", lines[2]);
         assert_eq!(
-            lines[4],
+            lines[5],
             "Circuits 3 open · 1 closed as idle · 0 for bad blocks · all swapped 2 times"
         );
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 6);
     }
 
     #[test]

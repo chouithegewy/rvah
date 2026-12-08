@@ -54,6 +54,30 @@ class StallWatch {
     fun stalledMs(nowMs: Long): Long = totalMs + (stalledAtMs?.let { nowMs - it } ?: 0)
 }
 
+/**
+ * Where the addresses a stream knows stand, beside the peers connected:
+ * waiting for their turn, being dialled, failed and waiting to be tried
+ * again; and of the peers connected, how many let us download ([unchoked])
+ * and how many have the whole torrent ([seeding]). A stream that is short
+ * with nothing being dialled and many failed is starved by its swarm; one
+ * whose connected peers all choke it is waiting for their leave.
+ */
+data class PeerStanding(val queued: Int, val connecting: Int, val failed: Int, val unchoked: Int, val seeding: Int) {
+    companion object {
+        /** Null for a companion from before these counts. */
+        fun parse(o: JSONObject): PeerStanding? {
+            if (!o.has("peers_failed")) return null
+            return PeerStanding(
+                queued = o.optInt("peers_queued"),
+                connecting = o.optInt("peers_connecting"),
+                failed = o.optInt("peers_failed"),
+                unchoked = o.optInt("peers_unchoked"),
+                seeding = o.optInt("peers_seeding"),
+            )
+        }
+    }
+}
+
 /** What the companion says of a stream while its player waits. */
 data class CompanionRead(
     /**
@@ -67,6 +91,7 @@ data class CompanionRead(
     val peersLive: Int,
     val tunnels: Int,
     val lowStorage: Boolean,
+    val standing: PeerStanding? = null,
 ) {
     companion object {
         /** Null for the companion's error answer, and for anything that is not a status. */
@@ -79,6 +104,7 @@ data class CompanionRead(
                 peersLive = o.optInt("peers_live"),
                 tunnels = o.optInt("tunnels"),
                 lowStorage = o.optBoolean("low_storage"),
+                standing = PeerStanding.parse(o),
             )
         }
     }
@@ -131,7 +157,12 @@ private const val MIB = 1024L * 1024
 /** The log's line for stall number [n] as it begins. */
 fun stallBegan(n: Int, s: StallSnapshot): String {
     val companion = s.companion?.let {
-        " · companion holds ${tenths((it.heldS * 1000).toLong())} s, ${it.urgency}, ${it.peersLive} peers, ${it.tunnels} tunnels" +
+        val peers = it.standing?.let { standing ->
+            val choking = (it.peersLive - standing.unchoked).coerceAtLeast(0)
+            "${it.peersLive} peers" + (if (choking > 0) " ($choking choking)" else "") +
+                ", ${standing.connecting} dialling, ${standing.queued} queued, ${standing.failed} failed"
+        } ?: "${it.peersLive} peers"
+        " · companion holds ${tenths((it.heldS * 1000).toLong())} s, ${it.urgency}, $peers, ${it.tunnels} tunnels" +
             if (it.lowStorage) ", low storage" else ""
     }.orEmpty()
     val low = if (s.lowMemory) ", low" else ""
