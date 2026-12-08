@@ -998,6 +998,21 @@ impl Drop for Engine {
     }
 }
 
+/// Set in the environment (to anything), the engine dials in plain text only,
+/// as it did before it spoke the encrypted handshake: for measuring one
+/// against the other on the same swarm, and to rule the handshake out.
+const PLAIN_HANDSHAKE_ENV: &str = "RVAH_TOR_PLAIN_HANDSHAKE";
+
+/// How peers are dialled: in plain text, and once more encrypted when a
+/// peer hangs up on that, as one set to require encryption does.
+fn handshake_setting(plain_asked: bool) -> librqbit::Encryption {
+    if plain_asked {
+        librqbit::Encryption::Allowed
+    } else {
+        librqbit::Encryption::WhenRefused
+    }
+}
+
 /// The session settings. Every field is set here on purpose: the engine's
 /// defaults turn on DHT and local discovery, which would bypass the transport.
 fn session_options(transport: &dyn Transport, peers: &PeerBook) -> SessionOptions {
@@ -1016,10 +1031,7 @@ fn session_options(transport: &dyn Transport, peers: &PeerBook) -> SessionOption
             peer_opts: Some(PeerConnectionOptions {
                 connect_timeout: Some(PEER_CONNECT_TIMEOUT),
                 read_write_timeout: Some(PEER_READ_WRITE_TIMEOUT),
-                // Peers set to require an encrypted connection close a
-                // plain one; one that speaks only plain text is dialled
-                // once more.
-                encryption: librqbit::Encryption::Preferred,
+                encryption: handshake_setting(std::env::var_os(PLAIN_HANDSHAKE_ENV).is_some()),
                 ..Default::default()
             }),
             custom_connector: Some(peers.connecting(transport.connector())),
@@ -2141,6 +2153,12 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_peer_is_dialled_encrypted_unless_plain_text_only_is_asked_for() {
+        assert_eq!(handshake_setting(false), librqbit::Encryption::WhenRefused);
+        assert_eq!(handshake_setting(true), librqbit::Encryption::Allowed);
+    }
 
     #[test]
     fn a_stream_reports_the_dials_made_since_it_began() {

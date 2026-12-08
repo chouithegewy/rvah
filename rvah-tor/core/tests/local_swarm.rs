@@ -1492,7 +1492,8 @@ async fn a_swarm_where_most_addresses_never_answer_starts_at_once() {
 async fn a_peer_that_requires_encryption_is_spoken_to_encrypted() {
     // A peer set to require an encrypted connection closes one that begins
     // with the plain handshake: to an engine that only spoke that one it
-    // was an address that opened and answered nothing. The file list comes
+    // was an address that opened and answered nothing. It is dialled once
+    // more, in the same try, and spoken to encrypted. The file list comes
     // from it too: a bare hash has nothing else to ask.
     let swarm = support::Swarm::speaking(8 << 20, librqbit::Encryption::Required).await;
     let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(64 << 20))
@@ -1511,12 +1512,23 @@ async fn a_peer_that_requires_encryption_is_spoken_to_encrypted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_peer_that_only_speaks_plain_text_is_dialled_once_more_in_plain_text() {
-    // An old client reads the start of an encrypted handshake as a broken
-    // plain one and closes. It is not lost: the same try dials it again and
-    // speaks plainly.
-    let swarm = support::Swarm::speaking(8 << 20, librqbit::Encryption::Off).await;
+async fn a_peer_that_answers_the_plain_handshake_is_not_asked_for_an_encrypted_one() {
+    // Most peers answer either. Encrypted first was measured on a real
+    // swarm: no more answers, and a stream ready seconds later, each
+    // connection a round trip longer through Tor. So a peer is spoken to
+    // plainly first, and that is all when it answers: this seeder would
+    // take an encrypted handshake too, and is not offered one.
+    let swarm = support::Swarm::new(8 << 20).await;
     let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Ready, "{st:?}");
+    assert_eq!((st.dial_answers, st.dial_encrypted), (1, 0), "{st:?}");
+    // Nor is one that only speaks plain text.
+    let swarm = support::Swarm::speaking(8 << 20, librqbit::Encryption::Off).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache-2"), Some(64 << 20))
         .await
         .unwrap();
     let id = engine.prepare(swarm.request()).await.unwrap();

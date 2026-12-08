@@ -233,70 +233,88 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .connect_timeout
             .unwrap_or_else(|| Duration::from_secs(10));
 
-        let now = Instant::now();
-        let (ckind, read, write) = with_timeout(
-            "connecting",
-            connect_timeout,
-            self.connector.connect(self.addr),
-        )
-        .await?;
-        self.handler.on_connected(now.elapsed());
-
-        // The encrypted handshake first, where the session prefers or
-        // requires it: a peer set to require it closes a connection that
-        // begins with the plain one. A peer that does not complete it (an
-        // old client reads its start as a broken plain handshake and
-        // closes) is dialled once more, here and now, and spoken to in
-        // plain text: no peer is lost to the attempt.
+        // A peer is spoken to in plain text first. One set to require an
+        // encrypted connection hangs up on that; it is dialled once more,
+        // here and now, and spoken to encrypted. (Encrypted first was
+        // measured on a real swarm: no more answers, and every connection a
+        // round trip longer through Tor, so a stream was ready seconds
+        // later.) Where encryption is required, there is only that way.
         use crate::mse::Encryption;
-        let (ckind, mut read, mut write, encrypted) = match self.options.encryption {
-            Encryption::Preferred | Encryption::Required => {
+        let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
+        let handshake = Handshake::new(self.info_hash, self.peer_id);
+        let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
+        let ways: &[bool] = match self.options.encryption {
+            Encryption::Allowed | Encryption::Off => &[false],
+            Encryption::WhenRefused => &[false, true],
+            Encryption::Required => &[true],
+        };
+        let mut shaken = None;
+        for (n, encrypted) in ways.iter().copied().enumerate() {
+            let now = Instant::now();
+            let (ckind, mut read, mut write) = with_timeout(
+                "connecting",
+                connect_timeout,
+                self.connector.connect(self.addr),
+            )
+            .await?;
+            if n == 0 {
+                self.handler.on_connected(now.elapsed());
+            }
+            let another_way_left = n + 1 < ways.len();
+            let mut read_buf = ReadBuf::new();
+            let h = if encrypted {
+                // The plain handshake travels inside the encrypted one: a
+                // round trip less.
                 let spoken = with_timeout(
                     "encrypting",
                     ENCRYPTED_HANDSHAKE_TIMEOUT.min(rwtimeout),
                     async {
-                        crate::mse::initiate(read, write, self.info_hash.0)
+                        crate::mse::initiate(read, write, self.info_hash.0, &write_buf[..hsz])
                             .await
                             .map_err(|e| Error::Anyhow(anyhow::anyhow!("encrypted handshake: {e}")))
                     },
                 )
-                .await;
-                match spoken {
-                    Ok(spoken) => {
-                        trace!(rc4 = spoken.encrypted, "encrypted handshake done");
-                        (ckind, spoken.read, spoken.write, true)
-                    }
-                    Err(e) if self.options.encryption == Encryption::Required => return Err(e),
-                    Err(e) => {
-                        trace!("no encrypted handshake ({e:#}), dialling again in plain text");
-                        let (ckind, read, write) = with_timeout(
-                            "connecting",
-                            connect_timeout,
-                            self.connector.connect(self.addr),
-                        )
-                        .await?;
-                        (ckind, read, write, false)
-                    }
+                .await?;
+                trace!(rc4 = spoken.encrypted, "encrypted handshake done");
+                (read, write) = (spoken.read, spoken.write);
+                read_buf.read_handshake(&mut read, rwtimeout).await?
+            } else {
+                let answer = async {
+                    with_timeout(
+                        "writing",
+                        rwtimeout,
+                        write
+                            .write_all(&write_buf[..hsz])
+                            .map_err(Error::WriteHandshake),
+                    )
+                    .await?;
+                    read_buf.read_handshake(&mut read, rwtimeout).await
                 }
-            }
-            Encryption::Allowed | Encryption::Off => (ckind, read, write, false),
+                .await;
+                match answer {
+                    Ok(h) => h,
+                    // Hung up on the plain handshake: what a peer that
+                    // requires encryption does. One that stays silent, or
+                    // answers something else, would do no better encrypted.
+                    Err(
+                        e @ (Error::PeerDisconnectedReadingHandshake
+                        | Error::ReadHandshake(_)
+                        | Error::WriteHandshake(_)),
+                    ) if another_way_left => {
+                        trace!("hung up on the plain handshake ({e:#}), dialling again encrypted");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            shaken = Some((ckind, read, write, read_buf, h, encrypted));
+            break;
+        }
+        let Some((ckind, read, write, read_buf, h, encrypted)) = shaken else {
+            return Err(Error::PeerDisconnectedReadingHandshake);
         };
 
         async move {
-            let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
-            let handshake = Handshake::new(self.info_hash, self.peer_id);
-            let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
-            with_timeout(
-                "writing",
-                rwtimeout,
-                write
-                    .write_all(&write_buf[..hsz])
-                    .map_err(Error::WriteHandshake),
-            )
-            .await?;
-
-            let mut read_buf = ReadBuf::new();
-            let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
             let handshake_supports_extended = h.supports_extended();
             trace!(
                 peer_id=?h.peer_id,

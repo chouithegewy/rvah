@@ -7,8 +7,8 @@
 //! to require it closes a connection that begins with the plain handshake.
 //!
 //! The dialling side sends its public key and padding, then, encrypted: a
-//! check value of eight zero bytes, the ways it can carry on, and no
-//! initial payload. The answering side finds the torrent from a hash of its
+//! check value of eight zero bytes, the ways it can carry on, and what it
+//! has to say first (the plain handshake). The answering side finds the torrent from a hash of its
 //! info hash, and answers the check value and the way it selects.
 
 use std::io::{self, IoSliceMut};
@@ -29,11 +29,12 @@ pub enum Encryption {
     /// Dial in plain text; answer whichever a peer speaks.
     #[default]
     Allowed,
-    /// Dial encrypted, and once more in plain text when the peer does not
-    /// complete that; answer whichever a peer speaks.
-    Preferred,
-    /// Encrypted only: no second dial in plain text, and a peer that dials
-    /// in plain text is turned away.
+    /// Dial in plain text, and once more encrypted when the peer hangs up
+    /// on that, as one set to require encryption does; answer whichever a
+    /// peer speaks.
+    WhenRefused,
+    /// Encrypted only: a peer is dialled encrypted, and one that dials in
+    /// plain text is turned away.
     Required,
     /// Plain text only, in and out: the encrypted handshake is not spoken.
     Off,
@@ -178,13 +179,19 @@ pub(crate) struct Established {
 }
 
 /// The dialling side: the handshake for the torrent `info_hash` over a
-/// connection just opened. Fails when the peer does not speak it, does not
-/// hold the torrent, or selects a way that was not offered.
+/// connection just opened. `initial` is what the dialling side has to say
+/// first (the plain handshake): it travels inside this one, encrypted, and
+/// saves the round trip of sending it afterwards. Fails when the peer does
+/// not speak it, does not hold the torrent, or selects a way that was not
+/// offered.
 pub(crate) async fn initiate(
     mut read: BoxAsyncReadVectored,
     mut write: BoxAsyncWrite,
     info_hash: [u8; 20],
+    initial: &[u8],
 ) -> io::Result<Established> {
+    let initial_len = u16::try_from(initial.len())
+        .map_err(|_| failed("too much to say first in an encrypted handshake"))?;
     let me = Secret::new();
     let mut first = me.public.to_vec();
     first.extend(padding());
@@ -201,9 +208,11 @@ pub(crate) async fn initiate(
     let req2 = hash(&[b"req2", &info_hash]);
     let req3 = hash(&[b"req3", &secret]);
     second.extend(req2.iter().zip(req3).map(|(a, b)| a ^ b));
-    // The check value, what is offered, no padding and no initial payload.
-    let mut offer = [0u8; 8 + 4 + 2 + 2];
+    // The check value, what is offered, no padding, and what is said first.
+    let mut offer = vec![0u8; 8 + 4 + 2 + 2];
     offer[8..12].copy_from_slice(&(PLAIN | RC4).to_be_bytes());
+    offer[14..16].copy_from_slice(&initial_len.to_be_bytes());
+    offer.extend_from_slice(initial);
     enc.apply(&mut offer);
     second.extend(offer);
     write.write_all(&second).await?;
@@ -597,8 +606,14 @@ mod tests {
         let ((ar, aw), (br, bw)) = pair();
         let answering =
             tokio::spawn(async move { accept_choosing(br, bw, policy, &known, select).await });
-        let mut dialled = initiate(ar, aw, TORRENT).await.unwrap();
+        // What the dialling side has to say first travels inside the
+        // handshake, and is the first thing the answering side reads.
+        let first = b"the plain handshake goes here";
+        let mut dialled = initiate(ar, aw, TORRENT, first).await.unwrap();
         let mut answered = answering.await.unwrap().unwrap();
+        let mut heard = vec![0u8; first.len()];
+        answered.read.read_exact(&mut heard).await.unwrap();
+        assert_eq!(&heard, first);
         // What one side writes the other reads, both ways, more than once.
         for round in 0..3u8 {
             let said = vec![round; 5000];
@@ -649,7 +664,7 @@ mod tests {
         let ((ar, aw), (br, bw)) = pair();
         let answering =
             tokio::spawn(async move { accept(br, bw, Encryption::Allowed, &|_| None).await });
-        assert!(initiate(ar, aw, TORRENT).await.is_err());
+        assert!(initiate(ar, aw, TORRENT, b"").await.is_err());
         assert!(answering.await.unwrap().is_err());
     }
 
@@ -664,6 +679,6 @@ mod tests {
             let mut rest = Vec::new();
             let _ = br.read_to_end(&mut rest).await;
         });
-        assert!(initiate(ar, aw, TORRENT).await.is_err());
+        assert!(initiate(ar, aw, TORRENT, b"").await.is_err());
     }
 }

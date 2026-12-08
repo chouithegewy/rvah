@@ -19,11 +19,14 @@ plain one.
    the protocol's 768-bit prime, the torrent's info hash as the shared key,
    RC4 with the first 1024 bytes of each key stream thrown away. The dialling
    side offers both ways of carrying on (RC4 and plain text) and takes what
-   the peer selects; it sends no initial payload.
-2. **Dialling** (`Encryption::Preferred`, what the engine sets): encrypted
-   first. A peer that does not complete it within ten seconds, or closes, is
-   dialled once more and spoken to in plain text, in the same try. So a peer
-   that only speaks plain text costs a second dial, and none is lost.
+   the peer selects. Its plain handshake travels inside the encrypted one
+   (the "initial payload"), as the other clients send it: a round trip less.
+2. **Dialling** (`Encryption::WhenRefused`, what the engine sets): in plain
+   text first. A peer that hangs up on the plain handshake, as one set to
+   require encryption does, is dialled once more in the same try and spoken
+   to encrypted, the plain handshake inside the encrypted one. A peer that
+   stays silent or answers something else is not dialled again: it would do
+   no better encrypted.
 3. **Answering** (for the engine's own seeders in its tests; nobody can dial
    the engine through Tor): an incoming connection that does not begin with
    the plain handshake is answered as an encrypted one, for any torrent the
@@ -34,14 +37,16 @@ plain one.
 
 ## Approaches
 
-- **A, built: encrypted first, plain text as the second dial.** One dial for
-  nearly every peer (clients that speak only plain text are rare), and the
-  peers that require encryption are reached at once. What the other large
-  client does by default.
-- **B: plain first, encrypted for those that closed.** No change for peers
-  that answer today, but every peer gained costs two dials through Tor, and
-  a peer that closed for another reason is dialled twice for nothing.
-- **C: encrypted only.** Simplest, and loses the few plain-text clients.
+- **A, built first: encrypted first, plain text as the second dial.** What
+  the other large client does. Measured on the free test film through Tor
+  (16 circuits, two runs each, 2026-12-07): no more answers than plain
+  dialling (84–87 % of opened streams against 81–87 %), and the stream ready
+  1 to 5 s later: through Tor the key exchange is a round trip more for
+  every peer, and nearly every peer in that swarm answered plain text.
+- **B, built: plain first, encrypted for those that hang up.** No change for
+  peers that answer today; a peer that requires encryption costs one more
+  dial. Chosen from that measurement.
+- **C: encrypted only.** Loses the plain-text clients.
 
 ## Calls made here
 
@@ -50,9 +55,9 @@ plain one.
 - A write is reported done only when its encrypted bytes are with the
   stream below: the engine writes a message and then waits for the answer.
 - The engine's status counts encrypted answers; it does not say which peer.
-- Not built: the initial payload (the plain handshake sent inside the
-  encrypted one would save a round trip), and a preference for RC4 over
-  plain text after the handshake.
+- `RVAH_TOR_PLAIN_HANDSHAKE` in the environment makes the engine dial in
+  plain text as before: to measure one against the other on the same swarm.
+- Not built: a preference for RC4 over plain text after the handshake.
 
 ## How it is checked
 
