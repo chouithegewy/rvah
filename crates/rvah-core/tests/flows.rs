@@ -992,6 +992,7 @@ fn release(name: &str, info_hash: &str) -> rvah_addon_sdk::Release {
         size_bytes: Some(4 << 30),
         seeders: Some(120),
         origin: Some("Indexer".into()),
+        trackers: Vec::new(),
     }
 }
 
@@ -1191,6 +1192,41 @@ fn a_sources_search_leaves_the_core_free_while_it_runs() {
 }
 
 #[test]
+fn a_title_says_where_it_would_go_on_from_before_anything_is_prepared() {
+    // So that a person can be asked, at the moment they choose to play,
+    // whether to go on or to start from the beginning.
+    let w = World::new();
+    let state = |position_secs: f64, watched: bool| rvah_data::WatchState {
+        addon_id: "org.themoviedb.discover".into(),
+        item_id: "movie:603".into(),
+        position_secs,
+        duration_secs: 8000.0,
+        watched,
+        last_played_at: 1,
+    };
+    let at = |w: &World| {
+        w.core
+            .resume_position_secs("org.themoviedb.discover", "movie:603")
+            .unwrap()
+    };
+    // Never started.
+    assert_eq!(at(&w), 0.0);
+    // Started and left.
+    w.core.db().set_watch_state(&state(754.5, false)).unwrap();
+    assert_eq!(at(&w), 754.5);
+    // Watched to its end: it starts over.
+    w.core.db().set_watch_state(&state(7990.0, true)).unwrap();
+    assert_eq!(at(&w), 0.0);
+    // Another title's position is not this one's.
+    assert_eq!(
+        w.core
+            .resume_position_secs("org.themoviedb.discover", "movie:604")
+            .unwrap(),
+        0.0
+    );
+}
+
+#[test]
 fn a_release_plays_through_the_debrid_add_on_and_resumes_by_title() {
     let debrid = Arc::new(rvah_testkit::DebridProvider::new(
         rvah_addon_sdk::ResolveResult::Playables(vec![rvah_testkit::mp4_source(
@@ -1224,6 +1260,7 @@ fn a_release_plays_through_the_debrid_add_on_and_resumes_by_title() {
             &chosen,
             Some(1),
             Some(2),
+            None,
             ("org.themoviedb.discover", "tv:1399:s1e2"),
             rvah_core::PlaybackCapabilities::media3(),
         )
@@ -1236,6 +1273,40 @@ fn a_release_plays_through_the_debrid_add_on_and_resumes_by_title() {
     assert_eq!(
         debrid.seen.lock().unwrap().as_slice(),
         [(chosen, Some(1), Some(2))]
+    );
+}
+
+#[test]
+fn a_release_is_resolved_with_the_titles_runtime() {
+    let debrid = Arc::new(rvah_testkit::DebridProvider::new(
+        rvah_addon_sdk::ResolveResult::Playables(vec![rvah_testkit::mp4_source(
+            "https://cdn.example.com/film.mp4",
+        )]),
+    ));
+    let mut w = World::new();
+    w.add_addon(
+        DEBRID_ID,
+        &["debrid"],
+        Arc::clone(&debrid) as Arc<dyn AddonProvider + Send + Sync>,
+        vec![Capability::Debrid],
+    );
+    let chosen = release("Film.2026.1080p", &"c".repeat(40));
+    for runtime in [Some(5400), None] {
+        w.core
+            .prepare_release(
+                DEBRID_ID,
+                &chosen,
+                None,
+                None,
+                runtime,
+                ("org.themoviedb.discover", "movie:7"),
+                rvah_core::PlaybackCapabilities::media3(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        debrid.runtimes.lock().unwrap().as_slice(),
+        [Some(5400), None]
     );
 }
 
@@ -1255,6 +1326,7 @@ fn a_release_that_is_not_ready_says_so() {
         .prepare_release(
             DEBRID_ID,
             &release("Film.2026.2160p", &"d".repeat(40)),
+            None,
             None,
             None,
             ("org.themoviedb.discover", "movie:1"),
@@ -1288,6 +1360,7 @@ fn a_refused_release_is_remembered_until_it_plays() {
             DEBRID_ID,
             // Upper case: the core keeps hashes in lower case either way.
             &release("Film.2026.1080p", &hash.to_ascii_uppercase()),
+            None,
             None,
             None,
             ("org.themoviedb.discover", "movie:1"),
@@ -1584,5 +1657,112 @@ fn a_sources_search_gets_more_fuel_than_other_calls() {
             ("other", Some(rvah_core::DEFAULT_FUEL)),
             ("sources", Some(rvah_core::SOURCES_FUEL)),
         ]
+    );
+}
+
+fn companion_source(stream_id: &str) -> rvah_addon_sdk::PlayableSource {
+    let mut source = rvah_testkit::mp4_source(
+        &rvah_addon_sdk::Protocol::companion_reference(stream_id).unwrap(),
+    );
+    source.protocol = rvah_addon_sdk::Protocol::Companion;
+    source
+}
+
+impl World {
+    /// A debrid add-on that answers every release with a companion stream.
+    fn add_companion_addon(&mut self, id: &str, declares_companion: bool) {
+        let provider = Arc::new(rvah_testkit::DebridProvider::new(
+            rvah_addon_sdk::ResolveResult::Playables(vec![companion_source("0123456789abcdef")]),
+        ));
+        if !declares_companion {
+            self.add_addon(id, &["debrid"], provider, vec![Capability::Debrid]);
+            return;
+        }
+        let (pkg, sig, pubkey) =
+            rvah_testkit::write_companion_fixture_package(self._tmp.path(), id, &["debrid"]);
+        self.core
+            .manager
+            .install(&pkg, &sig, &pubkey, InstallDecision::Approve)
+            .unwrap();
+        self.core.register_runtime(
+            id,
+            Box::new(InProcessRuntime::new(provider, vec![Capability::Debrid])),
+            Arc::new(NoopHost::default()),
+        );
+    }
+
+    fn prepare_companion_release(
+        &mut self,
+        id: &str,
+        capabilities: rvah_core::PlaybackCapabilities,
+    ) -> Result<rvah_core::PreparedPlayback, CoreError> {
+        self.core.prepare_release(
+            id,
+            &release("A.Film.2026.1080p", &"c".repeat(40)),
+            None,
+            None,
+            None,
+            ("org.themoviedb.discover", "movie:1"),
+            capabilities,
+        )
+    }
+}
+
+const COMPANION_ADDON: &str = "com.rvah.fixtures.tor";
+
+#[test]
+fn a_companion_stream_plays_from_an_add_on_that_declared_it() {
+    let mut w = World::new();
+    w.add_companion_addon(COMPANION_ADDON, true);
+    let prepared = w
+        .prepare_companion_release(
+            COMPANION_ADDON,
+            rvah_core::PlaybackCapabilities::android_tv(),
+        )
+        .unwrap();
+    assert_eq!(
+        prepared.source.protocol,
+        rvah_addon_sdk::Protocol::Companion
+    );
+    assert_eq!(
+        prepared.source.url,
+        "rvah+companion://stream/0123456789abcdef"
+    );
+}
+
+#[test]
+fn a_companion_stream_is_refused_from_an_add_on_without_the_permission() {
+    let mut w = World::new();
+    w.add_companion_addon(COMPANION_ADDON, false);
+    let error = w
+        .prepare_companion_release(
+            COMPANION_ADDON,
+            rvah_core::PlaybackCapabilities::android_tv(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CoreError::SourceRejected(rvah_player::SourceRejection::CompanionNotDeclared(ref id))
+                if id == COMPANION_ADDON
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("companion"), "{error}");
+}
+
+#[test]
+fn a_host_without_a_companion_plays_no_companion_stream() {
+    let mut w = World::new();
+    w.add_companion_addon(COMPANION_ADDON, true);
+    let error = w
+        .prepare_companion_release(COMPANION_ADDON, rvah_core::PlaybackCapabilities::media3())
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CoreError::SourceRejected(rvah_player::SourceRejection::UnsupportedProtocol(_))
+        ),
+        "{error:?}"
     );
 }

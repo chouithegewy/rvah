@@ -90,12 +90,26 @@ fn fixture_runtime(caps: &[String]) -> RuntimePair {
 /// permission bridge (allowlist + DNS pinning + quotas + redacted logs).
 /// `Ok(None)` means the manifest's entry is not a wasm module.
 #[cfg(feature = "wasm")]
+/// The ceilings of an add-on's runtime; the core gives each call its own,
+/// smaller limits. The time is that of the core's longest call: an add-on
+/// written for it is not cut short by the runtime.
+fn wasm_limits() -> rvah_addon_host::WasmLimits {
+    rvah_addon_host::WasmLimits {
+        timeout: WASM_NETWORK_TIMEOUT
+            .max(rvah_core::SOURCES_TIMEOUT)
+            .max(rvah_core::RELEASE_TIMEOUT),
+        fuel: rvah_core::SOURCES_FUEL,
+        ..Default::default()
+    }
+}
+
 fn wasm_runtime_for(
     dir: &Path,
     db: &Arc<Database>,
     vault: &Arc<dyn SecretVault>,
+    companion: &Option<Arc<dyn rvah_addon_host::Companion>>,
 ) -> Result<Option<RuntimePair>, String> {
-    use rvah_addon_host::{BridgedHostApi, CapabilityGated, Manifest, WasmLimits, WasmRuntime};
+    use rvah_addon_host::{BridgedHostApi, CapabilityGated, Manifest, WasmRuntime};
 
     let manifest_text =
         std::fs::read_to_string(dir.join("manifest.toml")).map_err(|e| e.to_string())?;
@@ -104,13 +118,7 @@ fn wasm_runtime_for(
         return Ok(None);
     }
     let module = std::fs::read(dir.join(&manifest.addon.entry)).map_err(|e| e.to_string())?;
-    // Fuel is a ceiling; the core gives each call its own (sources more).
-    let limits = WasmLimits {
-        timeout: WASM_NETWORK_TIMEOUT,
-        fuel: rvah_core::SOURCES_FUEL,
-        ..Default::default()
-    };
-    let runtime = WasmRuntime::load(&module, limits).map_err(|e| e.message)?;
+    let runtime = WasmRuntime::load(&module, wasm_limits()).map_err(|e| e.message)?;
     let gated = CapabilityGated::new(runtime, manifest.addon.capabilities.clone());
     let host = BridgedHostApi::new(
         &manifest,
@@ -120,6 +128,12 @@ fn wasm_runtime_for(
         SESSION_REQUEST_QUOTA,
     )
     .with_resolver(Box::new(rvah_net::SystemResolver));
+    // An add-on with the companion permission reaches the companion on this
+    // machine exactly as it reaches the companion app on a TV.
+    let host = match companion {
+        Some(companion) => host.with_companion(Arc::clone(companion)),
+        None => host,
+    };
     Ok(Some((Box::new(gated), Arc::new(host))))
 }
 
@@ -144,9 +158,10 @@ fn select_backend(
     if let PlayerLaunch::Disabled(reason) = &launch {
         return (
             Box::new(MockPlayer::new()),
+            // What to do comes first: the toolbar cuts a long line short.
             Some(format!(
-                "embedded video unavailable ({reason}); playback disabled \
-                 (run with --mpv-window to use a separate mpv window)"
+                "No video: start with --mpv-window to play in a separate mpv window \
+                 (embedded video unavailable: {reason})"
             )),
         );
     }
@@ -194,6 +209,38 @@ fn select_vault(data_dir: &Path) -> Result<Arc<dyn SecretVault>, String> {
     ))
 }
 
+/// The way to the companion (`rvah-tor-desktop serve`): its control socket,
+/// and its program when it can be found, to start it when it does not run.
+/// With neither a running companion nor its program, an add-on that asks for
+/// it is told that it is not installed.
+#[cfg(unix)]
+fn desktop_companion() -> Option<Arc<rvah_ui::watched::WatchedCompanion>> {
+    use rvah_ui::companion::{companion_program, socket_path, starter, SocketCompanion};
+    use std::env::var_os;
+    let socket = socket_path(
+        var_os("XDG_RUNTIME_DIR"),
+        var_os("XDG_DATA_HOME"),
+        var_os("HOME"),
+    )?;
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|program| program.parent().map(Path::to_path_buf));
+    let program = companion_program(
+        var_os("RVAH_TOR_DESKTOP"),
+        beside.as_deref(),
+        var_os("PATH"),
+    );
+    let reached = Arc::new(SocketCompanion::new(socket, program.map(starter)));
+    // Watched: when it cannot take a stream for a reason of its own, the
+    // app knows, whatever the add-on makes of it.
+    Some(Arc::new(rvah_ui::watched::WatchedCompanion::new(reached)))
+}
+
+#[cfg(not(unix))]
+fn desktop_companion() -> Option<Arc<rvah_ui::watched::WatchedCompanion>> {
+    None
+}
+
 #[cfg(test)]
 pub fn bootstrap(data_dir: &Path) -> Result<Bootstrapped, String> {
     bootstrap_with_player(data_dir, PlayerLaunch::Standalone { note: None })
@@ -207,6 +254,13 @@ pub fn bootstrap_with_player(
     let db = Arc::new(Database::open(&data_dir.join("rvah.sqlite")).map_err(|e| e.to_string())?);
     let manager = AddonManager::new(Arc::clone(&db), data_dir.join("addons"));
     let vault = select_vault(data_dir)?;
+    // The companion on this machine, for add-ons that stream through it and
+    // for the player that reads what it serves.
+    let companion_for_service = desktop_companion();
+    let companion: Option<Arc<dyn rvah_addon_host::Companion>> = companion_for_service
+        .clone()
+        .map(|watched| watched as Arc<dyn rvah_addon_host::Companion>);
+    let _ = &companion;
 
     let (backend, backend_note) = select_backend(data_dir, launch);
     let mut core = AppCore::new(manager, Arc::clone(&db), Arc::clone(&vault), backend);
@@ -220,7 +274,7 @@ pub fn bootstrap_with_player(
         #[cfg(feature = "wasm")]
         {
             let dir = core.manager.install_dir(&rec.id, &rec.version);
-            match wasm_runtime_for(&dir, &db, &vault) {
+            match wasm_runtime_for(&dir, &db, &vault, &companion) {
                 Ok(Some((runtime, host))) => {
                     core.register_runtime(rec.id.clone(), runtime, host);
                     any_wasm = true;
@@ -260,11 +314,12 @@ pub fn bootstrap_with_player(
     let factory: rvah_ui::RuntimeFactory = {
         let db = Arc::clone(&db);
         let vault = Arc::clone(&vault);
+        let companion = companion.clone();
         let addons_root = data_dir.join("addons");
         Box::new(move |id, caps| {
             if let Ok(Some(rec)) = db.get_addon(id) {
                 let dir = addons_root.join(id).join(&rec.version);
-                if let Ok(Some(pair)) = wasm_runtime_for(&dir, &db, &vault) {
+                if let Ok(Some(pair)) = wasm_runtime_for(&dir, &db, &vault, &companion) {
                     return pair;
                 }
             }
@@ -275,7 +330,7 @@ pub fn bootstrap_with_player(
     let factory: rvah_ui::RuntimeFactory = Box::new(|_id, caps| fixture_runtime(caps));
 
     Ok(Bootstrapped {
-        handle: CoreService::spawn_with(core, Some(factory)),
+        handle: CoreService::spawn_full(core, Some(factory), companion_for_service),
         backend_note,
     })
 }
@@ -300,6 +355,18 @@ mod tests {
             player_launch(Err("no X11".into()), false),
             PlayerLaunch::Disabled(reason) if reason == "no X11"
         ));
+        // Without the opt-in nothing plays: the note says what to do first,
+        // where a narrow window still shows it.
+        let (_, note) = select_backend(
+            std::path::Path::new("/nonexistent"),
+            player_launch(Err("no X11".into()), false),
+        );
+        let note = note.expect("a note says why nothing plays");
+        assert!(
+            note.starts_with("No video: start with --mpv-window"),
+            "{note}"
+        );
+        assert!(note.contains("no X11"), "{note}");
         match player_launch(Err("no X11".into()), true) {
             PlayerLaunch::Standalone { note: Some(note) } => {
                 assert!(note.contains("no X11"), "{note}");
@@ -307,6 +374,22 @@ mod tests {
             }
             _ => panic!("opt-in must fall back to a separate mpv window"),
         }
+    }
+
+    #[test]
+    fn an_add_on_gets_the_time_the_core_allows_its_longest_call() {
+        // A sources search is written for the time the core gives it. Cut
+        // sooner by the runtime, every search ended as a failure, and three
+        // of them quarantined the add-on.
+        let limits = wasm_limits();
+        assert!(
+            limits.timeout >= rvah_core::SOURCES_TIMEOUT,
+            "{:?}",
+            limits.timeout
+        );
+        assert!(limits.timeout >= rvah_core::RELEASE_TIMEOUT);
+        assert!(limits.timeout >= WASM_NETWORK_TIMEOUT);
+        assert_eq!(limits.fuel, rvah_core::SOURCES_FUEL);
     }
 
     #[test]

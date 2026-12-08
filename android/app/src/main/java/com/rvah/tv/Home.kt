@@ -1,5 +1,8 @@
 package com.rvah.tv
 
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -125,6 +128,8 @@ internal fun HomeScreen(
     onAddonSettings: (AddonRecord) -> Unit,
     /** Open an add-on's own tile: its folders as a list. */
     onBrowse: (BrowseTarget) -> Unit,
+    /** The app's own settings, when one of them applies: an add-on may use the companion app. */
+    settings: AppSettings? = null,
 ) {
     val catalogs = addons.filter { it.status == "enabled" && "catalog" in it.capabilities && shownOnItsOwn(it, addons) }
     val detailsAddons = addons.filter { it.status == "enabled" && "details" in it.capabilities }.mapTo(mutableSetOf()) { it.id }
@@ -202,6 +207,7 @@ internal fun HomeScreen(
                 )
                 HomeTab.Settings -> SettingsTab(
                     addons,
+                    settings,
                     onInstall,
                     onDiagnostics,
                     onPortableProfile,
@@ -239,7 +245,19 @@ private fun HomeHeader(
                 onValueChange = onQueryChange,
                 label = { FieldLabel("Search films, series and downloads") },
                 singleLine = true,
-                modifier = Modifier.weight(1f),
+                // Enter, or the keyboard's own search key, searches: the Search
+                // button need not be reached for.
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSearch() }, onDone = { onSearch() }, onGo = { onSearch() }),
+                modifier = Modifier.weight(1f).onPreviewKeyEvent { event ->
+                    val enter = event.key == Key.Enter || event.key == Key.NumPadEnter
+                    if (enter && event.type == KeyEventType.KeyUp && query.isNotBlank()) {
+                        onSearch()
+                        true
+                    } else {
+                        enter
+                    }
+                },
             )
             Button(onClick = onSearch) { Text("Search") }
             Button(onClick = onSettings) { Text("Settings") }
@@ -420,6 +438,7 @@ private fun SearchResults(
 @Composable
 private fun SettingsTab(
     addons: List<AddonRecord>,
+    settings: AppSettings?,
     onInstall: () -> Unit,
     onDiagnostics: () -> Unit,
     onPortableProfile: () -> Unit,
@@ -432,6 +451,28 @@ private fun SettingsTab(
             Button(onClick = onInstall, modifier = Modifier.focusRequester(first)) { Text("Install add-on") }
             Button(onClick = onPortableProfile) { Text("Portable profile") }
             Button(onClick = onDiagnostics) { Text("Diagnostics") }
+        }
+        settings?.let { own ->
+            Button(onClick = { own.choosePrepareAhead(!own.prepareAhead) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Prepare the first source before Play: ${if (own.prepareAhead) "On" else "Off"}")
+                    Text(
+                        "The RVAH Tor app begins the first source of a list while you read it, so it starts sooner; " +
+                            "it is stopped when you play another or leave the list.",
+                        fontSize = 14.sp,
+                    )
+                }
+            }
+            Button(onClick = { own.chooseStreamDetails(!own.streamDetails) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Show stream details while playing: ${if (own.streamDetails) "On" else "Off"}")
+                    Text(
+                        "Over a video the RVAH Tor app streams: how its start goes, what it holds, the rate coming in, " +
+                            "the cache, and every circuit.",
+                        fontSize = 14.sp,
+                    )
+                }
+            }
         }
         Text("Add-ons", fontSize = 15.sp, color = Secondary)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {

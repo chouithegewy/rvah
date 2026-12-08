@@ -10,8 +10,8 @@ use rvah_player::PlayerState;
 
 use crate::service::{CoreHandle, CoreRequest, PlayerCommand};
 use crate::state::{
-    focused_intent, intent, key_intent, player_can_stop, player_primary_action, reduce, ErrorView,
-    Load, NavKey, Screen, UiIntent, UiState,
+    focused_intent, intent, key_intent, player_can_stop, player_primary_action, reduce, requests,
+    ErrorView, Load, NavKey, Screen, UiIntent, UiState,
 };
 
 /// The eframe application shell.
@@ -55,10 +55,23 @@ impl RvahApp {
 
     fn dispatch(&mut self, intents: Vec<UiIntent>) {
         for i in intents {
-            if let Some(req) = intent(&mut self.state, i) {
+            for req in requests(&mut self.state, i) {
                 let _ = self.handle.requests.send(req);
             }
+            // The core is busy while it tries a release and reads no request
+            // until it is done: that the screen was left reaches it here.
+            self.handle
+                .leaves
+                .store(self.state.leave_count, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+}
+
+impl Drop for RvahApp {
+    /// The window is closing: the core stops what plays, and with it a
+    /// stream at the companion, before the program ends.
+    fn drop(&mut self) {
+        self.handle.shutdown();
     }
 }
 
@@ -195,6 +208,7 @@ impl eframe::App for RvahApp {
             Screen::Browse => browse_view(ui, &self.state, &mut intents),
             Screen::Search => search_view(ui, &mut self.state, &mut intents),
             Screen::Player => video_rect = Some(player_view(ui, &self.state, &mut intents)),
+            Screen::Sources => sources_view(ui, &self.state, &mut intents),
             Screen::Permissions => permissions_view(ui, &self.state, &mut intents),
             Screen::Settings => settings_view(ui, &self.state, &mut intents),
             Screen::Diagnostics => diagnostics_view(ui, &self.state, &mut intents),
@@ -558,6 +572,10 @@ fn player_view(ui: &mut egui::Ui, state: &UiState, intents: &mut Vec<UiIntent>) 
             intents.push(UiIntent::Player(PlayerCommand::Volume(volume)));
         }
     });
+    // What the companion stream is doing, when one plays.
+    for line in &state.stream_details {
+        ui.label(egui::RichText::new(line).monospace().small());
+    }
     if !state.player.subtitles.is_empty() {
         ui.horizontal(|ui| {
             ui.label("Subtitles:");
@@ -574,6 +592,61 @@ fn player_view(ui: &mut egui::Ui, state: &UiState, intents: &mut Vec<UiIntent>) 
         });
     }
     video_rect
+}
+
+/// A title's releases: one is chosen, and it or the next that will play
+/// is played.
+fn sources_view(ui: &mut egui::Ui, state: &UiState, intents: &mut Vec<UiIntent>) {
+    let focused = focused_intent(state);
+    let Some(view) = &state.sources else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        if ui.button("Back").clicked() {
+            intents.push(UiIntent::LeaveSources);
+        }
+        ui.heading(&view.title);
+    });
+    if let Some(line) = &view.preparing {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(line);
+        });
+    } else if view.searching {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(if view.rows.is_empty() {
+                "Searching…"
+            } else {
+                "Still searching…"
+            });
+        });
+    } else if view.rows.is_empty() && view.note.is_none() {
+        ui.label("No sources were found.");
+    }
+    if let Some(note) = &view.note {
+        ui.colored_label(egui::Color32::LIGHT_RED, note);
+    }
+    ui.separator();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for row in &view.rows {
+            let play = UiIntent::PlayRelease {
+                info_hash: row.info_hash.clone(),
+            };
+            ui.horizontal(|ui| {
+                if nav_button(ui, "Play", &focused, &play) {
+                    intents.push(play.clone());
+                }
+                ui.vertical(|ui| {
+                    ui.label(&row.name);
+                    ui.weak(&row.line);
+                    if let Some(note) = &row.note {
+                        ui.colored_label(egui::Color32::LIGHT_RED, note);
+                    }
+                });
+            });
+        }
+    });
 }
 
 fn ui_is_waiting(state: &UiState) -> bool {

@@ -34,6 +34,15 @@ adb push real-debrid.rvah real-debrid.rvah.sig \
   /sdcard/Android/data/com.rvah.tv.debug/files/addons/
 ```
 
+Some devices keep the shell out of that folder (a Fire TV stick does). A
+debug build also looks in its own files folder, which `run-as` can fill:
+
+```sh
+adb push real-debrid.rvah real-debrid.rvah.sig /data/local/tmp/
+adb shell run-as com.rvah.tv.debug sh -c \
+  'mkdir -p files/packages && cp /data/local/tmp/real-debrid.rvah* files/packages/'
+```
+
 Install add-on → pick the package → review the consent screen (signer
 fingerprint, capabilities, network hosts, storage, secrets) → Approve. The
 core re-verifies the signature on approval and refuses the install if the
@@ -106,6 +115,110 @@ The video surface is fitted to Media3's decoded display ratio, including
 non-square pixels. Media3 text cues are drawn in a separate Compose overlay;
 choosing an online subtitle explicitly enables text, marks that external track
 as preferred, and resumes the same playback position.
+
+## Streams from the companion app
+
+An add-on that declared `companion = true` can answer a release with a
+stream that RVAH Tor (`rvah-tor/android`) fetches through Tor. RVAH reaches
+that app through its content provider, which is guarded by a signature
+permission: **both apps must be signed with the same key**, as two debug
+builds from one machine are. RVAH checks that too: it talks only to the
+package `com.rvah.tor` signed like itself, so that no other app can stand
+in for the companion. Without it, or with one signed otherwise, the tries
+end with "The RVAH Tor app is not installed"; no other release is tried,
+and none is marked.
+
+RVAH is the companion's only host, and keeps its streams accounted for:
+
+- Before an add-on with the permission is asked for something to play,
+  every stream the companion still runs is stopped, except the one the
+  player holds. That heals what an app that was killed, or a start that
+  was abandoned, left behind.
+- What was prepared for a player that is left in that moment is stopped,
+  and so is a stream begun before Play that the try does not end up
+  playing.
+- When the companion will not take a stream for its own reasons (missing,
+  no Tor, low storage, busy), or Tor is still connecting after a minute,
+  the tries end with that reason.
+- RVAH holds the companion's provider by unstable references only, for
+  control calls and for the stream itself (`CompanionDataSource`).
+  Android kills every process that holds a stable reference to a
+  provider whose process dies, and Media3's own source for `content://`
+  addresses holds one while a file is open: on a Fire TV stick, stopping
+  the companion during a film killed RVAH with it. With the source of
+  its own, RVAH plays out its buffer and carries on as below.
+
+- Choosing a release waits until the companion knows the stream's file,
+  reading its status four times a second. The player then opens the
+  stream and shows the companion's progress ("Finding peers · 14 found",
+  "Buffering 3 s of 5 s") until the first picture. The start is watched
+  to that picture (`superviseStart`, `startVerdict`): a stream that dies
+  or is gone, a player that gives up, or a minute without a picture
+  fails the release, which is marked, and the next one is tried. The
+  minute is each release's own, from when its try began.
+- The companion stops a stream nobody has read for ten minutes, which a
+  long pause is, and it can crash. RVAH looks at the stream when the
+  player gives up and when it plays again after a pause. When it is
+  gone, RVAH says "The stream was stopped; starting it again…", has the
+  release that was playing prepared again and goes on from where the
+  film was; not twice within a minute. After a long pause that wait
+  comes when Play is pressed.
+- The stream is stopped at the companion when the player is left or plays
+  something else.
+- While RVAH is in front and such an add-on is enabled, it asks the
+  companion every five minutes to keep Tor running, since starting Tor
+  takes longer than a start should. The companion holds for ten minutes
+  from each call and then idles for five more before it stops Tor.
+- Settings shows "Prepare the first source before Play" while such an
+  add-on is enabled; it is off until switched on. With it on, the first
+  release of a sources list is begun at the companion as soon as the list
+  shows it, and stopped when another is played or the list is left
+  (`SourcesState.prepareAhead` in `Sources.kt`).
+
+The waiting, the progress lines, the stop rules, the verdict on a start
+and the setting's rules are JVM-tested (`CompanionTest`,
+`CompanionOwnershipTest`, `StartSupervisionTest`, `ReleaseChoiceTest`,
+`StartLoopTest`, `PrepareAheadTest`, `CompanionDataSourceTest`). The
+whole was run on a Fire TV stick with an add-on that answers with
+companion streams: starts, seeks, leaving the player, a release with no
+file list giving way to the next, a failed start, a pause of eleven
+minutes, and the companion stopped during a film. What that run did not
+cover (a real catalogue and sources list, "Prepare the first source
+before Play", a release build) is listed in
+`rvah-tor/docs/measurements/2026-11-rvah-end-to-end.md` under "Not
+measured here".
+
+### Playing a release from the command line (debug builds)
+
+A debug build plays a release when its activity is started, or reached,
+with the release's info hash, through the first enabled `debrid` add-on
+and with no list behind it:
+
+```sh
+adb shell am start -n com.rvah.tv.debug/com.rvah.tv.MainActivity --activity-single-top \
+  --es rvah.play_hash <40 hex digits> --es rvah.play_name <name> --es rvah.play_runtime_s <seconds>
+```
+
+`rvah.play_season` and `rvah.play_episode` pick an episode from a pack;
+`--ez rvah.silent true` plays without sound. `--es rvah.play_title <name>`
+keeps the request's progress under that name: a later request with the
+same name goes on where the earlier one stopped, after asking as the app
+asks about any title started before (without it, each request is a title
+of its own and starts at the beginning). Several hashes with commas
+between them are a list: the first is played, and the others are behind
+it as the releases of a sources list are, so that a release that cannot
+play gives way to the next. Every playback in a debug
+build logs its start under the tag `rvah`, with the milliseconds since
+Play: `play: requested`, `play: waiting "…"`, `play: prepared after …`,
+`play: stream "…"`, `play: first picture after …`, `play: start failed
+"…"`, `play: stream gone; preparing it again at …`, `play: failed "…"`.
+They are info lines: some devices keep no debug lines.
+
+Each such request is a title of its own, so none resumes where another
+stopped. A release build reads none of these extras. In a debug build
+any app on the device can send them, the activity being the launcher's:
+a debug build is for a device under test, not for daily use with a
+debrid account.
 
 ## Emulator
 

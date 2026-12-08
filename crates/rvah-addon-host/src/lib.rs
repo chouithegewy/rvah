@@ -17,7 +17,7 @@ pub mod wasm_runtime;
 mod wasmi_runtime;
 
 #[cfg(feature = "native")]
-pub use host_api::BridgedHostApi;
+pub use host_api::{BridgedHostApi, Companion, CompanionError, ADDON_COMPANION_METHODS};
 #[cfg(feature = "native")]
 pub use install::{AddonManager, InstallDecision, InstallError, InstalledAddon};
 pub use manifest::{

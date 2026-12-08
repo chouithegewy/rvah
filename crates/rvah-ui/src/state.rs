@@ -5,7 +5,9 @@ use rvah_core::ErrorClass;
 use rvah_data::{AddonRecord, DiagnosticEvent, FavoriteRecord, WatchState};
 use rvah_player::PlayerState;
 
-use crate::service::{CoreEvent, CoreRequest, PlaybackSnapshot, PlayerCommand, SettingEntry};
+use crate::service::{
+    CoreEvent, CoreRequest, PlaybackSnapshot, PlayerCommand, ReleaseRow, SettingEntry,
+};
 
 /// Async data slot with explicit loading/empty/error states (FR-043).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -36,6 +38,20 @@ pub enum Screen {
     Diagnostics,
     Auth,
     Install,
+    /// A title's releases, to choose one to play.
+    Sources,
+}
+
+/// A title's releases, as far as they are found.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SourcesView {
+    pub title: String,
+    pub rows: Vec<ReleaseRow>,
+    pub searching: bool,
+    /// Why the search or the last choice ended, when it was not for one release.
+    pub note: Option<String>,
+    /// What the start of the release chosen is waiting for.
+    pub preparing: Option<String>,
 }
 
 /// A signature-verified permission grant awaiting the user's decision
@@ -98,6 +114,14 @@ pub struct UiState {
     pub search_addon: Option<String>,
     pub search: Load<Vec<(String, Result<Page, String>)>>,
     pub player: PlayerView,
+    pub sources: Option<SourcesView>,
+    /// The screen a title was chosen on: where leaving its sources goes.
+    pub sources_back: Screen,
+    /// What the companion stream that plays is doing, line by line.
+    pub stream_details: Vec<String>,
+    /// How often the Sources screen has been left: a choice carries it, so
+    /// that one made before a leave is not taken up after it.
+    pub leave_count: u64,
     pub permissions_addon: Option<String>,
     pub permissions: Load<Option<String>>,
     pub settings_addon: Option<String>,
@@ -120,6 +144,10 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             screen: Screen::Home,
+            sources: None,
+            sources_back: Screen::Home,
+            stream_details: Vec::new(),
+            leave_count: 0,
             home: Load::Idle,
             browse: Load::Idle,
             browse_loc: None,
@@ -170,6 +198,12 @@ pub enum UiIntent {
         addon_id: String,
         item_id: String,
     },
+    /// Play this release of the title whose sources are shown.
+    PlayRelease {
+        info_hash: String,
+    },
+    /// Leave the Sources screen for where the title was chosen.
+    LeaveSources,
     Player(PlayerCommand),
     OpenPermissions {
         addon_id: String,
@@ -229,6 +263,32 @@ pub enum UiIntent {
 
 /// Apply a user action; returns the request to send to the core, if any.
 pub fn intent(state: &mut UiState, intent: UiIntent) -> Option<CoreRequest> {
+    let before = state.screen;
+    let request = intent_inner(state, intent);
+    // The Sources screen was left, by whatever way, for somewhere that is
+    // not the player: a choice that is being waited for has nobody now, and
+    // the list is not the next title's.
+    if before == Screen::Sources && !matches!(state.screen, Screen::Sources | Screen::Player) {
+        state.leave_count += 1;
+        state.sources = None;
+    }
+    request
+}
+
+/// What the core is asked for an intent: its request, and before it that
+/// the Sources screen was left when it was by another way than Back.
+pub fn requests(state: &mut UiState, wanted: UiIntent) -> Vec<CoreRequest> {
+    let leaves = state.leave_count;
+    let request = intent(state, wanted);
+    let mut out = Vec::new();
+    if state.leave_count != leaves && request != Some(CoreRequest::LeaveSources) {
+        out.push(CoreRequest::LeaveSources);
+    }
+    out.extend(request);
+    out
+}
+
+fn intent_inner(state: &mut UiState, intent: UiIntent) -> Option<CoreRequest> {
     match intent {
         UiIntent::OpenHome => {
             state.screen = Screen::Home;
@@ -278,11 +338,41 @@ pub fn intent(state: &mut UiState, intent: UiIntent) -> Option<CoreRequest> {
             })
         }
         UiIntent::PlayItem { addon_id, item_id } => {
+            if !matches!(state.screen, Screen::Player | Screen::Sources) {
+                state.sources_back = state.screen;
+            }
             state.screen = Screen::Player;
             state.player.resolving = true;
             state.player.state = None;
             state.player.now_playing = Some(format!("{addon_id}:{item_id}"));
-            Some(CoreRequest::Play { addon_id, item_id })
+            state.stream_details.clear();
+            state.sources = None;
+            // The core plays it, or lists its sources when add-ons for that are enabled.
+            Some(CoreRequest::OpenTitle {
+                addon_id,
+                item_id,
+                title: String::new(),
+            })
+        }
+        UiIntent::PlayRelease { info_hash } => {
+            let view = state.sources.as_mut()?;
+            // One choice at a time: a second press while the first is
+            // waited for would be taken up after it.
+            if view.preparing.is_some() {
+                return None;
+            }
+            view.note = None;
+            view.preparing = Some("Preparing…".into());
+            Some(CoreRequest::PlayRelease {
+                info_hash,
+                leave: state.leave_count,
+            })
+        }
+        UiIntent::LeaveSources => {
+            state.sources = None;
+            state.screen = state.sources_back;
+            state.focus = None;
+            Some(CoreRequest::LeaveSources)
         }
         UiIntent::Player(cmd) => {
             match &cmd {
@@ -640,6 +730,16 @@ pub fn focus_grid(state: &UiState) -> Vec<Vec<FocusEntry>> {
                 }
             }
         }
+        Screen::Sources => {
+            for release in state.sources.iter().flat_map(|view| &view.rows) {
+                out.push(vec![entry(
+                    &release.name,
+                    UiIntent::PlayRelease {
+                        info_hash: release.info_hash.clone(),
+                    },
+                )]);
+            }
+        }
         Screen::Player => {
             let mut row = Vec::new();
             if let Some((label, command)) = player_primary_action(state.player.state) {
@@ -691,6 +791,7 @@ pub fn key_intent(state: &UiState, key: NavKey) -> Option<UiIntent> {
         NavKey::Back => match state.screen {
             Screen::Home => None,
             Screen::Install => Some(UiIntent::CancelInstall),
+            Screen::Sources => Some(UiIntent::LeaveSources),
             Screen::Browse => Some(UiIntent::NavBack),
             _ => Some(UiIntent::OpenHome),
         },
@@ -764,7 +865,47 @@ pub fn reduce(state: &mut UiState, event: CoreEvent) {
             state.search = Load::Loaded(results);
             state.focus = None;
         }
+        CoreEvent::Sources {
+            title,
+            rows,
+            searching,
+            note,
+        } => {
+            // A title that was chosen and is still being resolved turns out
+            // to have sources to choose from; lists for a screen that was
+            // left meanwhile are dropped.
+            let chosen = state.screen == Screen::Player && state.player.resolving;
+            if chosen {
+                state.screen = Screen::Sources;
+                state.player.resolving = false;
+                state.focus = None;
+            }
+            if state.screen == Screen::Sources {
+                let preparing = state
+                    .sources
+                    .as_ref()
+                    .and_then(|view| view.preparing.clone())
+                    .filter(|_| note.is_none());
+                state.sources = Some(SourcesView {
+                    title,
+                    rows,
+                    searching,
+                    note,
+                    preparing,
+                });
+            }
+        }
+        CoreEvent::Preparing { line } => {
+            if let Some(view) = &mut state.sources {
+                view.preparing = Some(line);
+            }
+        }
+        CoreEvent::StreamDetails { lines } => state.stream_details = lines,
         CoreEvent::PlaybackStarted { url, subtitles, .. } => {
+            if let Some(view) = &mut state.sources {
+                view.preparing = None;
+            }
+            state.stream_details.clear();
             state.screen = Screen::Player;
             state.player.resolving = false;
             state.player.now_playing = Some(url);
@@ -844,6 +985,9 @@ pub fn reduce(state: &mut UiState, event: CoreEvent) {
         } => {
             if context == "play" {
                 state.player.resolving = false;
+                if let Some(view) = &mut state.sources {
+                    view.preparing = None;
+                }
             }
             let error = ErrorView {
                 context: context.clone(),
@@ -943,7 +1087,7 @@ mod tests {
         // Activating the focused media item plays it.
         let req = intent(&mut state, UiIntent::Activate);
         assert!(
-            matches!(req, Some(CoreRequest::Play { ref item_id, .. }) if item_id == "m1"),
+            matches!(req, Some(CoreRequest::OpenTitle { ref item_id, .. }) if item_id == "m1"),
             "{req:?}"
         );
 
@@ -1449,6 +1593,231 @@ mod tests {
             Some(CoreRequest::Player(PlayerCommand::Subtitle(Some(1))))
         );
         assert_eq!(state.player.subtitle_selected, Some(1));
+    }
+
+    fn rows(names: &[&str]) -> Vec<crate::service::ReleaseRow> {
+        names
+            .iter()
+            .map(|name| crate::service::ReleaseRow {
+                info_hash: format!("hash-{name}"),
+                name: name.to_string(),
+                line: "1080p".into(),
+                note: None,
+            })
+            .collect()
+    }
+    fn sources_event(names: &[&str], searching: bool, note: Option<&str>) -> CoreEvent {
+        CoreEvent::Sources {
+            title: "A Film".into(),
+            rows: rows(names),
+            searching,
+            note: note.map(str::to_owned),
+        }
+    }
+    fn choose_title(state: &mut UiState) -> Option<CoreRequest> {
+        intent(
+            state,
+            UiIntent::PlayItem {
+                addon_id: "titles".into(),
+                item_id: "m1".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_title_with_sources_opens_their_list_and_leaving_goes_back_to_where_it_was_chosen() {
+        let mut state = UiState {
+            screen: Screen::Search,
+            ..UiState::default()
+        };
+        let req = choose_title(&mut state);
+        assert!(matches!(req, Some(CoreRequest::OpenTitle { ref item_id, .. }) if item_id == "m1"));
+        assert_eq!(state.screen, Screen::Player);
+        reduce(&mut state, sources_event(&["a", "b"], true, None));
+        assert_eq!(state.screen, Screen::Sources);
+        assert!(!state.player.resolving);
+        // Every release can be reached with the remote, and chosen.
+        let grid = focus_grid(&state);
+        assert_eq!(grid.len(), 2);
+        assert_eq!(
+            grid[1][0].intent,
+            UiIntent::PlayRelease {
+                info_hash: "hash-b".into()
+            }
+        );
+        // The list grows while the search goes on.
+        reduce(&mut state, sources_event(&["a", "b", "c"], false, None));
+        assert_eq!(state.sources.as_ref().unwrap().rows.len(), 3);
+        assert_eq!(
+            key_intent(&state, NavKey::Back),
+            Some(UiIntent::LeaveSources)
+        );
+        let req = intent(&mut state, UiIntent::LeaveSources);
+        assert_eq!(req, Some(CoreRequest::LeaveSources));
+        assert_eq!(state.screen, Screen::Search);
+        assert!(state.sources.is_none());
+    }
+
+    #[test]
+    fn leaving_the_sources_by_any_way_is_counted_and_a_later_choice_says_so() {
+        let mut state = UiState::default();
+        choose_title(&mut state);
+        reduce(&mut state, sources_event(&["a"], false, None));
+        assert_eq!(state.leave_count, 0);
+        // Not by Back: by the way home.
+        intent(&mut state, UiIntent::OpenHome);
+        assert_eq!(state.leave_count, 1);
+        assert!(state.sources.is_none(), "the list is not the next title's");
+        choose_title(&mut state);
+        reduce(&mut state, sources_event(&["a"], false, None));
+        let req = intent(
+            &mut state,
+            UiIntent::PlayRelease {
+                info_hash: "hash-a".into(),
+            },
+        );
+        assert_eq!(
+            req,
+            Some(CoreRequest::PlayRelease {
+                info_hash: "hash-a".into(),
+                leave: 1
+            })
+        );
+        // Going on to the player is not leaving.
+        reduce(
+            &mut state,
+            CoreEvent::PlaybackStarted {
+                session_id: 1,
+                addon_id: "titles".into(),
+                item_id: "m1".into(),
+                url: "http://127.0.0.1:9/t/stream/0123456789abcdef".into(),
+                subtitles: vec![],
+            },
+        );
+        assert_eq!(state.leave_count, 1);
+    }
+
+    #[test]
+    fn the_core_hears_of_every_leave_before_what_was_asked_next() {
+        let mut state = UiState::default();
+        choose_title(&mut state);
+        reduce(&mut state, sources_event(&["a"], true, None));
+        // By the way home: the core would go on listing for nobody.
+        let sent = requests(&mut state, UiIntent::OpenHome);
+        assert_eq!(sent.first(), Some(&CoreRequest::LeaveSources));
+        assert_eq!(sent.len(), 2);
+        // By Back: said once.
+        choose_title(&mut state);
+        reduce(&mut state, sources_event(&["a"], true, None));
+        assert_eq!(
+            requests(&mut state, UiIntent::LeaveSources),
+            [CoreRequest::LeaveSources]
+        );
+        // Anything else is passed on as it is.
+        let sent = requests(&mut state, UiIntent::OpenHome);
+        assert!(!sent.contains(&CoreRequest::LeaveSources));
+    }
+
+    #[test]
+    fn a_list_for_a_screen_that_was_left_is_dropped() {
+        let mut state = UiState::default();
+        reduce(&mut state, sources_event(&["a"], false, None));
+        assert_eq!(state.screen, Screen::Home);
+        assert!(state.sources.is_none());
+        // Nor does a late list pull the player away from what plays.
+        choose_title(&mut state);
+        reduce(
+            &mut state,
+            CoreEvent::PlaybackStarted {
+                session_id: 1,
+                addon_id: "a".into(),
+                item_id: "m1".into(),
+                url: "https://cdn.example.com/m1.mp4".into(),
+                subtitles: vec![],
+            },
+        );
+        reduce(&mut state, sources_event(&["a"], false, None));
+        assert_eq!(state.screen, Screen::Player);
+    }
+
+    #[test]
+    fn a_chosen_release_says_what_it_waits_for_until_it_plays_or_fails() {
+        let mut state = UiState::default();
+        choose_title(&mut state);
+        reduce(&mut state, sources_event(&["a", "b"], false, None));
+        let req = intent(
+            &mut state,
+            UiIntent::PlayRelease {
+                info_hash: "hash-a".into(),
+            },
+        );
+        assert_eq!(
+            req,
+            Some(CoreRequest::PlayRelease {
+                info_hash: "hash-a".into(),
+                leave: 0
+            })
+        );
+        // A second press while the first is waited for asks for nothing.
+        let again = intent(
+            &mut state,
+            UiIntent::PlayRelease {
+                info_hash: "hash-b".into(),
+            },
+        );
+        assert_eq!(again, None);
+        assert_eq!(
+            state.sources.as_ref().unwrap().preparing.as_deref(),
+            Some("Preparing…")
+        );
+        reduce(
+            &mut state,
+            CoreEvent::Preparing {
+                line: "Finding peers · 2 found".into(),
+            },
+        );
+        // A release marked as failed while the next one is tried keeps the line.
+        reduce(&mut state, sources_event(&["a", "b"], false, None));
+        assert_eq!(
+            state.sources.as_ref().unwrap().preparing.as_deref(),
+            Some("Finding peers · 2 found")
+        );
+        // None played: the reason replaces it.
+        reduce(
+            &mut state,
+            sources_event(&["a", "b"], false, Some("No peers for this release")),
+        );
+        let view = state.sources.as_ref().unwrap();
+        assert_eq!(
+            (view.preparing.as_deref(), view.note.as_deref()),
+            (None, Some("No peers for this release"))
+        );
+        // One plays: the player takes over, with the stream's details as they come.
+        intent(
+            &mut state,
+            UiIntent::PlayRelease {
+                info_hash: "hash-b".into(),
+            },
+        );
+        reduce(
+            &mut state,
+            CoreEvent::PlaybackStarted {
+                session_id: 2,
+                addon_id: "titles".into(),
+                item_id: "m1".into(),
+                url: "http://127.0.0.1:9/t/stream/0123456789abcdef".into(),
+                subtitles: vec![],
+            },
+        );
+        assert_eq!(state.screen, Screen::Player);
+        assert_eq!(state.sources.as_ref().unwrap().preparing, None);
+        reduce(
+            &mut state,
+            CoreEvent::StreamDetails {
+                lines: vec!["Start    file known after 2 s".into()],
+            },
+        );
+        assert_eq!(state.stream_details, ["Start    file known after 2 s"]);
     }
 
     #[test]

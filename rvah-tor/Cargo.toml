@@ -1,0 +1,36 @@
+# rvah-tor is its own Cargo workspace. It is deliberately not a member of the
+# repository root workspace, which stays on its own toolchain floor.
+[workspace]
+resolver = "3"
+members = [
+    "core",
+    "cli",
+    "desktop",
+    "ffi",
+    "vendor/librqbit",
+    "vendor/librqbit-tracker-comms",
+    "vendor/tor-proto",
+    "vendor/tor-rtcompat",
+    "vendor/aes",
+    "vendor/polyval",
+]
+# A bare `cargo test` runs the project's own crates only; the vendored crates
+# are members so that their tests can be run with `-p`. Their test-only and
+# optional dependencies are in the lock file for that reason; nothing here
+# builds them otherwise.
+default-members = ["core", "cli", "desktop", "ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+
+# The torrent engine is vendored and patched; see vendor/UPSTREAM.md.
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
+tor-proto = { path = "vendor/tor-proto" }
+tor-rtcompat = { path = "vendor/tor-rtcompat" }
+aes = { path = "vendor/aes" }
+polyval = { path = "vendor/polyval" }

@@ -21,6 +21,10 @@ pub enum SourceRejection {
     InvalidNeverBlock(String),
     #[error("add-on {0} did not declare permission to open web pages")]
     WebNotDeclared(String),
+    #[error("add-on {0} did not declare the companion permission")]
+    CompanionNotDeclared(String),
+    #[error("a companion source must be a companion stream reference")]
+    BadCompanionReference,
 }
 
 /// What the host can play beyond plain http(s) and HLS.
@@ -30,6 +34,8 @@ pub struct SourcePolicy {
     pub dash: bool,
     /// The host opens web sources in its web player (Android TV).
     pub web: bool,
+    /// The host plays streams its companion app prepared (Android TV).
+    pub companion: bool,
 }
 
 /// The most hosts a web source may ask its player never to block.
@@ -93,6 +99,7 @@ pub fn validate_source_opts(
         SourcePolicy {
             dash: allow_dash,
             web: false,
+            companion: false,
         },
     )
 }
@@ -103,6 +110,10 @@ pub fn validate_source_opts(
 /// web pages only on a host with a web player, over https and with no
 /// header but `Cookie`; file/local paths never (TC-PLY-003/004/005). Header
 /// policy: only `User-Agent` and `Referer` may accompany a video (FR-063).
+///
+/// A companion stream is the one source that is no URL: it must be the
+/// reference the companion's stream id is read from, with nothing riding
+/// along, and only a host with a companion plays it.
 pub fn validate_source_with(
     source: &PlayableSource,
     now_unix: u64,
@@ -113,8 +124,11 @@ pub fn validate_source_with(
             format!("{drm:?}").to_ascii_lowercase(),
         ));
     }
-    // Distrust the declared protocol: the URL itself must be http(s).
-    check_network_url(&source.url)?;
+    // Distrust the declared protocol: the URL itself must be http(s), or,
+    // for a companion stream, the reference and nothing else.
+    if source.protocol != Protocol::Companion {
+        check_network_url(&source.url)?;
+    }
     match source.protocol {
         Protocol::Http | Protocol::Https | Protocol::Hls => {}
         Protocol::Dash if policy.dash => {}
@@ -142,6 +156,17 @@ pub fn validate_source_with(
             return Err(SourceRejection::UnsupportedProtocol(
                 "veilid requires the browser host transport".into(),
             ));
+        }
+        Protocol::Companion if policy.companion => {
+            if Protocol::companion_stream_id(&source.url).is_none() {
+                return Err(SourceRejection::BadCompanionReference);
+            }
+            if let Some(header) = source.headers.keys().next() {
+                return Err(SourceRejection::ForbiddenHeader(header.clone()));
+            }
+        }
+        Protocol::Companion => {
+            return Err(SourceRejection::UnsupportedProtocol("companion".into()));
         }
     }
     if !source.never_block.is_empty() && source.protocol != Protocol::Web {
@@ -211,6 +236,7 @@ mod tests {
     const WEB: SourcePolicy = SourcePolicy {
         dash: false,
         web: true,
+        companion: false,
     };
 
     #[test]
@@ -349,5 +375,91 @@ mod tests {
             validate_source(&s, 0),
             Err(SourceRejection::ForbiddenHeader("Cookie".into()))
         );
+    }
+
+    const REFERENCE: &str = "rvah+companion://stream/0123456789abcdef";
+
+    fn companion(url: &str) -> PlayableSource {
+        source(Protocol::Companion, url)
+    }
+
+    const WITH_COMPANION: SourcePolicy = SourcePolicy {
+        dash: true,
+        web: true,
+        companion: true,
+    };
+
+    #[test]
+    fn a_companion_stream_needs_a_host_with_a_companion() {
+        assert_eq!(
+            validate_source_with(&companion(REFERENCE), 0, WITH_COMPANION),
+            Ok(())
+        );
+        let without = SourcePolicy {
+            companion: false,
+            ..WITH_COMPANION
+        };
+        assert_eq!(
+            validate_source_with(&companion(REFERENCE), 0, without),
+            Err(SourceRejection::UnsupportedProtocol("companion".into()))
+        );
+    }
+
+    #[test]
+    fn a_companion_source_is_the_reference_and_nothing_else() {
+        // No address reaches a player from an add-on: not the companion's
+        // own, not a web one, and no id but the sixteen hex digits.
+        for bad in [
+            "content://com.rvah.tor.stream/stream/0123456789abcdef",
+            "https://example.com/video.mp4",
+            "rvah+companion://stream/0123456789ABCDEF",
+            "rvah+companion://stream/0123456789abcdef?offset=5",
+            "rvah+companion://stream/",
+            "file:///sdcard/video.mp4",
+        ] {
+            assert_eq!(
+                validate_source_with(&companion(bad), 0, WITH_COMPANION),
+                Err(SourceRejection::BadCompanionReference),
+                "{bad}"
+            );
+        }
+        // Nothing rides along with it.
+        let mut with_header = companion(REFERENCE);
+        with_header
+            .headers
+            .insert("User-Agent".into(), "anything".into());
+        assert_eq!(
+            validate_source_with(&with_header, 0, WITH_COMPANION),
+            Err(SourceRejection::ForbiddenHeader("User-Agent".into()))
+        );
+        let mut with_exception = companion(REFERENCE);
+        with_exception.never_block = vec!["cdn.example.net".into()];
+        assert!(matches!(
+            validate_source_with(&with_exception, 0, WITH_COMPANION),
+            Err(SourceRejection::InvalidNeverBlock(_))
+        ));
+        let mut expired = companion(REFERENCE);
+        expired.expires_at = Some(5);
+        assert_eq!(
+            validate_source_with(&expired, 10, WITH_COMPANION),
+            Err(SourceRejection::Expired)
+        );
+    }
+
+    #[test]
+    fn a_companion_reference_under_another_protocol_is_refused() {
+        for protocol in [
+            Protocol::Http,
+            Protocol::Https,
+            Protocol::Hls,
+            Protocol::Dash,
+            Protocol::Web,
+            Protocol::File,
+        ] {
+            assert!(
+                validate_source_with(&source(protocol, REFERENCE), 0, WITH_COMPANION).is_err(),
+                "{protocol:?}"
+            );
+        }
     }
 }

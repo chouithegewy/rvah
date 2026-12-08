@@ -71,6 +71,16 @@ pub trait HostApi: Send + Sync {
     /// first, for the host to show while it searches on. A later report, and
     /// the call's answer, replace them. Hosts that cannot show them ignore it.
     fn releases_found(&self, _releases: Vec<crate::Release>) {}
+    /// Ask the companion app to do `method` with `arg`, and return its
+    /// answer, which is JSON text. For add-ons with the `companion`
+    /// permission, and only for the methods the host lets an add-on use. A
+    /// host without a companion fails the call.
+    fn companion_call(&self, _method: &str, _arg: &str) -> Result<String, AddonError> {
+        Err(AddonError::new(
+            AddonErrorCode::NotFound,
+            "no companion app on this host",
+        ))
+    }
 }
 
 fn unimplemented_capability(name: &str) -> AddonError {
@@ -165,6 +175,21 @@ pub trait AddonProvider {
         Err(unimplemented_capability("debrid"))
     }
 
+    /// As [`resolve_release`](Self::resolve_release), with the title's
+    /// running time in seconds when the host knows it: what a release's
+    /// size means depends on it. Override this to use it; the default
+    /// leaves it out.
+    fn resolve_release_timed(
+        &self,
+        ctx: &dyn HostApi,
+        release: &Release,
+        season: Option<u32>,
+        episode: Option<u32>,
+        _runtime_secs: Option<u32>,
+    ) -> Result<ResolveResult, AddonError> {
+        self.resolve_release(ctx, release, season, episode)
+    }
+
     /// Start a device-code sign-in (UC-04, capability `auth`).
     fn auth_begin(&self, _ctx: &dyn HostApi) -> Result<DeviceAuth, AddonError> {
         Err(unimplemented_capability("auth"))
@@ -220,5 +245,12 @@ mod tests {
         assert!(err.message.contains("catalog"));
         let err = p.resolve(&NullHost, "x", None).unwrap_err();
         assert!(err.message.contains("resolve"));
+    }
+
+    #[test]
+    fn the_default_host_has_no_companion() {
+        let err = NullHost.companion_call("prepare", "{}").unwrap_err();
+        assert_eq!(err.code, AddonErrorCode::NotFound);
+        assert!(err.message.contains("no companion"), "{}", err.message);
     }
 }

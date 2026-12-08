@@ -1,5 +1,8 @@
 package com.rvah.tv
 
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.layout.height
 import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -71,6 +74,12 @@ internal class BoardState {
 
 private val PosterBlank = Color(0xFF1E2633)
 
+/**
+ * The pixel sizes of the pictures seen so far, by address: a card takes its
+ * picture's shape, and takes it at once the next time it is shown.
+ */
+private val pictureSizes = mutableStateMapOf<String, Pair<Int, Int>>()
+
 private sealed interface BoardItem {
     val spec: ColumnSpec
     val key: String
@@ -85,6 +94,11 @@ private sealed interface BoardItem {
 
     data class More(override val spec: ColumnSpec, val listing: Listing<CatalogEntry>) : BoardItem {
         override val key = spec.key + "\u0000more"
+    }
+
+    /** The line that says where a column begins: a season of a series, say. */
+    data class Heading(override val spec: ColumnSpec, val text: String) : BoardItem {
+        override val key = spec.key + "\u0000heading"
     }
 }
 
@@ -127,9 +141,13 @@ internal fun Board(
         }
     }
 
+    // Where one column ends and the next begins is said in so many words:
+    // a series' seasons came as one run of cards.
+    val headings = boardHeadings(columns.map { it.title to it.tag })
     val boardItems = buildList {
-        columns.forEach { spec ->
+        columns.forEachIndexed { at, spec ->
             state.listings[spec.key]?.let { listing ->
+                headings.getOrNull(at)?.takeIf { listing.entries.isNotEmpty() }?.let { add(BoardItem.Heading(spec, it)) }
                 listing.entries.forEachIndexed { index, entry -> add(BoardItem.Entry(spec, entry, index)) }
                 if (listing.hasMore) add(BoardItem.More(spec, listing))
             }
@@ -230,8 +248,22 @@ internal fun Board(
                     contentPadding = PaddingValues(8.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(boardItems, key = { it.key }) { item ->
+                    items(
+                        boardItems,
+                        key = { it.key },
+                        span = { if (it is BoardItem.Heading) GridItemSpan(maxLineSpan) else GridItemSpan(1) },
+                    ) { item ->
                         when (item) {
+                            is BoardItem.Heading -> Column(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp)) {
+                                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x33FFFFFF)))
+                                Text(
+                                    item.text,
+                                    color = Primary,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(top = 8.dp),
+                                )
+                            }
                             is BoardItem.Entry -> {
                                 val details = (item.entry as? CatalogEntry.Media)?.let { state.details[detailKey(item.spec, it)] }
                                 PosterCard(
@@ -310,22 +342,37 @@ private fun PosterCard(
         scale = CardDefaults.scale(focusedScale = 1.06f),
     ) {
         Column {
-            Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).background(PosterBlank)) {
-                poster?.let {
-                    AsyncImage(model = it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            val shape = cardShape((entry as? CatalogEntry.Media)?.kind, poster?.let { pictureSizes[it] })
+            Box(Modifier.fillMaxWidth().aspectRatio(shape).background(PosterBlank)) {
+                poster?.let { url ->
+                    AsyncImage(
+                        model = url,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        onSuccess = { loaded ->
+                            if (pictureSizes.size > 4000) pictureSizes.clear()
+                            pictureSizes[url] = loaded.result.image.width to loaded.result.image.height
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
             }
             Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val rotten = details?.ratings?.firstOrNull { it.source == "rotten_tomatoes" }
-                if (rotten != null) {
+                // Both scores of Rotten Tomatoes: the critics' and the audience's.
+                val scores = cardRatings(details?.ratings.orEmpty().map { it.source to it.value })
+                if (scores.isNotEmpty()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Image(
-                            painter = painterResource(R.drawable.ic_rating_tomato),
-                            contentDescription = ratingLabel(rotten.source),
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(rotten.value, fontSize = 12.sp)
+                        scores.forEach { (source, value) ->
+                            ratingIcon(source)?.let {
+                                Image(
+                                    painter = painterResource(it),
+                                    contentDescription = ratingLabel(source),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Text(value, fontSize = 12.sp, modifier = Modifier.padding(end = 4.dp))
+                        }
                     }
                 } else if (line.isNotEmpty()) {
                     Text(line, fontSize = 12.sp, maxLines = 1, color = LocalContentColor.current.copy(alpha = 0.75f))

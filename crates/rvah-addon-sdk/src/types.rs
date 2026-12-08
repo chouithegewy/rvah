@@ -106,6 +106,11 @@ pub enum Protocol {
     /// An https web page the host opens in its locked-down web player.
     /// Never inferred from a URL: an add-on says so explicitly.
     Web,
+    /// A stream the companion app prepared. The url is the reference
+    /// [`Protocol::companion_reference`] builds, and names no address. Only
+    /// an add-on with the `companion` permission may return it, and it is
+    /// never inferred from a URL.
+    Companion,
 }
 
 /// Subtitle container/codec hint. Existing add-ons may omit this and hosts
@@ -156,6 +161,23 @@ impl Protocol {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
         .then_some(id)
+    }
+
+    /// What a companion reference starts with; the stream id follows.
+    pub const COMPANION_PREFIX: &'static str = "rvah+companion://stream/";
+
+    /// The stream id of a companion reference: exactly 16 lowercase hex
+    /// digits after the prefix, and nothing else.
+    pub fn companion_stream_id(url: &str) -> Option<&str> {
+        let id = url.strip_prefix(Self::COMPANION_PREFIX)?;
+        (id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(id)
+    }
+
+    /// The reference for the stream the companion called `stream_id`, for
+    /// a [`PlayableSource`] with [`Protocol::Companion`].
+    pub fn companion_reference(stream_id: &str) -> Option<String> {
+        let url = format!("{}{stream_id}", Self::COMPANION_PREFIX);
+        Self::companion_stream_id(&url).is_some().then_some(url)
     }
 
     /// Classify a URL by scheme and well-known manifest extensions.
@@ -417,6 +439,27 @@ pub struct Release {
     /// Where it was found, such as an indexer's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// The trackers the release came with, when the place it was found
+    /// gave any. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trackers: Vec<String>,
+}
+
+/// What an add-on asks the companion app to prepare: see
+/// [`guest::companion_prepare`](crate::guest::companion_prepare). Every key
+/// is always written; what is not known is `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionPrepare {
+    /// BitTorrent info hash: 40 hex digits.
+    pub info_hash: String,
+    /// The release's name, from which the companion picks the file.
+    pub name: String,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    /// The title's running time in seconds, which sets the bitrate the
+    /// stream is sized for.
+    pub runtime_s: Option<u32>,
+    pub trackers: Vec<String>,
 }
 
 /// What is playing, for a `scrobble` add-on: a film, or an episode of a
@@ -497,6 +540,91 @@ mod tests {
             cursor_next: Some("page-2".into()),
             total_hint: Some(42),
         }
+    }
+
+    #[test]
+    fn a_companion_reference_is_sixteen_hex_characters_and_nothing_else() {
+        let id = "0123456789abcdef";
+        let url = Protocol::companion_reference(id).unwrap();
+        assert_eq!(url, "rvah+companion://stream/0123456789abcdef");
+        assert_eq!(Protocol::companion_stream_id(&url), Some(id));
+        for bad in [
+            "rvah+companion://stream/0123456789abcde",
+            "rvah+companion://stream/0123456789abcdef0",
+            "rvah+companion://stream/0123456789ABCDEF",
+            "rvah+companion://stream/0123456789abcdef?offset=1",
+            "rvah+companion://stream/0123456789abcdef/x",
+            "rvah+companion://stream/0123456789abcdef#x",
+            "rvah+companion://other/0123456789abcdef",
+            "RVAH+COMPANION://stream/0123456789abcdef",
+            "content://com.rvah.tor.stream/stream/0123456789abcdef",
+            "https://example.invalid/0123456789abcdef",
+            "",
+        ] {
+            assert_eq!(Protocol::companion_stream_id(bad), None, "{bad}");
+        }
+        assert_eq!(Protocol::companion_reference("xyz"), None);
+        assert_eq!(Protocol::companion_reference("0123456789ABCDEF"), None);
+        // An add-on has to say so: the protocol is never read off a url.
+        assert_eq!(Protocol::from_url(&url), None);
+        assert_eq!(
+            serde_json::to_string(&Protocol::Companion).unwrap(),
+            "\"companion\""
+        );
+    }
+
+    #[test]
+    fn trackers_are_optional_on_the_wire() {
+        // A release from an add-on built before trackers existed still
+        // parses, and one without trackers looks exactly as it did.
+        let bare = Release {
+            name: "n".into(),
+            info_hash: "a".repeat(40),
+            size_bytes: None,
+            seeders: None,
+            origin: None,
+            trackers: Vec::new(),
+        };
+        let json = serde_json::to_string(&bare).unwrap();
+        assert!(!json.contains("trackers"), "{json}");
+        assert_eq!(serde_json::from_str::<Release>(&json).unwrap(), bare);
+        let with = Release {
+            trackers: vec!["https://tracker.invalid/announce".into()],
+            ..bare
+        };
+        let json = serde_json::to_string(&with).unwrap();
+        assert!(json.contains("trackers"), "{json}");
+        assert_eq!(serde_json::from_str::<Release>(&json).unwrap(), with);
+    }
+
+    #[test]
+    fn a_prepare_request_writes_every_key() {
+        // The companion reads optional fields as null, never as missing.
+        let request = CompanionPrepare {
+            info_hash: "a".repeat(40),
+            name: "n".into(),
+            season: None,
+            episode: None,
+            runtime_s: None,
+            trackers: Vec::new(),
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        for key in [
+            "info_hash",
+            "name",
+            "season",
+            "episode",
+            "runtime_s",
+            "trackers",
+        ] {
+            assert!(value.get(key).is_some(), "{key}");
+        }
+        assert!(value["season"].is_null() && value["runtime_s"].is_null());
+        assert_eq!(value["trackers"], serde_json::json!([]));
+        assert_eq!(
+            serde_json::from_value::<CompanionPrepare>(value).unwrap(),
+            request
+        );
     }
 
     #[test]

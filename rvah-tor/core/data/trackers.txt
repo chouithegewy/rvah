@@ -1,0 +1,8 @@
+# Built-in trackers: open HTTP(S) trackers found reachable through Tor, added to every release's own list.
+# One tracker per line; every entry must be http or https (Tor carries no UDP). Blank lines and # lines are ignored.
+http://tracker.opentrackr.org:1337/announce
+http://tracker.dler.org:6969/announce
+http://tracker.ducks.party:1984/announce
+http://tracker.qu.ax:6969/announce
+http://tracker.tryhackx.org:6969/announce
+http://tracker.bittor.pw:80/announce

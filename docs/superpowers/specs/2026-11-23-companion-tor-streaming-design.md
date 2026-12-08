@@ -144,7 +144,7 @@ Stream hand-off to the player:
 |---|---|---|
 | Companion app | New APK, own process | Tor, torrent engine, cache, content provider, foreground service |
 | Companion core | Rust crate inside it | `arti` + `librqbit`, window, cache, tracker rules, tunnel rule |
-| RVAH host changes | RVAH TV app and core | A companion call for add-ons, an opaque playable reference, a seekable data source, a waiting screen |
+| RVAH host changes | RVAH TV app and core | A companion call for add-ons, an opaque playable reference, a waiting screen, and since phase 3 a data source of its own (not for seeking: so that RVAH outlives the companion) |
 | Streaming add-on | Private add-ons repo | Debrid-style `resolve_release` that asks the companion |
 
 ### Flow
@@ -157,20 +157,35 @@ Stream hand-off to the player:
    stream id. The add-on returns a playable source holding that id. It does
    not wait.
 3. **RVAH, not the add-on, does the waiting.** It asks the companion for the
-   stream's status about once a second and shows "Starting through Tor…"
-   with the progress the status carries (peers found, seconds buffered).
+   stream's status and shows "Starting through Tor…" with the progress the
+   status carries (peers found, seconds buffered). *(Changed 2026-11-25:
+   several times a second while a start is awaited, not once. The test
+   player read the status once a second and so learned of "ready" up to a
+   second late.)*
 4. The companion starts Tor if needed, finds peers, fetches the torrent's
    file list, **picks the file itself** (the episode match, or the largest
    video) and fetches its start. Its status goes from `starting` to `ready`,
    or to `dead` (no peers, no metadata, or no video file).
-5. On `ready` RVAH plays. On `dead`, or after the start limit, RVAH treats
-   the release as failed and moves to the next one, as its retry flow does
-   today for a failed release. It does not remember the release as refused.
+5. RVAH's player opens the stream **as soon as the status names the file**,
+   and plays when it has enough; the waiting screen stays up until its
+   first picture. *(Changed 2026-11-25; it was "on `ready` RVAH plays". A
+   player that opens early reads the file's start and the index at its end
+   while the first seconds arrive. On a Fire TV with Tor running, the
+   6 Mbit/s test film played 6.3 to 9.9 s after the request that way, in
+   six starts; when the player waited for `ready`, after 8.2 to 9.3 s in
+   five starts and 12.8 s in a sixth.)* `ready` stays in the
+   status for hosts and players that want it: ten seconds buffered, or
+   five when the stream fills fast. On `dead`, or after the start limit,
+   RVAH treats the release as failed and moves to the next one, as its
+   retry flow does today for a failed release. It does not remember the
+   release as refused.
 6. RVAH's player reads the stream through the content provider. Reads drive
    the window: the companion fetches what the player asks for next.
 7. When playback ends or the player is released, RVAH tells the companion to
    stop the stream. A stream with no reads for 10 minutes is stopped by the
-   companion itself.
+   companion itself. *(As built: RVAH stops the stream when the player is
+   left, plays something else, or is released; not at the film's last
+   frame, from which a person can still seek back.)*
 
 ### Companion app (Android)
 
@@ -185,7 +200,11 @@ Stream hand-off to the player:
   - `content://<authority>/stream/<id>?offset=<bytes>` opens a pipe that
     starts at `offset`. A seek is a new open at a new offset.
   - `content://<authority>/status/<id>` returns a small JSON status.
-  - A `call` method for control: `prepare`, `status`, `stop`, `list`.
+  - A `call` method for control: `prepare`, `status`, `stop`, `list`, and
+    `warm` *(added 2026-11-25)*: it starts Tor if it is not running, keeps
+    it and the service up for ten minutes from the call although no stream
+    is active, and answers Tor's status. A host that is in front of the
+    person repeats it; starting Tor is seconds a start has not got.
 - One screen, for people: status of Tor, the current stream, the cache size
   setting, "clear cache", and a log without addresses.
 - No other exported component, no listening socket, no SOCKS port.
@@ -227,48 +246,65 @@ nothing else.
   connector, replacing the engine's own, which can only be pointed at a
   proxy address.
 
-**Tunnels: counts in powers of two** *(owner, 2026-11-23: using many
-tunnels is allowed; see Decided)*.
+**Tunnels: a pool, at least four on the window** *(owner, 2026-11-24;
+replaces the single start tunnel and the doubling rule of 2026-11-23)*.
+
+Start-up from a bare info hash was measured on 2026-11-24 with one tunnel
+and no window: the file list arrives in about 5 s (20 s with Tor cold), but
+the first 10 seconds of video took a median of 42 s, and only 4 of 6 runs on
+healthy swarms were ready within 60 s. The first piece the player needed
+could sit with one peer that neither delivered nor timed out, and the engine
+reassigns a piece only to a peer that has already finished one. The rules
+below are the owner's answer.
+
 - A tunnel is one peer identity for the torrent: its own peer id and its own
   Tor isolation group, so its own circuits and usually its own exit. Tunnels
   share one piece store and one window.
-- The count is always 1, 2, 4, 8, 16, 32, 64, 128, and so on. There is no
-  limit from policy; the limits are a setting and what helps.
-- **Segments from a shared queue.** The window ahead of the play position is
-  cut into 16 MiB segments. Each tunnel takes the next unclaimed one when it
-  is free, so faster tunnels do more. A tunnel's unfinished segment goes
-  back on the queue if the tunnel is replaced.
-- **Playback starts on 2 tunnels** *(call)*, the measured best start.
-- **Doubling.** Every 15 s, if what arrives is under 1.5× the video's
-  bitrate, or the read-ahead is under half full, the count doubles, up to
-  the setting's maximum. If a doubling adds less than 10% it is undone and
-  no more are tried for this stream. If the device's CPU is above about 80%
-  across its cores, it does not double.
-- **Halving.** When the read-ahead has been full for a minute, the count
-  halves, down to 2, so a stream that is keeping up does not hold tunnels it
-  does not need.
-- **Maximum (setting):** a power of two. Default 4 on devices with four
-  cores or fewer (the Shield reached its CPU limit at 4 tunnels and
-  8 Mbit/s), 8 elsewhere *(call)*. It can be set as high as the person
-  wants; the measurements say speed stops rising at 32–64 and falls after.
-- **A dead tunnel is replaced, relative to the others.** A tunnel that has
-  delivered under a quarter of the median of the other tunnels for 30 s is
-  moved to a fresh isolation group. With every tunnel idle, nothing is
-  replaced: the swarm is slow or dead. Never more than a quarter of the
-  tunnels at once, never the best one. If replacements do no better than
-  what they replaced, replacing stops.
-- **With one tunnel** (the maximum set to 1) there is nothing to compare
-  with: nothing for 15 s means a fresh isolation group, at most 3 times
-  (waiting 15, 30, 60 s), then the stream is `dead`.
-- No rated pool before playback: it delayed the start in every test.
+- **A pool opens at once.** The pool size is a power of two: 8, 16, 32, and
+  so on *(setting; default 32 on every device, decided by the owner on
+  2026-11-30)*. Every tunnel in it asks the trackers and starts fetching the
+  first pieces the player needs from the first second. There is no rating
+  phase before playback: rating happens while they deliver.
+- **At least four tunnels work on the window at all times.** The pieces the
+  player needs next are shared out block by block across peers on at least
+  four different tunnels, so no piece waits on one circuit or one peer.
+- **Rating.** Each tunnel is rated by what it delivered over the last 10 s,
+  relative to the other tunnels. There is no absolute speed threshold.
+- **Ejecting and rotating.** A tunnel that does not pull its weight is closed
+  and a fresh one (new isolation group, new peer id) takes its place:
+  - at start-up, once the first buffer is ready (or after 15 s, whichever
+    comes first), every tunnel that has delivered nothing is ejected;
+  - after that, a tunnel that delivers under a quarter of the median of the
+    others for 30 s is ejected;
+  - never more than a quarter of the tunnels in one step (the start-up
+    ejection excepted), never the best one, and a slot is refilled at most
+    once per 20 s;
+  - if the replacements do no better than what they replaced, rotation
+    stops: the swarm is the limit.
+- **How many stay.** Once the read-ahead has been full for a minute, the
+  pool shrinks toward four, weakest first. When playback falls behind (the
+  read-ahead under half, or arrival under 1.5× the bitrate, for 15 s), it
+  doubles again, up to the setting's maximum. A doubling that adds under
+  10% is undone.
+- **Everything silent.** If no tunnel receives anything for 15 s, all are
+  replaced at once; again after 15, 30 and 60 s more of silence; then the
+  stream is `dead`.
 - The Tor client cannot hold an idle circuit for a group without opening a
-  stream on it, so there are no pre-built spares; it keeps a few circuits
-  ready on its own, which keeps replacements quick.
+  stream on it, so there are no idle spares; a fresh tunnel builds its
+  circuits when it opens.
+- **What this costs.** More circuits through Tor's volunteer relays, and a
+  tracker sees one peer per tunnel. On a four-core TV box, four tunnels at
+  8 Mbit/s each reached the CPU limit in earlier tests; here the total
+  download is held to what playback needs (see Window), so the pool costs
+  circuits and connections, not throughput. That is to be measured on the
+  Shield.
 
-**When the stream falls behind: focus and overlap** *(owner, 2026-11-23)*.
-When data arrives slower than the video plays, the tunnels stop spreading
-over the window and converge on the data the player needs next. The aim is
-that the next piece is never waiting on one slow circuit.
+**Focus and overlap on what the player needs next** *(owner, 2026-11-23;
+made the normal mode for the next pieces on 2026-11-24)*.
+The tunnels converge on the data the player needs next. The aim is that the
+next piece is never waiting on one slow circuit. The pieces covering the
+next 10 s of playback are always handled this way; when data arrives slower
+than the video plays, more of the window is.
 - **Urgency** is how close the player is to running dry: seconds buffered
   against seconds needed, with the video's bitrate setting the pace. The
   higher the bitrate for the same arrival rate, the higher the urgency.
@@ -292,9 +328,12 @@ that the next piece is never waiting on one slow circuit.
   duplicate factor is bounded *(call: at most 2 copies when the buffer is
   under 10 s, 3 under 4 s)*, cancelled copies stop quickly, and the wasted
   bytes are counted and shown in the companion's status.
+- **A block that does not arrive.** A block of one of the next pieces that
+  has been asked for and has not arrived within 5 s may be asked for again
+  on another tunnel at once, whatever the buffer level.
 - **Order with doubling.** Focus comes first, because it costs no new
-  circuits; doubling the tunnel count follows if the stream is still
-  behind after 15 s.
+  circuits; doubling the pool follows if the stream is still behind after
+  15 s.
 - **When it cannot help.** Focus and racing fix a slow or stalled circuit
   or peer, which is what caused most stalls in the measurements. They do
   not create data a swarm cannot supply: if every tunnel together delivers
@@ -304,10 +343,12 @@ that the next piece is never waiting on one slow circuit.
   4 and 8 Mbit/s on the Shield.
 
 **Window and cache.**
-- The engine fetches a window around the play position: read-ahead of about
-  90 s of playback (at least 32 MiB), a rewind buffer of about 60 s, and the
-  pieces holding the file's head and tail (container index), which stay
-  pinned.
+- **Only what continuous playback needs** *(owner, 2026-11-24)*. The engine
+  fetches a window around the play position: a read-ahead of 30 s of
+  playback (at least 8 MiB), and the pieces holding the file's head and
+  tail (container index), which stay pinned. Nothing further ahead is
+  fetched. Data already played is kept for rewinding (about 30 s) while the
+  cache has room; keeping it costs no download.
 - The file ahead is taken in segments of 16 MiB; when the read-ahead is
   full, fetching pauses until the player advances.
 - **A hard cap inside the engine.** Before a piece is requested, space for
@@ -329,11 +370,11 @@ that the next piece is never waiting on one slow circuit.
   why *(the 32 MiB floor is a call)*.
 - The window is sized in bytes from the bitrate: the file's size divided by
   the runtime RVAH passes, else measured from the player's reads, else
-  8 Mbit/s. At 9 Mbit/s the full window is about 170 MiB, which fits the
-  default with room for pieces in flight.
+  8 Mbit/s. At 9 Mbit/s the full window is about 68 MiB (34 MiB ahead, 34
+  behind), which fits the default with room for pieces in flight.
 - When the budget is smaller than the window, things give way in this
   order: the rewind buffer (down to none), then the read-ahead (down to
-  20 s), then pieces in flight (the reservation already limits them, so
+  10 s), then pieces in flight (the reservation already limits them, so
   fewer peers are asked at once). The pinned head and tail are a few MiB and
   are never dropped.
 - Storage is the app's private directory, sparse files, deleted when a
@@ -376,11 +417,165 @@ that the next piece is never waiting on one slow circuit.
   call.
 - **A waiting state** in the play flow, for sources with the companion
   reference only: RVAH polls the companion and shows progress, with a time
-  limit *(call: 60 s to first playable data, then try the next release)*.
+  limit *(call: 60 s to first playable data, then try the next release;
+  that is the limit for giving up, not the goal, which is ten seconds)*.
   The add-on interface gets no new answer for this; today an `Unavailable`
   answer moves straight to the next release, and that stays.
+- **Three things for a start under ten seconds** *(added 2026-11-25, with
+  the owner's goal; the companion's own part is in the high-bitrate
+  design)*:
+  1. *Tor is running before Play is pressed.* Starting it takes 3 s on a
+     Fire TV with a warm state and 7 to 10 s with a fresh one, and nothing
+     in the companion can hide that. While RVAH is in the foreground and a
+     streaming add-on with the companion permission is enabled, the host
+     asks the companion to keep Tor up (a new control method, `warm`,
+     which holds the service for some minutes and is repeated).
+  2. *The player opens as soon as the file is known* (the flow, step 5).
+  3. *Prepare before Play*, behind a setting, off at first: when the
+     sources for a title are shown and the first of them is a companion
+     release, the host has it prepared while the person is still looking,
+     and stops it when another release is played or the page is left. It
+     costs a swarm announce and some megabytes for a title that may not be
+     played, which is why it is a setting.
 - The check that add-ons cannot reach local or private addresses stays
   untouched.
+
+#### As built (phase 2, 2026-11-25)
+
+The plan is `docs/superpowers/plans/2026-11-25-rvah-host-companion.md`; what
+an add-on author needs is in `docs/developer-guide.md`. Where the result
+differs from the list above, or settles what it left open:
+
+- **The reference** an add-on returns is `rvah+companion://stream/<id>`,
+  the id being the 16 lowercase hex digits the companion answered. The
+  core accepts exactly that form, and only from an add-on that declared
+  the permission, on a platform that has a companion (Android TV). The
+  Android layer hands the player `content://com.rvah.tor.stream/stream/<id>`.
+- **No data source of RVAH's own.** The companion's provider hands out a
+  seekable descriptor, and Media3's content source seeks in it, which is
+  how the companion's test player has played and seeked from the start.
+  The container is found by reading it; the file name is not needed.
+- **The companion call** carries a method name and a text argument and
+  returns the companion's JSON. On Android the Rust host calls back into
+  the app, which makes one `ContentResolver.call` on the provider. A
+  companion that is missing, or signed with another key, is "not
+  installed" to the add-on and to the person.
+- **The waiting** has two halves. Choosing a release waits, four times a
+  second, until the stream's status names its file, for at most 60 s; a
+  stream that is dead, unknown, or late is stopped and the next release
+  tried, with its reason shown in the list and nothing remembered as
+  refused. The player screen then shows the companion's line ("Finding
+  peers · 14 found", "Buffering 3 s of 5 s") until the first picture.
+- **Tor is kept up** by a `warm` call at once and every five minutes while
+  RVAH is in front and an enabled add-on declared the permission; the
+  companion holds for ten minutes from each call.
+- **Prepare before Play** is a setting of the app's own ("Prepare the first
+  source before Play"), off until switched on and shown only while an
+  add-on may use the companion. It does less than "has it prepared"
+  suggests: the add-on is asked for the first release as soon as the list
+  shows one, which begins the stream at the companion, and the session the
+  core opened for it is ended at once. Play then asks the add-on again and
+  finds the stream running, because the companion answers `prepare` for a
+  hash it is already streaming with the same stream. Nothing prepared is
+  handed from the list to the player: there is one way to the player, and
+  a playback held for minutes can have gone stale (the companion gives up
+  a stream nobody reads). What moves from the list to the try is the
+  ownership of the stream: the try stops it unless it ends up playing
+  it. The stream begun is stopped when another
+  release is played, the list or the app is left, or another title's list
+  is opened; all of it runs on one queue, which the player waits for
+  before it prepares anything, since the companion runs one stream at a
+  time. A stream the companion gave up meanwhile (ten minutes unread) is
+  stopped at Play so that it starts afresh. A release the add-on cannot
+  play is marked in the list as a try would mark it.
+- **RVAH keeps the companion's streams accounted for** *(after the
+  review)*. It is the companion's only host, and the companion runs one
+  stream. Before an add-on with the permission is asked for something to
+  play, RVAH has the companion list its streams and stops every one but
+  the player's own; when a try ends without a playback it does the same.
+  What was prepared for a player that was left in that very moment is
+  stopped. So a stream left by an app that was killed, by a start nobody
+  heard the end of, or by an add-on whose call failed after `prepare`,
+  is gone at the next Play at the latest, and cannot have every other
+  release refused for ten minutes.
+- **What the companion cannot do for its own reasons is no verdict on a
+  release** *(after the review)*. The app carries the add-on's call, so
+  it knows when `prepare` met no companion, no answer, or an error other
+  than `bad_request` (`tor_down`, `low_storage`, `busy`, `stopped`; `busy`
+  is new in the companion for "another stream runs" and "the cache is
+  being cleared"). Whatever the add-on then answers, the tries end with
+  the companion's sentence, and no release is marked. The same holds
+  when a wait ends with Tor still connecting, or with no answer.
+- **RVAH checks who answers.** It calls only the package `com.rvah.tor`
+  signed like itself, and holds the provider by an unstable reference
+  for control calls, so that a companion that dies during one does not
+  take RVAH with it.
+- **The install screen** names the permission: "start streams through the
+  RVAH Tor app".
+- **Known after phase 2 and built in phase 3** (below):
+  1. *The stream was read through Media3's content source*, which holds a
+     stable reference to the provider while the descriptor is open. When
+     the companion's process dies during playback, Android kills RVAH
+     with it; seen on the first device run.
+  2. *A start was not supervised once the player had opened the stream.*
+     The wait ended when the file was known; a stream that died after
+     that ended in a player error, not in the next release.
+  3. *A film paused for more than ten minutes could not go on*: the
+     companion stops a stream nobody reads, and the player's reopen
+     failed.
+
+- **Phase 2 was not shown on a device.** Its pieces were unit tested (the
+  core, the host call, the Android boundary, the waiting, prepare before
+  Play), and the companion's `warm` method with them. The first end-to-end
+  run needed an add-on that returns a companion source, and came with
+  phase 3.
+
+#### As built (phase 3, 2026-11-25)
+
+The plan is `docs/superpowers/plans/2026-11-25-rvah-companion-end-to-end.md`;
+the first run on a device is in
+`rvah-tor/docs/measurements/2026-11-rvah-end-to-end.md`.
+
+- **The title's runtime reaches the add-on.** `resolve_release` carries
+  `runtime_secs` when the details gave one, and the add-on passes it to
+  `prepare`: the companion sizes a stream by it, and an add-on can tell
+  what a release's size means.
+- **A data source of RVAH's own** reads a companion stream through an
+  unstable provider client, after checking that the provider is the
+  companion signed like RVAH. A companion that dies is then a read that
+  fails. This is the data source the design listed at first, for a reason
+  it did not name: seeking never needed it.
+- **A start is watched to its first picture**, four times a second, as
+  part of the release tries (`superviseStart`, which is the player
+  screen's whole start and is tested as a unit). A dead or unknown
+  stream, a player that gives up, or a minute without a picture fails the
+  release: it is marked and the next one tried. The minute is the
+  release's own, from when its try began, so that one reached behind
+  others is not failed for their time. A start the person paused has
+  started. The companion's own trouble ends the tries, and is said above
+  the list without marking a release.
+- **A stream the companion gave up during the film is prepared again.**
+  RVAH looks at the stream when the player gives up and when it plays
+  again after a pause; when it is gone, RVAH asks the add-on once more
+  for the release that was playing, which is not the one chosen when the
+  tries had moved on, and plays on from where the film was. Not twice
+  within a minute. A pause of more than ten minutes comes to this as soon
+  as Play is pressed, with a wait like a start's; a crash of the
+  companion when the player has played out what it had buffered.
+- **A stop is never sent late.** The player's stop of its stream goes
+  through the queue that every prepare waits for: within one run of the
+  companion a release keeps its stream id, and a late stop would take
+  away the stream just prepared again.
+- **A native library that does not match the bindings is refused at
+  start-up**, in both apps. The check existed in the generated bindings
+  and nothing ran it; on the first device run an old library crashed at
+  the first changed call.
+- **The player keeps the screen on** while a film starts or plays. It had
+  not, for any source; a device that dreams on a timer put its
+  screensaver over the film.
+- **A debug build can be told to play a release** by an intent, through
+  the first enabled `debrid` add-on, and logs each step of a start with
+  the milliseconds since Play. That is how the device run was timed.
 
 ### Streaming add-on (private repo)
 
@@ -392,6 +587,15 @@ that the next piece is never waiting on one slow circuit.
 - `account_status`: whether the companion is installed and Tor is up.
 - Settings: a size limit per hour of video *(call: default about 4 GiB per
   hour, roughly 9 Mbit/s)*, since a single tunnel carries 4–13 Mbit/s.
+
+*As built (2026-11-25):* the add-on does the first, second and fourth of
+these, with no network permission at all. A release over the limit, or
+with an info hash that is neither 40 hex digits nor the base32 form, is
+`Unavailable` before the companion is asked; a season pack is let through,
+since its size is the season's. It has no `account_status`: whether Tor is
+up cannot be asked through the two methods an add-on may use, and the TV
+words the answer as a sign-in. A call needs 0.2 M of the 50 M fuel it
+gets.
 
 ### What the person sees
 
@@ -417,8 +621,10 @@ player's normal buffering state.
    with its trackers and file list), since that decides whether the 60 s
    start limit is realistic.
 2. **RVAH host changes**: companion call, opaque reference, data source,
-   waiting state.
+   waiting state, and the three things for a start under ten seconds.
 3. **Streaming add-on** in the private repo, and the Shield end to end.
+   *(Done on 2026-11-25 on a Fire TV stick, not on the Shield, which is
+   never woken for a test.)*
 4. **Hardening**: sleep and wake behaviour, low storage, Tor unreachable,
    dead swarms, the Chromecast.
 
@@ -446,14 +652,32 @@ player's normal buffering state.
 - The companion is named **rvah-tor** (2026-11-23).
 - When storage is nearly full: a smaller cache with a warning, not a
   refusal (2026-11-23).
+- **A start takes under ten seconds** from Play to picture; that is the
+  goal. Sixty seconds, the limit this design started with, is too long
+  (2026-11-25). Measured that morning on a Fire TV: 15 to 26 s to "ready"
+  with a warm or fresh Tor state, and 1.4 s more to the first picture. By
+  the evening, with Tor already running: 5.5 to 6.9 s to playback for a
+  1.2 Mbit/s film and 6.3 to 9.9 s for a 6 Mbit/s one when the player
+  opens as soon as the file is known; 4 to 6 s more when Tor has to start
+  first. See `rvah-tor/docs/measurements/2026-11-firetv.md`.
 - When a stream is too slow for its bitrate: point many tunnels at the same
   place in the video, overlapping more tightly the higher the bitrate, and
   build each piece from blocks downloaded on different circuits
   (2026-11-23).
+- **A pool of tunnels from the start** (2026-11-24): begin with a large pool
+  (8, 16, 32…), keep at least 4 tunnels downloading the same window, eject
+  and rotate out the ones not pulling their weight, and download only the
+  minimum continuous playback needs. This is the owner's answer to the
+  60-second start problem, and it replaces "start on 2, double when
+  behind".
 - **Many tunnels are allowed, in powers of two** (2026-11-23). This
   replaces the anti-goal "many Tor clients or circuits used to multiply
   speed or to appear as many peers", which the owner first kept and then
   dropped the same day.
+- **32 tunnels by default on every device** (2026-11-30). On the Shield 32
+  pulled a fifth more than 8, with no more CPU per MiB. It had been a call
+  of this design: 8 on devices with four cores or fewer, 16 elsewhere. See
+  `rvah-tor/docs/measurements/2026-11-shield-circuits.md`.
 - The server does the pre-fetching (later project).
 
 ## Calls made in this design (open to change)
@@ -461,9 +685,11 @@ player's normal buffering state.
 - **The focus defaults:** the urgency steps, the duplicate limits, focus
   before doubling, and "keep playing and offer a smaller release" when the
   swarm itself is too slow.
-- **The tunnel defaults:** start on 2, double every 15 s while behind,
-  undo a doubling that adds under 10%, halve when comfortably ahead, default
-  maximum 4 on small devices and 8 elsewhere.
+- **The pool defaults:** at least 4 tunnels kept, start-up ejection at
+  first buffer or 15 s, the quarter-of-the-median rule over 30 s,
+  shrinking after a minute of full read-ahead, doubling when behind.
+- **The window defaults:** 30 s read-ahead (at least 8 MiB), about 30 s kept
+  behind, 10 s to become ready.
 - **One engine, several identities per torrent.** The test ran one torrent
   client per tunnel. The design has one engine and one piece store, with
   each tunnel a separate peer id and isolation group inside it; this is
@@ -476,8 +702,11 @@ player's normal buffering state.
   replacement.
 - RVAH waits and polls; the add-on answers at once. The companion picks the
   file.
+- RVAH's player opens the stream when the file is known and does not wait
+  for `ready`; Tor is kept up while RVAH is in the foreground; preparing
+  before Play is a setting that starts off (2026-11-25).
 - `Release` gains optional trackers.
-- No pre-built spare circuits; a replacement is a fresh isolation group.
+- No idle spare circuits; a replacement is a fresh isolation group.
 - Web seeds are left out.
 - The companion's code lives in the public repo (it is generic); the
   streaming add-on lives in the private add-ons repo.

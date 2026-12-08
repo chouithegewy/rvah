@@ -62,6 +62,10 @@ pub struct RawPermissions {
     /// player.
     #[serde(default)]
     pub web: bool,
+    /// May ask the companion app to prepare a stream, and return that
+    /// stream as a source.
+    #[serde(default)]
+    pub companion: bool,
 }
 
 /// Validated permissions with the storage quota resolved to bytes.
@@ -74,6 +78,9 @@ pub struct PermissionsSection {
     /// hash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub web: bool,
+    /// Left out when false, for the same reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub companion: bool,
 }
 
 pub const DEFAULT_STORAGE_BYTES: u64 = 1024 * 1024;
@@ -158,6 +165,7 @@ impl Manifest {
                 storage_bytes,
                 secrets: raw.permissions.secrets,
                 web: raw.permissions.web,
+                companion: raw.permissions.companion,
             },
             settings: raw.settings,
         })
@@ -286,6 +294,31 @@ region = { type = "string", default = "us", enum = ["us", "gb", "ca"] }
         assert!(!Manifest::parse(FULL).unwrap().permissions.web);
         let with = FULL.replace("[permissions]", "[permissions]\nweb = true");
         assert!(Manifest::parse(&with).unwrap().permissions.web);
+    }
+
+    #[test]
+    fn companion_permission_defaults_false_and_parses_true() {
+        assert!(!Manifest::parse(FULL).unwrap().permissions.companion);
+        let with = FULL.replace("[permissions]", "[permissions]\ncompanion = true");
+        assert!(Manifest::parse(&with).unwrap().permissions.companion);
+    }
+
+    #[test]
+    fn permission_hash_unchanged_without_companion() {
+        let plain = Manifest::parse(FULL).unwrap().permission_hash();
+        let explicit_false = FULL.replace("[permissions]", "[permissions]\ncompanion = false");
+        assert_eq!(
+            plain,
+            Manifest::parse(&explicit_false).unwrap().permission_hash()
+        );
+        let on = FULL.replace("[permissions]", "[permissions]\ncompanion = true");
+        assert_ne!(plain, Manifest::parse(&on).unwrap().permission_hash());
+        // And it is not the web permission under another name.
+        let web = FULL.replace("[permissions]", "[permissions]\nweb = true");
+        assert_ne!(
+            Manifest::parse(&on).unwrap().permission_hash(),
+            Manifest::parse(&web).unwrap().permission_hash()
+        );
     }
 
     #[test]

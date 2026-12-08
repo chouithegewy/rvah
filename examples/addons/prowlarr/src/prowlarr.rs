@@ -216,6 +216,7 @@ fn releases(found: Vec<Found>, request: &SourceRequest) -> Vec<Release> {
                 size_bytes: f.size,
                 seeders: f.seeders,
                 origin: f.indexer,
+                trackers: Vec::new(),
             })
         })
         // Both searches, and several indexers, find the same torrents.

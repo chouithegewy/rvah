@@ -82,6 +82,12 @@ impl MpvIpc {
     /// Send one command, e.g. `command(&["set_property", "pause", "yes"])`.
     /// Replies are not awaited; they surface via [`MpvIpc::drain`].
     pub fn command(&self, args: &[Value]) -> std::io::Result<()> {
+        self.request(args).map(|_| ())
+    }
+
+    /// Send one command and say the id its reply will carry, for a caller
+    /// that has to know whether mpv took it.
+    pub fn request(&self, args: &[Value]) -> std::io::Result<u64> {
         let id = {
             let mut guard = self.next_request_id.lock().unwrap();
             *guard += 1;
@@ -90,7 +96,8 @@ impl MpvIpc {
         let msg = json!({ "command": args, "request_id": id });
         let mut writer = self.writer.lock().unwrap();
         writer.write_all(msg.to_string().as_bytes())?;
-        writer.write_all(b"\n")
+        writer.write_all(b"\n")?;
+        Ok(id)
     }
 
     pub fn set_property(&self, name: &str, value: Value) -> std::io::Result<()> {

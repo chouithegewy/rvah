@@ -113,6 +113,27 @@ pub fn write_web_fixture_package(
     (pkg, sig, verifying)
 }
 
+/// Same as [`write_web_fixture_package`], declaring `companion = true`
+/// instead: the add-on may ask the companion app for a stream and return
+/// it as a source.
+pub fn write_companion_fixture_package(
+    dir: &Path,
+    id: &str,
+    caps: &[&str],
+) -> (PathBuf, [u8; 64], VerifyingKey) {
+    let src = dir.join(format!("{id}-src"));
+    std::fs::create_dir_all(&src).expect("fixture src dir");
+    let manifest = fixture_manifest(id, caps, &[], &[])
+        .replace("[permissions]", "[permissions]\ncompanion = true");
+    std::fs::write(src.join("manifest.toml"), manifest).expect("fixture manifest");
+    std::fs::write(src.join("main"), "fixture entry").expect("fixture entry");
+    let pkg = dir.join(format!("{id}.rvah"));
+    package_dir(&src, &pkg).expect("package fixture");
+    let (signing, verifying) = keygen();
+    let sig = sign_package(&pkg, &signing).expect("sign fixture");
+    (pkg, sig, verifying)
+}
+
 fn media(id: &str, title: &str) -> PageItem {
     PageItem::Media(MediaItem {
         id: id.into(),
@@ -277,6 +298,8 @@ pub type ReleaseRequest = (Release, Option<u32>, Option<u32>);
 pub struct DebridProvider {
     pub result: Mutex<ResolveResult>,
     pub seen: Mutex<Vec<ReleaseRequest>>,
+    /// The title's running time each request came with, in order.
+    pub runtimes: Mutex<Vec<Option<u32>>>,
 }
 
 impl DebridProvider {
@@ -284,6 +307,7 @@ impl DebridProvider {
         DebridProvider {
             result: Mutex::new(result),
             seen: Mutex::new(Vec::new()),
+            runtimes: Mutex::new(Vec::new()),
         }
     }
 
@@ -306,6 +330,18 @@ impl AddonProvider for DebridProvider {
             .unwrap()
             .push((release.clone(), season, episode));
         Ok(self.result.lock().unwrap().clone())
+    }
+
+    fn resolve_release_timed(
+        &self,
+        ctx: &dyn HostApi,
+        release: &Release,
+        season: Option<u32>,
+        episode: Option<u32>,
+        runtime_secs: Option<u32>,
+    ) -> Result<ResolveResult, AddonError> {
+        self.runtimes.lock().unwrap().push(runtime_secs);
+        self.resolve_release(ctx, release, season, episode)
     }
 }
 

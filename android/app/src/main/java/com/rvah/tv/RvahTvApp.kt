@@ -1,7 +1,10 @@
 package com.rvah.tv
 
+import android.util.Log
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
@@ -37,12 +40,14 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -50,6 +55,8 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -65,6 +72,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,12 +80,14 @@ import uniffi.rvah_android.AccountState
 import uniffi.rvah_android.AddonRecord
 import uniffi.rvah_android.AndroidCore
 import uniffi.rvah_android.AndroidCoreException
+import uniffi.rvah_android.CompanionAnswer
 import uniffi.rvah_android.NativePreparedPlayback
 import uniffi.rvah_android.ScrobbleTarget
 import uniffi.rvah_android.SourceQuery
 import uniffi.rvah_android.CatalogEntry
 import uniffi.rvah_android.DiagnosticRecord
 import uniffi.rvah_android.InstallPreview
+import uniffi.rvah_android.ReleaseRecord
 import uniffi.rvah_android.SecretStatus
 import uniffi.rvah_android.SettingRecord
 import uniffi.rvah_android.SignInPrompt
@@ -114,6 +124,10 @@ private sealed interface Screen {
         val title: String,
         val returnTo: Screen,
         val release: ReleasePick? = null,
+        /** When it was asked for, on the elapsed-time clock: debug builds time a start from it. */
+        val requestedAtMs: Long = SystemClock.elapsedRealtime(),
+        /** Whether a title started before is asked about: go on, or from the beginning? */
+        val ask: Boolean = true,
     ) : Screen
     data class Details(val addonId: String, val itemId: String, val title: String, val returnTo: Screen) : Screen
     data class Trailer(val url: String, val title: String, val returnTo: Screen) : Screen
@@ -138,6 +152,9 @@ private val Screen.base: Screen get() = when (this) {
 }
 
 internal data class BrowseKey(val addonId: String, val path: String?)
+
+/** The answer to "go on, or from the beginning?", and when it was given (null: nothing was asked). */
+private data class StartAnswer(val fromStart: Boolean, val atMs: Long?)
 
 /** Submitted search: Load more repeats this query, not whatever is typed now. */
 private data class SearchResults(
@@ -174,6 +191,13 @@ fun RvahTvApp(
     owner: RvahPlayerOwner,
     packagesDir: File?,
     trustedKeys: List<String>,
+    /** Debug builds: a second folder add-on packages are installed from. */
+    debugPackagesDir: File? = null,
+    /** The way to the companion app, for releases an add-on has it stream. */
+    companion: CompanionChannel = CompanionChannel { _, _ -> CompanionAnswer.Missing },
+    /** Debug builds: a release to play at once, and what to call when it was taken. */
+    debugPlay: DebugPlay? = null,
+    onDebugPlayTaken: () -> Unit = {},
 ) {
     ArtworkLoader()
     val preview = remember { TrailerPreview() }
@@ -200,7 +224,9 @@ fun RvahTvApp(
             val failed = startupError
             CompositionLocalProvider(LocalTrailerPreview provides preview, LocalClearRoot provides clearRoot) {
                 when {
-                    ready != null -> AppNavigation(ready, owner, packagesDir, trustedKeys)
+                    ready != null -> AppNavigation(
+                        ready, owner, packagesDir, debugPackagesDir, trustedKeys, companion, debugPlay, onDebugPlayTaken,
+                    )
                     failed != null -> Page("RVAH could not start") { Body(failed, ErrorText) }
                     else -> Page("RVAH") { Body("Starting…") }
                 }
@@ -229,12 +255,23 @@ private fun AppNavigation(
     core: AndroidCore,
     owner: RvahPlayerOwner,
     packagesDir: File?,
+    debugPackagesDir: File?,
     trustedKeys: List<String>,
+    companion: CompanionChannel,
+    debugPlay: DebugPlay?,
+    onDebugPlayTaken: () -> Unit,
 ) {
     var screen by remember { mutableStateOf<Screen>(Screen.Home) }
     var addons by remember { mutableStateOf<List<AddonRecord>>(emptyList()) }
     var addonsError by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableStateOf(0) }
+    // The app's own settings, and whether an enabled add-on may use the
+    // companion app: only then is there anything of theirs to show.
+    val context = LocalContext.current
+    val settings = remember { AppSettings(PreferenceFlags(context)) }
+    owner.streamDetails = { settings.streamDetails }
+    var companionWanted by remember { mutableStateOf(false) }
+    var addonsListed by remember { mutableStateOf(false) }
     // Loaded pages live here rather than in their screens, so Back from the
     // player or a subdirectory shows them again with the opened row focused.
     val browsed = remember { mutableStateMapOf<BrowseKey, Listing<CatalogEntry>>() }
@@ -253,10 +290,13 @@ private fun AppNavigation(
             seedDevSecrets(core)
             val listed = core.addons()
             // RVAH Discover folds in the add-ons it nests.
-            if (absorbComponents(core, listed)) core.addons() else listed
+            (if (absorbComponents(core, listed)) core.addons() else listed) to core.wantsCompanion()
         }
-            .onSuccess {
-                addons = it
+            .onSuccess { (listed, wanted) ->
+                addons = listed
+                addonsListed = true
+                companionWanted = wanted
+                owner.companionWanted = wanted
                 addonsError = null
             }
             .onFailure { addonsError = it.userMessage() }
@@ -265,6 +305,8 @@ private fun AppNavigation(
     var searchBack by remember { mutableStateOf<Screen?>(null) }
     // The last source search, kept while its releases play.
     var sources by remember { mutableStateOf<SourcesState?>(null) }
+    // What was answered to "go on, or from the beginning?", for the releases listed now.
+    val startAnswers = remember { StartAnswers() }
     // The home screen's tabs and boards, kept while titles are open; the
     // add-ons' top levels are listed again when the add-ons change.
     val home = remember(addons.map { it.id to it.status }) { HomeState() }
@@ -273,6 +315,7 @@ private fun AppNavigation(
     val goHome = {
         refresh++
         searchBack = null
+        sources?.dropAhead(companion)
         sources = null
         screen = Screen.Home
     }
@@ -280,6 +323,44 @@ private fun AppNavigation(
         addons.firstOrNull { it.status == "enabled" && capability in it.capabilities }
     }
     val hasDetails: (String) -> Boolean = { id -> addons.any { it.id == id && "details" in it.capabilities } }
+    // A debug build told to play a release: through the first enabled debrid
+    // add-on, with no list behind it. Each request is a title of its own, so
+    // that none resumes where another stopped, unless it names its title.
+    LaunchedEffect(debugPlay, addonsListed, addons) {
+        val request = debugPlay ?: return@LaunchedEffect
+        if (!addonsListed) return@LaunchedEffect
+        onDebugPlayTaken()
+        val debrid = enabledWith("debrid")
+        if (debrid == null) {
+            Log.i("rvah", "play: failed: no debrid add-on is enabled")
+            return@LaunchedEffect
+        }
+        owner.stop()
+        sources?.dropAhead(companion)
+        val target = SourcesTarget(
+            titleAddonId = debrid.id,
+            titleItemId = request.titleItemId,
+            heading = request.name,
+            query = SourceQuery(null, request.name, null, request.season, request.episode),
+            runtimeSecs = request.runtimeSecs,
+        )
+        val releases = request.infoHashes.mapIndexed { index, hash ->
+            ReleaseRecord(if (index == 0) request.name else "${request.name}.${index + 1}", hash, null, null, null, emptyList())
+        }
+        // Several hashes are a list behind the player, as a sources list is.
+        sources = if (releases.size > 1) SourcesState(target).apply { show(releases, emptyMap()) } else null
+        screen = Screen.Player(
+            addonId = target.titleAddonId,
+            itemId = target.titleItemId,
+            title = request.name,
+            returnTo = Screen.Home,
+            release = ReleasePick(debrid.id, releases.first(), target),
+            requestedAtMs = request.requestedAtMs,
+            // A start timed from adb has no question in its way, unless it
+            // names a title to go on with.
+            ask = request.title != null,
+        )
+    }
     // A title opens its details page when its add-on has them; else it plays.
     val open: (String, String, String, Screen) -> Unit = { addonId, itemId, title, from ->
         screen = if (hasDetails(addonId)) {
@@ -336,6 +417,7 @@ private fun AppNavigation(
             onPortableProfile = { screen = Screen.PortableProfile },
             onAddonSettings = { screen = Screen.AddonSettings(it) },
             onBrowse = { screen = Screen.Browse(it.addonId, it.addonName, listFirst = true) },
+            settings = settings.takeIf { companionWanted },
         )
         is Screen.Board -> FolderBoard(
             core = core,
@@ -389,7 +471,11 @@ private fun AppNavigation(
                     val scrobble = details.tmdbId?.let {
                         ScrobbleTarget(tmdbId = it, imdbId = details.imdbId, season = details.season, episode = details.episode)
                     }
-                    sources = SourcesState(SourcesTarget(current.addonId, details.id, heading, query, scrobble))
+                    // Another list: what the last one had begun before Play is stopped.
+                    sources?.dropAhead(companion)
+                    sources = SourcesState(
+                        SourcesTarget(current.addonId, details.id, heading, query, scrobble, details.runtimeSecs),
+                    )
                     screen = Screen.Sources(returnTo = current)
                 }
             } else {
@@ -424,7 +510,12 @@ private fun AppNavigation(
                             release = ReleasePick(debrid.id, release, state.target),
                         )
                     },
-                    onExit = { screen = current.returnTo },
+                    onExit = {
+                        state.dropAhead(companion)
+                        screen = current.returnTo
+                    },
+                    companion = companion,
+                    prepareAhead = settings.prepareAhead,
                 )
             }
         }
@@ -441,43 +532,82 @@ private fun AppNavigation(
                 if (back != null) screen = back else goHome()
             },
         )
-        is Screen.Player -> PlayerScreen(
-            owner = owner,
-            target = current,
-            prepare = { progress, wanted ->
-                val pick = current.release
-                if (pick == null) {
-                    core.preparePlayback(current.addonId, current.itemId, current.title)
-                } else {
-                    // A release that cannot play hands over to the next one listed.
-                    prepareFirstPlayable(core, pick, sources, current.title, progress, wanted)
+        is Screen.Player -> {
+            // A title started before: go on, or from the beginning? Asked at
+            // once, before anything is prepared; and when the release chosen
+            // does not play, not again for another from the same list.
+            var answer by remember(current) {
+                mutableStateOf(
+                    if (current.ask) {
+                        startAnswers.of(current.addonId, current.itemId, sources)?.let { StartAnswer(it, null) }
+                    } else {
+                        StartAnswer(fromStart = false, atMs = null)
+                    },
+                )
+            }
+            var offer by remember(current) { mutableStateOf<String?>(null) }
+            LaunchedEffect(current) {
+                if (answer == null) {
+                    val saved = onIo { core.resumePositionMs(current.addonId, current.itemId).toLong() }.getOrDefault(0L)
+                    offer = resumeOffer(saved)
+                    if (offer == null) answer = StartAnswer(fromStart = false, atMs = null)
                 }
-            },
-            // When no release plays, back to the list, each one tried marked.
-            onPrepareFailed = current.release?.let { pick ->
-                { message: String ->
-                    sources?.let { state ->
-                        if (pick.release.infoHash !in state.tried) state.failed(pick.release, message)
-                    }
-                    screen = current.returnTo
+            }
+            val chosen = answer
+            if (chosen == null) {
+                offer?.let { goOn ->
+                    ResumeQuestion(
+                        title = current.title,
+                        goOn = goOn,
+                        onAnswer = { fromStart ->
+                            startAnswers.give(current.addonId, current.itemId, sources, fromStart)
+                            answer = StartAnswer(fromStart, SystemClock.elapsedRealtime())
+                        },
+                        onBack = { screen = current.returnTo },
+                    )
                 }
-            },
-            // A release names its title, so subtitles add-ons can look for it.
-            online = current.release
-                ?.takeIf { addons.any { it.status == "enabled" && "subtitles" in it.capabilities } }
-                ?.let { pick ->
-                    OnlineSubtitles {
-                        // Named after the release that plays, which may not be the one chosen.
-                        val name = (sources?.playing ?: pick.release).name
-                        core.subtitles(pick.target.query, name, listOf(PREFERRED_LANGUAGE))
-                            .map { it.toSubtitleSpec() }
-                    }
-                },
-            onExit = {
-                owner.stop()
-                screen = current.returnTo
-            },
-        )
+            } else {
+                PlayerScreen(
+                    owner = owner,
+                    // A start is timed from the answer, not from the question.
+                    target = remember(current, chosen) { chosen.atMs?.let { current.copy(requestedAtMs = it) } ?: current },
+                    fromStart = chosen.fromStart,
+                    onPlays = { startAnswers.played(current.addonId, current.itemId) },
+                    prepare = { request, progress, wanted, tryBegan ->
+                        // A release that cannot play hands over to the next one listed.
+                        prepareForPlayer(
+                            core, current.addonId, current.itemId, current.title, current.release, sources, request,
+                            progress, wanted, companion, { owner.companionStream }, tryBegan,
+                        )
+                    },
+                    companion = companion,
+                    // On the queue the next Play waits for: its stream is stopped before another is begun.
+                    abandon = { prepared -> RealAheadQueue.run { abandonPrepared(prepared, core, companion) } },
+                    // When no release plays, back to the list, each one tried marked.
+                    onPrepareFailed = current.release?.let { pick ->
+                        { message: String, ofRelease: Boolean ->
+                            prepareFailed(sources, pick.release, message, ofRelease)
+                            screen = current.returnTo
+                        }
+                    },
+                    // A release names its title, so subtitles add-ons can look for it.
+                    online = current.release
+                        ?.takeIf { addons.any { it.status == "enabled" && "subtitles" in it.capabilities } }
+                        ?.let { pick ->
+                            OnlineSubtitles {
+                                // Named after the release that plays, which may not be the one chosen.
+                                val name = (sources?.playing ?: pick.release).name
+                                core.subtitles(pick.target.query, name, listOf(PREFERRED_LANGUAGE))
+                                    .map { it.toSubtitleSpec() }
+                            }
+                        },
+                    onExit = {
+                        owner.stop()
+                        screen = current.returnTo
+                    },
+                )
+            }
+        }
         is Screen.AddonSettings -> AddonSettingsScreen(
             core = core,
             addon = current.addon,
@@ -508,6 +638,7 @@ private fun AppNavigation(
         Screen.Install -> InstallScreen(
             core = core,
             packagesDir = packagesDir,
+            debugPackagesDir = debugPackagesDir,
             trustedKeys = trustedKeys,
             onInstalled = { refresh++ },
             onExit = goHome,
@@ -768,34 +899,127 @@ private fun SearchScreen(
 private fun PlayerScreen(
     owner: RvahPlayerOwner,
     target: Screen.Player,
+    /** The person chose to start from the beginning, not where the title was left. */
+    fromStart: Boolean,
+    /** Hears each time something prepared is handed to the player. */
+    onPlays: () -> Unit,
     /**
      * Resolve what to play (on an IO thread), saying what it is doing
-     * meanwhile; `wanted` turns false once the player is left.
+     * meanwhile; `wanted` turns false once the player is left, and
+     * `tryBegan` hears the start of every release's try. The request says
+     * why it is asked: at first, after a start that failed, or for a stream
+     * that was lost.
      */
-    prepare: (progress: (String) -> Unit, wanted: () -> Boolean) -> NativePreparedPlayback,
-    /** When set, a failure to prepare goes here instead of the player's status. */
-    onPrepareFailed: ((String) -> Unit)?,
+    prepare: (
+        request: StartRequest,
+        progress: (String) -> Unit,
+        wanted: () -> Boolean,
+        tryBegan: () -> Unit,
+    ) -> NativePreparedPlayback,
+    /**
+     * When set, a failure to prepare goes here instead of the player's
+     * status, with whether it is a verdict on the release chosen.
+     */
+    onPrepareFailed: ((message: String, ofRelease: Boolean) -> Unit)?,
     /** Finds subtitles online for what plays, when an add-on can. */
     online: OnlineSubtitles?,
     onExit: () -> Unit,
+    /** Asked where a companion stream's start stands, until its first picture. */
+    companion: CompanionChannel,
+    /** Ends what was prepared when this screen was left before it could play it. */
+    abandon: (NativePreparedPlayback) -> Unit,
 ) {
     var started by remember(target) { mutableStateOf(false) }
     var resolving by remember(target) { mutableStateOf("Resolving video…") }
+    // Whether what plays has shown itself yet: until then the screen is kept on.
+    var pictured by remember(target) { mutableStateOf(false) }
+    // Debug builds time a start: each step with the milliseconds since Play.
+    val log = { what: String ->
+        if (BuildConfig.DEBUG) Log.i("rvah", "play: $what after ${SystemClock.elapsedRealtime() - target.requestedAtMs} ms")
+    }
+    // A companion stream is opened as soon as its file is known, and the
+    // player then waits for its first seconds: the companion says how far
+    // that is, until the first picture.
+    var starting by remember(target) { mutableStateOf<String?>(null) }
     // A web source plays in the web player, not Media3.
     var web by remember(target) { mutableStateOf<NativePreparedPlayback?>(null) }
     LaunchedEffect(target) {
         val job = coroutineContext.job
-        onIo { prepare({ resolving = it }, { job.isActive }) }.onSuccess {
-            started = true
-            if (it.isWeb) {
-                web = it
-            } else {
-                owner.play(it.toSpec(), scrobble = target.release?.target?.scrobble, online = online)
-            }
-        }.onFailure { error ->
-            val message = error.userMessage()
-            if (onPrepareFailed != null) onPrepareFailed(message) else owner.fail(message)
-        }
+        // The rules are superviseStart's; this is the player and the screen it works on.
+        superviseStart(
+            object : StartHost {
+                override fun nowMs() = SystemClock.elapsedRealtime()
+
+                override suspend fun prepare(request: StartRequest, tryBegan: () -> Unit): NativePreparedPlayback =
+                    onIoOwned(abandon) {
+                        prepare(
+                            request,
+                            { if (it != resolving) log("waiting \"$it\""); resolving = it },
+                            { job.isActive },
+                            {
+                                owner.tryBeganAtMs = SystemClock.elapsedRealtime()
+                                tryBegan()
+                            },
+                        )
+                    }.getOrThrow()
+
+                override fun play(prepared: NativePreparedPlayback, resumeAtMs: Long?) {
+                    val spec = prepared.toSpec().let {
+                        it.copy(resumePositionMs = startPositionMs(it.resumePositionMs, fromStart, resumeAtMs))
+                    }
+                    onPlays()
+                    owner.play(
+                        spec,
+                        scrobble = target.release?.target?.scrobble,
+                        online = online,
+                        requestedAtMs = target.requestedAtMs,
+                    )
+                }
+
+                override fun stop() = owner.stop()
+
+                override suspend fun status(stream: String): CompanionAnswer =
+                    onIo { companion.call("status", stream) }.getOrElse { CompanionAnswer.Failed(it.javaClass.simpleName) }
+
+                override val hasPicture get() = owner.ui.isPlaying || owner.ui.ready
+                override val failed get() = owner.ui.failure != null
+                override val positionMs get() = owner.player.currentPosition
+
+                override suspend fun failureOrResume() {
+                    var wasPlaying = owner.ui.isPlaying
+                    snapshotFlow { (owner.ui.failure != null) to owner.ui.isPlaying }.first { (failed, playing) ->
+                        val resumed = playing && !wasPlaying
+                        wasPlaying = playing
+                        failed || resumed
+                    }
+                }
+
+                override fun preparing(line: String?) {
+                    started = false
+                    pictured = false
+                    line?.let { resolving = it }
+                }
+
+                override fun handedOver() {
+                    started = true
+                }
+
+                override fun waiting(line: String?) {
+                    starting = line
+                }
+
+                override fun web(prepared: NativePreparedPlayback) {
+                    web = prepared
+                }
+
+                override fun ended(message: String, ofRelease: Boolean) {
+                    if (onPrepareFailed != null) onPrepareFailed(message, ofRelease) else owner.fail(message)
+                }
+
+                override fun said(what: String) = log(what)
+            },
+            target.requestedAtMs,
+        )
     }
     web?.let { page ->
         // However the web player is left, its session ends with it.
@@ -812,6 +1036,16 @@ private fun PlayerScreen(
     var touched by remember(target) { mutableStateOf(0) }
     var menu by remember(target) { mutableStateOf<TrackMenu?>(null) }
     val autoHide = controlsAutoHide(started, ui.isPlaying, ui.failure != null) && menu == null
+    // A failure is said even when the controls had gone: not a black screen.
+    LaunchedEffect(ui.failure) { if (ui.failure != null) controls = true }
+    // No screensaver over a start or a film.
+    LaunchedEffect(ui.isPlaying, ui.ready) { if (ui.isPlaying || ui.ready) pictured = true }
+    val view = LocalView.current
+    val awake = keepsScreenOn(pictured, ui.isPlaying, ui.failure != null)
+    DisposableEffect(view, awake) {
+        view.keepScreenOn = awake
+        onDispose { view.keepScreenOn = false }
+    }
     LaunchedEffect(controls, touched, autoHide) {
         if (controls && autoHide) {
             delay(CONTROLS_HIDE_AFTER_MS)
@@ -895,6 +1129,19 @@ private fun PlayerScreen(
                 }
             }
         }
+        // What a companion stream is doing, when the person has it shown: on
+        // whatever the controls do, and under them.
+        if (ui.debug.isNotEmpty()) Column(
+            Modifier
+                .align(Alignment.TopStart)
+                .padding(24.dp)
+                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        ) {
+            ui.debug.forEach { line ->
+                Text(line, color = Secondary, fontSize = 12.sp, lineHeight = 15.sp, fontFamily = FontFamily.Monospace)
+            }
+        }
         if (controls) Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(40.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -904,10 +1151,10 @@ private fun PlayerScreen(
             val status = when {
                 failure != null -> failure
                 !started -> resolving
-                else -> ui.status
+                else -> starting ?: ui.status
             }
             if (status.isNotEmpty()) Text(status, color = if (failure != null) ErrorText else Secondary)
-            if (BuildConfig.DEBUG && started) Text(bufferLine(ui.bufferedAheadMs, owner.bufferPlan), color = Secondary)
+            if (BuildConfig.DEBUG && started) Text(bufferLine(ui.bufferedAheadMs, owner.bufferBytes, ui.stalls, ui.stalledMs), color = Secondary)
             Spacer(Modifier.height(12.dp))
             menu?.let { open ->
                 TrackMenuList(open, trackMenuRows(open, ui, owner, open = { menu = it }, close = closeMenu))
@@ -1223,6 +1470,7 @@ private fun Retry(problem: String, focus: FocusRequester, onRetry: () -> Unit) {
 private fun InstallScreen(
     core: AndroidCore,
     packagesDir: File?,
+    debugPackagesDir: File?,
     trustedKeys: List<String>,
     onInstalled: () -> Unit,
     onExit: () -> Unit,
@@ -1235,7 +1483,7 @@ private fun InstallScreen(
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(rescan) {
-        packages = withContext(Dispatchers.IO) { findPackages(packagesDir) }
+        packages = withContext(Dispatchers.IO) { findPackages(packagesDir, debugPackagesDir) }
     }
     BackHandler { if (preview != null) preview = null else onExit() }
 
@@ -1274,6 +1522,7 @@ private fun InstallScreen(
             Body("Copy a signed package and its .sig file to:", Secondary)
             Body(packagesDir?.absolutePath ?: "(app storage unavailable)")
             Body("for example: adb push real-debrid.rvah real-debrid.rvah.sig <that folder>", Secondary)
+            debugPackagesDir?.let { Body("A debug build also looks in ${it.absolutePath}", Secondary) }
             val first = rememberInitialFocus(packages.size)
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(onClick = { rescan++ }, modifier = if (packages.isEmpty()) Modifier.focusRequester(first) else Modifier) {
@@ -1320,6 +1569,7 @@ private fun ConsentPanel(
     Body("• store up to ${formatBytes(preview.storageBytes.toLong())}")
     Body("• read secrets: ${preview.secrets.joinToString().ifEmpty { "none" }}")
     if (preview.web) Body("• open web pages full screen")
+    if (preview.companion) Body("• start streams through the RVAH Tor app")
     val approve = rememberInitialFocus(preview.permissionHash)
     Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
         Button(onClick = { if (!busy) onApprove() }, modifier = Modifier.focusRequester(approve)) {
@@ -1348,13 +1598,29 @@ private fun DiagnosticsScreen(core: AndroidCore, onExit: () -> Unit) {
         when {
             loaded == null -> Body("Loading…")
             loaded.isEmpty() -> Body("No diagnostic events.")
+            // Each event takes focus: on a TV a list scrolls by moving the
+            // focus through it, and plain text gave the D-pad nothing to
+            // move to below Refresh.
             else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(loaded) { event ->
                     val source = event.addonId?.let { " · $it" }.orEmpty()
-                    Body(
-                        "${event.level}$source · ${event.code}: ${event.message}",
-                        if (event.level == "error") ErrorText else Secondary,
-                    )
+                    var focused by remember { mutableStateOf(false) }
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { focused = it.isFocused }
+                            .focusable()
+                            .background(
+                                if (focused) Color.White.copy(alpha = 0.12f) else Color.Transparent,
+                                RoundedCornerShape(6.dp),
+                            )
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Body(
+                            "${event.level}$source · ${event.code}: ${event.message}",
+                            if (event.level == "error") ErrorText else Secondary,
+                        )
+                    }
                 }
             }
         }
@@ -1372,6 +1638,20 @@ internal suspend fun <T> onIo(block: () -> T): Result<T> = try {
     throw cancelled
 } catch (error: Throwable) {
     Result.failure(error)
+}
+
+/**
+ * [onIo] for a block that makes something somebody must end. When the
+ * caller is cancelled in the moment the block finishes, its result is
+ * discarded and the caller never sees it: [abandon] gets it then.
+ */
+internal suspend fun <T : Any> onIoOwned(abandon: (T) -> Unit, block: () -> T): Result<T> {
+    val made = java.util.concurrent.atomic.AtomicReference<T?>()
+    try {
+        return onIo { block().also(made::set) }.also { made.set(null) }
+    } finally {
+        made.getAndSet(null)?.let(abandon)
+    }
 }
 
 @Composable

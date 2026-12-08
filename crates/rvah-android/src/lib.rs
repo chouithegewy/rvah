@@ -62,6 +62,46 @@ pub trait AndroidSecretStore: Send + Sync {
     fn list(&self, prefix: String) -> Vec<String>;
 }
 
+/// What the companion app answered a control call.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum CompanionAnswer {
+    /// Its answer, which is JSON text.
+    Json {
+        json: String,
+    },
+    /// It is not installed, or it does not accept this app.
+    Missing,
+    Failed {
+        reason: String,
+    },
+}
+
+/// The way to the companion app (RVAH Tor), which the app implements with
+/// one call to the companion's content provider. `method` and `arg` are the
+/// companion's own control call. Add-ons reach it only through the host,
+/// which decides who may ask what.
+#[uniffi::export(callback_interface)]
+pub trait AndroidCompanion: Send + Sync {
+    fn call(&self, method: String, arg: String) -> CompanionAnswer;
+}
+
+/// Where the companion app serves a stream; the stream id follows.
+pub const COMPANION_STREAM_URI_PREFIX: &str = "content://com.rvah.tor.stream/stream/";
+
+struct CompanionBridge(Arc<dyn AndroidCompanion>);
+
+impl rvah_addon_host::Companion for CompanionBridge {
+    fn call(&self, method: &str, arg: &str) -> Result<String, rvah_addon_host::CompanionError> {
+        match self.0.call(method.to_string(), arg.to_string()) {
+            CompanionAnswer::Json { json } => Ok(json),
+            CompanionAnswer::Missing => Err(rvah_addon_host::CompanionError::Missing),
+            CompanionAnswer::Failed { reason } => {
+                Err(rvah_addon_host::CompanionError::Failed(reason))
+            }
+        }
+    }
+}
+
 /// Kotlin's view of a sources search still running: the releases found so
 /// far, best first, each report replacing the last.
 #[uniffi::export(callback_interface)]
@@ -138,6 +178,8 @@ pub struct InstallPreview {
     pub secrets: Vec<String>,
     /// It may open web pages full screen in the web player.
     pub web: bool,
+    /// It may start streams through the companion app.
+    pub companion: bool,
     /// The trusted key (hex) whose signature verified.
     pub signer_key_hex: String,
     pub permission_hash: String,
@@ -311,6 +353,8 @@ pub struct ReleaseRecord {
     pub size_bytes: Option<u64>,
     pub seeders: Option<u32>,
     pub origin: Option<String>,
+    /// The trackers the release came with, if any.
+    pub trackers: Vec<String>,
 }
 
 impl From<rvah_addon_sdk::Release> for ReleaseRecord {
@@ -321,6 +365,7 @@ impl From<rvah_addon_sdk::Release> for ReleaseRecord {
             size_bytes: r.size_bytes,
             seeders: r.seeders,
             origin: r.origin,
+            trackers: r.trackers,
         }
     }
 }
@@ -333,6 +378,7 @@ impl From<ReleaseRecord> for rvah_addon_sdk::Release {
             size_bytes: r.size_bytes,
             seeders: r.seeders,
             origin: r.origin,
+            trackers: r.trackers,
         }
     }
 }
@@ -453,6 +499,9 @@ pub enum NativeProtocol {
     Dash,
     /// A web page for the web player, not Media3.
     Web,
+    /// A stream the companion app prepared: a file Media3 reads through
+    /// the companion's content provider, once the stream has started.
+    Companion,
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -504,19 +553,32 @@ pub struct NativePreparedPlayback {
     pub subtitle: Option<String>,
     /// Hosts the web player must never block (web sources only).
     pub never_block: Vec<String>,
+    /// The companion's id for the stream, for a companion source: what the
+    /// app asks the companion's status for, and stops when playback ends.
+    pub companion_stream: Option<String>,
 }
 
 impl From<PreparedPlayback> for NativePreparedPlayback {
-    fn from(value: PreparedPlayback) -> Self {
+    fn from(mut value: PreparedPlayback) -> Self {
         let protocol = match value.source.protocol {
             Protocol::Hls => NativeProtocol::Hls,
             Protocol::Dash => NativeProtocol::Dash,
             Protocol::Http | Protocol::Https => NativeProtocol::Progressive,
             Protocol::Web => NativeProtocol::Web,
+            Protocol::Companion => NativeProtocol::Companion,
             Protocol::File | Protocol::Veilid => {
                 unreachable!("file and unadapted Veilid sources are rejected by the core")
             }
         };
+        // The add-on named a stream; where it is read is the host's to say.
+        let companion_stream = (value.source.protocol == Protocol::Companion).then(|| {
+            Protocol::companion_stream_id(&value.source.url)
+                .expect("the core validated the companion reference")
+                .to_string()
+        });
+        if let Some(id) = &companion_stream {
+            value.source.url = format!("{COMPANION_STREAM_URI_PREFIX}{id}");
+        }
         let subtitles = value
             .subtitles
             .into_iter()
@@ -537,6 +599,7 @@ impl From<PreparedPlayback> for NativePreparedPlayback {
             title: value.display.title,
             subtitle: value.display.subtitle,
             never_block: value.source.never_block,
+            companion_stream,
         }
     }
 }
@@ -624,6 +687,7 @@ pub struct AndroidCore {
     db: Arc<Database>,
     vault: Arc<dyn SecretVault>,
     manager: AddonManager,
+    companion: Arc<dyn rvah_addon_host::Companion>,
 }
 
 impl AndroidCore {
@@ -653,7 +717,10 @@ impl AndroidCore {
     pub fn open(
         data_dir: String,
         secrets: Box<dyn AndroidSecretStore>,
+        companion: Box<dyn AndroidCompanion>,
     ) -> Result<Arc<Self>, AndroidCoreError> {
+        let companion: Arc<dyn rvah_addon_host::Companion> =
+            Arc::new(CompanionBridge(Arc::from(companion)));
         let data_dir = std::path::PathBuf::from(data_dir);
         std::fs::create_dir_all(&data_dir).map_err(|error| AndroidCoreError::Storage {
             reason: error.to_string(),
@@ -681,7 +748,7 @@ impl AndroidCore {
             })?
         {
             let dir = core.manager.install_dir(&addon.id, &addon.version);
-            match load_wasmi_runtime(&dir, &db, &vault) {
+            match load_wasmi_runtime(&dir, &db, &vault, &companion) {
                 Ok((runtime, host)) => core.register_runtime(addon.id, runtime, host),
                 // Keep starting; the add-on simply stays unusable, and the
                 // reason is visible on the Diagnostics screen.
@@ -701,7 +768,31 @@ impl AndroidCore {
             db,
             vault,
             manager,
+            companion,
         }))
+    }
+
+    /// Whether some enabled add-on may use the companion app: the app
+    /// keeps the companion's Tor running while that is so and RVAH is in
+    /// front.
+    pub fn wants_companion(&self) -> bool {
+        let Ok(addons) = self.db.list_addons() else {
+            return false;
+        };
+        addons
+            .into_iter()
+            .filter(|addon| addon.status == rvah_data::AddonStatus::Enabled)
+            .any(|addon| {
+                read_manifest(&self.manager.install_dir(&addon.id, &addon.version))
+                    .is_ok_and(|manifest| manifest.permissions.companion)
+            })
+    }
+
+    /// Whether the installed add-on `addon_id` declared the companion
+    /// permission: releases played through it may be companion streams.
+    pub fn addon_declares_companion(&self, addon_id: String) -> bool {
+        self.installed_manifest(&addon_id)
+            .is_ok_and(|manifest| manifest.permissions.companion)
     }
 
     pub fn addons(&self) -> Result<Vec<AddonRecord>, AndroidCoreError> {
@@ -861,6 +952,7 @@ impl AndroidCore {
             storage_bytes: manifest.permissions.storage_bytes,
             secrets: manifest.permissions.secrets.clone(),
             web: manifest.permissions.web,
+            companion: manifest.permissions.companion,
             signer_key_hex,
             permission_hash: manifest.permission_hash(),
             is_update,
@@ -901,7 +993,7 @@ impl AndroidCore {
             reason: error.to_string(),
         })?;
         let dir = self.manager.install_dir(&installed.id, &installed.version);
-        let (runtime, host) = load_wasmi_runtime(&dir, &self.db, &self.vault)?;
+        let (runtime, host) = load_wasmi_runtime(&dir, &self.db, &self.vault, &self.companion)?;
         self.core()
             .register_runtime(installed.id.clone(), runtime, host);
         self.addons()?
@@ -1049,6 +1141,17 @@ impl AndroidCore {
             .map_err(playback_error)
     }
 
+    /// Where a title would go on from, in milliseconds: zero when it was
+    /// never started, was watched to its end, or cannot be read. Asked
+    /// before playback is prepared, so the person can choose to start from
+    /// the beginning instead.
+    pub fn resume_position_ms(&self, addon_id: String, item_id: String) -> u64 {
+        self.core()
+            .resume_position_secs(&addon_id, &item_id)
+            .map(|secs| (secs.max(0.0) * 1000.0) as u64)
+            .unwrap_or(0)
+    }
+
     /// `title` is the catalog title the user selected, shown in the media
     /// session instead of the resolver's item id.
     pub fn prepare_playback(
@@ -1125,6 +1228,7 @@ impl AndroidCore {
         release: ReleaseRecord,
         season: Option<u32>,
         episode: Option<u32>,
+        runtime_secs: Option<u32>,
         title_addon_id: String,
         title_item_id: String,
         title: Option<String>,
@@ -1135,6 +1239,7 @@ impl AndroidCore {
                 &release.into(),
                 season,
                 episode,
+                runtime_secs,
                 (&title_addon_id, &title_item_id),
                 PlaybackCapabilities::android_tv(),
             )
@@ -1461,6 +1566,7 @@ fn load_wasmi_runtime(
     dir: &std::path::Path,
     db: &Arc<Database>,
     vault: &Arc<dyn SecretVault>,
+    companion: &Arc<dyn rvah_addon_host::Companion>,
 ) -> Result<RuntimePair, AndroidCoreError> {
     let manifest = read_manifest(dir)?;
     if !manifest.addon.entry.ends_with(".wasm") {
@@ -1493,7 +1599,10 @@ fn load_wasmi_runtime(
         Box::new(rvah_net::HttpTransport::default()),
         REQUEST_QUOTA,
     )
-    .with_resolver(Box::new(rvah_net::SystemResolver));
+    .with_resolver(Box::new(rvah_net::SystemResolver))
+    // Every add-on gets the way to the companion; the bridge lets only
+    // those with the permission use it.
+    .with_companion(Arc::clone(companion));
     Ok((Box::new(runtime), Arc::new(host)))
 }
 
@@ -1721,6 +1830,95 @@ mod tests {
         assert_eq!(native.never_block, vec!["cdn.example.net".to_string()]);
     }
 
+    fn prepared(source: rvah_addon_sdk::PlayableSource) -> PreparedPlayback {
+        PreparedPlayback {
+            session_id: PlaybackSessionId(9),
+            source,
+            resume_position_secs: 0.0,
+            subtitles: Vec::new(),
+            display: rvah_core::PlaybackDisplayMetadata {
+                title: "Fixture".into(),
+                subtitle: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_companion_source_becomes_the_companions_own_address() {
+        // The add-on named a stream; only the host knows where it is read.
+        let mut source = rvah_testkit::mp4_source("rvah+companion://stream/0123456789abcdef");
+        source.protocol = Protocol::Companion;
+        let native = NativePreparedPlayback::from(prepared(source));
+        assert!(matches!(native.protocol, NativeProtocol::Companion));
+        assert_eq!(
+            native.url,
+            "content://com.rvah.tor.stream/stream/0123456789abcdef"
+        );
+        assert_eq!(native.companion_stream.as_deref(), Some("0123456789abcdef"));
+        // Any other source has no companion stream.
+        let native = NativePreparedPlayback::from(prepared(rvah_testkit::mp4_source(
+            "https://cdn.example.com/film.mp4",
+        )));
+        assert_eq!(native.companion_stream, None);
+        assert_eq!(native.url, "https://cdn.example.com/film.mp4");
+    }
+
+    #[test]
+    fn the_apps_answers_reach_the_add_on_host_as_they_are() {
+        struct Scripted(Mutex<Vec<CompanionAnswer>>, Mutex<Vec<(String, String)>>);
+        impl AndroidCompanion for Scripted {
+            fn call(&self, method: String, arg: String) -> CompanionAnswer {
+                self.1.lock().unwrap().push((method, arg));
+                self.0.lock().unwrap().remove(0)
+            }
+        }
+        let app = Arc::new(Scripted(
+            Mutex::new(vec![
+                CompanionAnswer::Json {
+                    json: "{\"stream_id\":\"0123456789abcdef\"}".into(),
+                },
+                CompanionAnswer::Missing,
+                CompanionAnswer::Failed {
+                    reason: "the provider threw".into(),
+                },
+            ]),
+            Mutex::new(Vec::new()),
+        ));
+        let bridge = CompanionBridge(app.clone());
+        use rvah_addon_host::{Companion, CompanionError};
+        assert_eq!(
+            bridge.call("prepare", "{}"),
+            Ok("{\"stream_id\":\"0123456789abcdef\"}".to_string())
+        );
+        assert_eq!(bridge.call("status", "x"), Err(CompanionError::Missing));
+        assert_eq!(
+            bridge.call("status", "x"),
+            Err(CompanionError::Failed("the provider threw".into()))
+        );
+        assert_eq!(
+            app.1.lock().unwrap()[0],
+            ("prepare".to_string(), "{}".to_string())
+        );
+    }
+
+    #[test]
+    fn trackers_cross_the_boundary_both_ways() {
+        let release = rvah_addon_sdk::Release {
+            name: "A.Film.2026".into(),
+            info_hash: "a".repeat(40),
+            size_bytes: Some(1),
+            seeders: None,
+            origin: None,
+            trackers: vec![
+                "https://tracker.invalid/announce".into(),
+                "https://other.invalid/announce".into(),
+            ],
+        };
+        let record = ReleaseRecord::from(release.clone());
+        assert_eq!(record.trackers, release.trackers);
+        assert_eq!(rvah_addon_sdk::Release::from(record), release);
+    }
+
     #[test]
     fn source_conversion_maps_protocol_headers_subtitles_and_resume() {
         let mut source = rvah_testkit::mp4_source("https://cdn.example.com/master.m3u8");
@@ -1791,6 +1989,14 @@ mod tv_flow_tests {
                 .filter(|key| key.starts_with(&prefix))
                 .cloned()
                 .collect()
+        }
+    }
+
+    /// A device without the companion app.
+    struct NoCompanion;
+    impl AndroidCompanion for NoCompanion {
+        fn call(&self, _method: String, _arg: String) -> CompanionAnswer {
+            CompanionAnswer::Missing
         }
     }
 
@@ -1869,10 +2075,14 @@ genres = { type = "list", default = "Anime,Drama", enum = ["Anime", "Drama", "Sc
     }
 
     fn fixture_with(page: &str) -> Fixture {
+        fixture_from(MANIFEST, page)
+    }
+
+    fn fixture_from(manifest: &str, page: &str) -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("addon");
         std::fs::create_dir(&src).unwrap();
-        std::fs::write(src.join("manifest.toml"), MANIFEST).unwrap();
+        std::fs::write(src.join("manifest.toml"), manifest).unwrap();
         std::fs::write(src.join("module.wasm"), module(page)).unwrap();
         let pkg = tmp.path().join("tv.rvah");
         rvah_addon_host::package_dir(&src, &pkg).unwrap();
@@ -1883,6 +2093,7 @@ genres = { type = "list", default = "Anime,Drama", enum = ["Anime", "Drama", "Sc
         let core = AndroidCore::open(
             tmp.path().join("data").display().to_string(),
             Box::new(MemoryStore::default()),
+            Box::new(NoCompanion),
         )
         .unwrap();
         Fixture {
@@ -1896,6 +2107,65 @@ genres = { type = "list", default = "Anime,Drama", enum = ["Anime", "Drama", "Sc
 
     fn installed() -> Fixture {
         installed_with(EMPTY_PAGE)
+    }
+
+    fn install(f: &Fixture) {
+        let keys = vec![f.key_hex.clone()];
+        let preview = f.core.preview_install(f.pkg.clone(), keys.clone()).unwrap();
+        f.core
+            .install_signed(f.pkg.clone(), keys, preview.permission_hash)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_title_started_before_says_its_position_in_milliseconds_and_others_say_zero() {
+        let f = installed();
+        assert_eq!(f.core.resume_position_ms("a.b".into(), "m1".into()), 0);
+        f.core
+            .core()
+            .db()
+            .set_watch_state(&rvah_data::WatchState {
+                addon_id: "a.b".into(),
+                item_id: "m1".into(),
+                position_secs: 754.5,
+                duration_secs: 8000.0,
+                watched: false,
+                last_played_at: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            f.core.resume_position_ms("a.b".into(), "m1".into()),
+            754_500
+        );
+        assert_eq!(f.core.resume_position_ms("a.b".into(), "m2".into()), 0);
+    }
+
+    #[test]
+    fn the_companion_is_wanted_only_by_an_enabled_add_on_that_declares_it() {
+        // Nothing installed, and an add-on without the permission.
+        let plain = fixture();
+        assert!(!plain.core.wants_companion());
+        install(&plain);
+        assert!(!plain.core.wants_companion());
+        // One that declares it: wanted while it is enabled.
+        let manifest = MANIFEST.replace("[permissions]", "[permissions]\ncompanion = true");
+        let f = fixture_from(&manifest, EMPTY_PAGE);
+        let keys = vec![f.key_hex.clone()];
+        let preview = f.core.preview_install(f.pkg.clone(), keys).unwrap();
+        assert!(preview.companion);
+        assert!(!f.core.wants_companion());
+        install(&f);
+        assert!(f.core.wants_companion());
+        // And the app can ask about one add-on: the one it plays releases through.
+        assert!(f.core.addon_declares_companion(ID.into()));
+        assert!(!f
+            .core
+            .addon_declares_companion("com.example.missing".into()));
+        assert!(!plain.core.addon_declares_companion(ID.into()));
+        f.core.disable_addon(ID.into()).unwrap();
+        assert!(!f.core.wants_companion());
+        f.core.enable_addon(ID.into()).unwrap();
+        assert!(f.core.wants_companion());
     }
 
     fn installed_with(page: &str) -> Fixture {

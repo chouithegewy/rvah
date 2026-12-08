@@ -16,11 +16,17 @@ fun parseTrustedKeys(raw: String): List<String> =
 /** Short, readable fingerprint of a hex key for the consent screen. */
 fun keyFingerprint(hex: String): String = hex.take(16).chunked(4).joinToString(" ")
 
-/** `.rvah` packages in [dir] that have a detached `.sig` next to them, newest first. */
-fun findPackages(dir: File?): List<File> =
-    dir?.listFiles { file -> file.isFile && file.name.endsWith(".rvah") && File(file.path + ".sig").isFile }
-        ?.sortedByDescending { it.lastModified() }
-        .orEmpty()
+/**
+ * `.rvah` packages in [dir], and in [also] when there is one, that have a
+ * detached `.sig` next to them, newest first.
+ */
+fun findPackages(dir: File?, also: File? = null): List<File> =
+    listOfNotNull(dir, also)
+        .flatMap { folder ->
+            folder.listFiles { file -> file.isFile && file.name.endsWith(".rvah") && File(file.path + ".sig").isFile }
+                .orEmpty().asList()
+        }
+        .sortedByDescending { it.lastModified() }
 
 fun formatBytes(bytes: Long): String = when {
     bytes >= 1024 * 1024 -> "${bytes / (1024 * 1024)} MiB"

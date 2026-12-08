@@ -27,6 +27,8 @@ pub struct PlaybackCapabilities {
     pub dash: bool,
     /// Opens web sources in a locked-down web player.
     pub web: bool,
+    /// Plays streams the companion app prepared.
+    pub companion: bool,
 }
 
 impl PlaybackCapabilities {
@@ -36,13 +38,16 @@ impl PlaybackCapabilities {
             hls: true,
             dash: true,
             web: false,
+            companion: false,
         }
     }
 
-    /// Media3 plus the Android TV app's web player.
+    /// Media3 plus the Android TV app's web player and its way to the
+    /// companion app.
     pub const fn android_tv() -> Self {
         Self {
             web: true,
+            companion: true,
             ..Self::media3()
         }
     }
@@ -53,6 +58,16 @@ impl PlaybackCapabilities {
             hls: true,
             dash: backend.supports_dash(),
             web: false,
+            companion: false,
+        }
+    }
+
+    /// What the desktop app plays with `backend`: as [`Self::for_backend`],
+    /// and the companion's streams when there is a way to a companion.
+    pub fn desktop(backend: &impl PlayerBackend, companion: bool) -> Self {
+        Self {
+            companion,
+            ..Self::for_backend(backend)
         }
     }
 
@@ -62,6 +77,7 @@ impl PlaybackCapabilities {
             Protocol::Hls => self.hls,
             Protocol::Dash => self.dash,
             Protocol::Web => self.web,
+            Protocol::Companion => self.companion,
             Protocol::File | Protocol::Veilid => false,
         }
     }

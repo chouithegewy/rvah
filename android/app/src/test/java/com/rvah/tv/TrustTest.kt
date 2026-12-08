@@ -29,6 +29,12 @@ class TrustTest {
         File(dir, "notes.txt").writeText("x")
         assertEquals(listOf("signed.rvah"), findPackages(dir).map { it.name })
         assertEquals(emptyList<File>(), findPackages(null))
+        // A second folder is searched too: a debug build's own, which `run-as` can write.
+        val own = File(dir, "own").apply { mkdirs() }
+        File(own, "pushed.rvah").writeText("x")
+        File(own, "pushed.rvah.sig").writeText("x")
+        assertEquals(setOf("signed.rvah", "pushed.rvah"), findPackages(dir, own).map { it.name }.toSet())
+        assertEquals(listOf("pushed.rvah"), findPackages(null, own).map { it.name })
     }
 
     @Test fun bytesAreHumanReadable() {

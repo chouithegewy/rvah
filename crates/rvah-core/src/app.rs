@@ -86,6 +86,9 @@ impl HostApi for ReportingHost {
     fn releases_found(&self, releases: Vec<Release>) {
         (self.sink)(distinct_releases(releases))
     }
+    fn companion_call(&self, method: &str, arg: &str) -> Result<String, AddonError> {
+        self.inner.companion_call(method, arg)
+    }
 }
 
 /// One runtime call, ready to run without the core.
@@ -624,6 +627,17 @@ impl<B: PlayerBackend> AppCore<B> {
             .collect()
     }
 
+    /// Where a title would go on from, in seconds: the position it was left
+    /// at, or zero when it was never started or was watched to its end.
+    /// Playback is prepared from here; a host that asks first ("go on, or
+    /// from the beginning?") reads it before.
+    pub fn resume_position_secs(&self, addon_id: &str, item_id: &str) -> Result<f64, CoreError> {
+        Ok(match self.db.get_watch_state(addon_id, item_id)? {
+            Some(ws) if !ws.watched && ws.position_secs > 0.0 => ws.position_secs,
+            _ => 0.0,
+        })
+    }
+
     /// Resolve an item and prepare a source for a platform-native player.
     /// No backend command is executed here.
     pub fn prepare_playback(
@@ -681,13 +695,16 @@ impl<B: PlayerBackend> AppCore<B> {
 
     /// Play `release` through a `debrid` add-on. Progress is kept under
     /// `title` (the add-on and item the release is of), so resuming works
-    /// whichever release plays next time.
+    /// whichever release plays next time. `runtime_secs` is the title's
+    /// running time when it is known; the add-on hears it.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_release(
         &mut self,
         debrid_id: &str,
         release: &Release,
         season: Option<u32>,
         episode: Option<u32>,
+        runtime_secs: Option<u32>,
         title: (&str, &str),
         capabilities: PlaybackCapabilities,
     ) -> Result<PreparedPlayback, CoreError> {
@@ -697,6 +714,7 @@ impl<B: PlayerBackend> AppCore<B> {
                 release: release.clone(),
                 season,
                 episode,
+                runtime_secs,
             },
         )?;
         let hash =
@@ -766,9 +784,13 @@ impl<B: PlayerBackend> AppCore<B> {
         // Only an add-on that declared it may have a page opened full screen.
         let may_open_web = sources.iter().any(|s| s.protocol == Protocol::Web)
             && self.installed_manifest(resolver)?.permissions.web;
+        // And only one that declared it may hand over a companion stream.
+        let may_use_companion = sources.iter().any(|s| s.protocol == Protocol::Companion)
+            && self.installed_manifest(resolver)?.permissions.companion;
         let policy = SourcePolicy {
             dash: capabilities.dash,
             web: capabilities.web,
+            companion: capabilities.companion,
         };
         let now = unix_now();
         let mut last_rejection: Option<SourceRejection> = None;
@@ -781,6 +803,10 @@ impl<B: PlayerBackend> AppCore<B> {
             }
             if s.protocol == Protocol::Web && !may_open_web {
                 last_rejection = Some(SourceRejection::WebNotDeclared(resolver.to_string()));
+                return false;
+            }
+            if s.protocol == Protocol::Companion && !may_use_companion {
+                last_rejection = Some(SourceRejection::CompanionNotDeclared(resolver.to_string()));
                 return false;
             }
             match validate_source_with(s, now, policy) {
@@ -804,10 +830,7 @@ impl<B: PlayerBackend> AppCore<B> {
             }
         };
 
-        let start_at = match self.db.get_watch_state(addon_id, item_id)? {
-            Some(ws) if !ws.watched && ws.position_secs > 0.0 => ws.position_secs,
-            _ => 0.0,
-        };
+        let start_at = self.resume_position_secs(addon_id, item_id)?;
 
         let session_id = self
             .tracker()
@@ -911,6 +934,13 @@ impl<B: PlayerBackend> AppCore<B> {
             let _ = self.stop_playback(session_id)?;
         }
         Ok(())
+    }
+
+    /// Whether the installed add-on `addon_id` declared the companion
+    /// permission: releases played through it may be companion streams.
+    pub fn addon_declares_companion(&self, addon_id: &str) -> bool {
+        self.installed_manifest(addon_id)
+            .is_ok_and(|manifest| manifest.permissions.companion)
     }
 
     fn installed_manifest(&self, addon_id: &str) -> Result<Manifest, CoreError> {
@@ -1141,4 +1171,45 @@ pub(crate) fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvah_addon_sdk::{HttpRequest, HttpResponse, LogLevel};
+
+    /// A host whose companion answers, and that does nothing else.
+    struct WithCompanion;
+    impl HostApi for WithCompanion {
+        fn http_fetch(&self, _req: HttpRequest) -> Result<HttpResponse, AddonError> {
+            Err(AddonError::new(AddonErrorCode::PermissionDenied, "no"))
+        }
+        fn setting_get(&self, _key: &str) -> Option<String> {
+            None
+        }
+        fn secret_get(&self, _name: &str) -> Result<Option<String>, AddonError> {
+            Ok(None)
+        }
+        fn storage_get(&self, _key: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn storage_set(&self, _key: &str, _value: &[u8]) -> Result<(), AddonError> {
+            Ok(())
+        }
+        fn storage_delete(&self, _key: &str) {}
+        fn log(&self, _level: LogLevel, _message: &str) {}
+        fn companion_call(&self, method: &str, arg: &str) -> Result<String, AddonError> {
+            Ok(format!("{method}:{arg}"))
+        }
+    }
+
+    #[test]
+    fn a_host_that_reports_releases_passes_companion_calls_on() {
+        // Everything but the releases found so far is the add-on's own host.
+        let host = ReportingHost {
+            inner: Arc::new(WithCompanion),
+            sink: Arc::new(|_| {}),
+        };
+        assert_eq!(host.companion_call("status", "x").unwrap(), "status:x");
+    }
 }

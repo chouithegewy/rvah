@@ -10,6 +10,18 @@ const val DISCOVER_ADDON = "com.rvah.discover"
 private val DISCOVER_COMPONENTS = setOf(TMDB_ADDON, TRAKT_ADDON)
 
 /** One column of a board: a folder's titles, or what a search found. */
+/**
+ * The headings of a board's columns, from each one's title and small print:
+ * one for every column when there are several (a series' seasons, say), and
+ * none for a board of one column, whose name is the screen's title already.
+ */
+fun boardHeadings(columns: List<Pair<String, String?>>): List<String> =
+    if (columns.size < 2) {
+        emptyList()
+    } else {
+        columns.map { (title, tag) -> listOfNotNull(title, tag?.trim()?.takeIf { it.isNotEmpty() }).joinToString(" · ") }
+    }
+
 data class ColumnSpec(
     val addonId: String,
     val title: String,

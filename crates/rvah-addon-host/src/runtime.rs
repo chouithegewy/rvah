@@ -45,6 +45,10 @@ pub enum AddonOp {
         release: Release,
         season: Option<u32>,
         episode: Option<u32>,
+        /// The title's running time in seconds, when it is known. Left out
+        /// otherwise, so the operation reads as it did before the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime_secs: Option<u32>,
     },
     Scrobble {
         action: ScrobbleAction,
@@ -206,8 +210,9 @@ impl AddonRuntime for InProcessRuntime {
                     release,
                     season,
                     episode,
+                    runtime_secs,
                 } => provider
-                    .resolve_release(host.as_ref(), &release, season, episode)
+                    .resolve_release_timed(host.as_ref(), &release, season, episode, runtime_secs)
                     .map(AddonResponse::Resolve),
                 AddonOp::Scrobble {
                     action,
@@ -489,6 +494,36 @@ mod tests {
     }
 
     #[test]
+    fn resolve_release_carries_the_runtime_when_there_is_one() {
+        let op = |runtime_secs| AddonOp::ResolveRelease {
+            release: Release {
+                name: "Film.2026.1080p".into(),
+                info_hash: "b".repeat(40),
+                size_bytes: None,
+                seeders: None,
+                origin: None,
+                trackers: Vec::new(),
+            },
+            season: None,
+            episode: None,
+            runtime_secs,
+        };
+        let with = serde_json::to_value(op(Some(5400))).unwrap();
+        assert_eq!(with["runtime_secs"], 5400);
+        // Left out when it is not known, so an older guest reads what it always read.
+        let without = serde_json::to_value(op(None)).unwrap();
+        assert!(without.get("runtime_secs").is_none(), "{without}");
+        assert_eq!(
+            serde_json::from_value::<AddonOp>(without).unwrap(),
+            op(None)
+        );
+        assert_eq!(
+            serde_json::from_value::<AddonOp>(with).unwrap(),
+            op(Some(5400))
+        );
+    }
+
+    #[test]
     fn sources_and_debrid_need_their_capabilities() {
         let sources = AddonOp::Sources {
             request: SourceRequest {
@@ -507,9 +542,11 @@ mod tests {
                 size_bytes: Some(1),
                 seeders: Some(2),
                 origin: None,
+                trackers: Vec::new(),
             },
             season: None,
             episode: None,
+            runtime_secs: None,
         };
         let rt = InProcessRuntime::new(Arc::new(DetailsProvider), vec![Capability::Details]);
         for op in [sources.clone(), release.clone()] {
@@ -625,9 +662,11 @@ mod tests {
                     size_bytes: None,
                     seeders: None,
                     origin: None,
+                    trackers: Vec::new(),
                 },
                 season: Some(1),
                 episode: Some(2),
+                runtime_secs: None,
             },
             AddonOp::Scrobble {
                 action: ScrobbleAction::Stop,

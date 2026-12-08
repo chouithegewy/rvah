@@ -13,6 +13,13 @@ use serde::Deserialize;
 
 const API: &str = "https://api.themoviedb.org/3";
 const IMAGES: &str = "https://image.tmdb.org/t/p";
+/// The width asked for a poster, a season's poster and an episode's still:
+/// a card on a 1080p screen is up to 400 pixels wide, and the page of a
+/// title shows its poster 480 wide. At 342 (and 300 for a still) they were
+/// stretched and showed the compression.
+const CARD: &str = "w500";
+/// The width asked for a backdrop, which fills the screen behind a title.
+const BACKDROP: &str = "w1280";
 /// TMDB serves up to 500 pages of a list; nobody browses that far.
 const MAX_PAGES: u32 = 50;
 const MAX_TRAILERS: usize = 3;
@@ -177,8 +184,8 @@ fn media_item(kind: Kind, entry: Entry) -> MediaItem {
         synopsis: non_empty(entry.overview),
         rating: score(entry.vote_average, entry.vote_count),
         artwork: Artwork {
-            poster: image("w342", entry.poster_path),
-            fanart: image("w780", entry.backdrop_path),
+            poster: image(CARD, entry.poster_path),
+            fanart: image(BACKDROP, entry.backdrop_path),
             thumb: None,
         },
         provider_ids: BTreeMap::from([("tmdb".to_string(), entry.id.to_string())]),
@@ -583,7 +590,7 @@ fn seasons(host: &dyn Host, id: &str) -> Result<Page, AddonError> {
                     title: season.name,
                     subtitle: (!subtitle.is_empty()).then_some(subtitle),
                     artwork: Artwork {
-                        poster: image("w342", season.poster_path),
+                        poster: image(CARD, season.poster_path),
                         fanart: None,
                         thumb: None,
                     },
@@ -613,8 +620,8 @@ fn episode_item(series: &str, episode: Episode) -> MediaItem {
         synopsis: non_empty(episode.overview),
         rating: score(episode.vote_average, episode.vote_count),
         artwork: Artwork {
-            poster: image("w300", episode.still_path.clone()),
-            fanart: image("w780", episode.still_path),
+            poster: image(CARD, episode.still_path.clone()),
+            fanart: image(BACKDROP, episode.still_path),
             thumb: None,
         },
         provider_ids: BTreeMap::from([("tmdb".to_string(), series.to_string())]),
@@ -664,7 +671,7 @@ fn episode_details(
     let released = non_empty(episode.air_date.clone());
     let mut item = episode_item(id, episode);
     item.id = item_id.to_string();
-    item.artwork.poster = image("w342", show.poster_path);
+    item.artwork.poster = image(CARD, show.poster_path);
     if let Some(imdb) = show.external_ids.imdb_id.filter(|i| !i.is_empty()) {
         item.provider_ids.insert("imdb".into(), imdb);
     }

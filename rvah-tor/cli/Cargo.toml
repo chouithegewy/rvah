@@ -1,0 +1,12 @@
+[package]
+name = "rvah-tor-cli"
+description = "Command line front end for rvah-tor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rvah-tor = { path = "../core" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "macros", "signal"] }
+serde_json = "1.0.154"

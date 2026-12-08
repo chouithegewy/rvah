@@ -17,6 +17,8 @@ data class PlaybackSpec(
     val resumePositionMs: Long,
     val subtitles: List<SubtitleSpec>,
     val title: String,
+    /** The companion app's id for the stream, when it serves this video: stopped there when playback is left. */
+    val companionStream: String? = null,
 )
 
 enum class StreamProtocol { Progressive, Hls, Dash }
@@ -34,11 +36,14 @@ fun NativePreparedPlayback.toSpec() = PlaybackSpec(
         NativeProtocol.HLS -> StreamProtocol.Hls
         NativeProtocol.DASH -> StreamProtocol.Dash
         NativeProtocol.WEB -> throw IllegalArgumentException("web sources open in the web player")
+        // A file, read through the companion app's content provider.
+        NativeProtocol.COMPANION -> StreamProtocol.Progressive
     },
     headers = headers.associate { it.name to it.value },
     resumePositionMs = resumePositionMs.toLong(),
     subtitles = subtitles.map { it.toSubtitleSpec() },
     title = title,
+    companionStream = companionStream,
 )
 
 fun NativeSubtitle.toSubtitleSpec() = SubtitleSpec(

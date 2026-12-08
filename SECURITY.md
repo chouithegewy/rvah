@@ -34,6 +34,11 @@ bypasses, archive extraction attacks, secret or diagnostic leakage, network
 allowlist bypasses, unsafe native-player input, and unauthorized update paths.
 That includes an add-on opening a web page without declaring `web = true` in
 its manifest (shown at install), and the web player leaving the page it was
-given (pop-ups, new windows, navigation to another site).
+given (pop-ups, new windows, navigation to another site). It also includes
+an add-on reaching the companion app (RVAH Tor) without declaring
+`companion = true`, calling a method of it other than `prepare` and
+`status`, learning an address from it, or having a stream played that it
+did not prepare; RVAH taking another app for the companion; and anything
+the companion sends or receives outside Tor.
 Third-party service outages, account disputes, unsupported DRM, and findings
 that require committing a user's own secrets are generally out of scope.

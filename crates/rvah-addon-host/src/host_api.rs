@@ -7,6 +7,24 @@ use rvah_net::{Allowlist, NetError, PermissionedClient, Transport};
 
 use crate::manifest::Manifest;
 
+/// The companion app, as this host reaches it: on Android a call into the
+/// app, which asks the companion's content provider. `method` and `arg` are
+/// the companion's own control call, and the answer is its JSON.
+pub trait Companion: Send + Sync {
+    fn call(&self, method: &str, arg: &str) -> Result<String, CompanionError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompanionError {
+    /// No companion app is installed, or it does not accept this app.
+    Missing,
+    Failed(String),
+}
+
+/// What an add-on may ask the companion. Stopping a stream, listing them
+/// and keeping Tor up are the host's own business.
+pub const ADDON_COMPANION_METHODS: [&str; 2] = ["prepare", "status"];
+
 /// The concrete [`HostApi`] handed to a running add-on: every service is
 /// scoped to the add-on's id and gated by its granted manifest permissions
 /// (FR-080..FR-084). Log output is redacted before persistence (TC-SEC-003).
@@ -19,6 +37,8 @@ pub struct BridgedHostApi {
     allowed_secrets: Vec<String>,
     default_settings: std::collections::BTreeMap<String, String>,
     storage_quota: u64,
+    companion_permitted: bool,
+    companion: Option<Arc<dyn Companion>>,
 }
 
 impl BridgedHostApi {
@@ -39,7 +59,17 @@ impl BridgedHostApi {
             allowed_secrets: manifest.permissions.secrets.clone(),
             default_settings: manifest.default_settings(),
             storage_quota: manifest.permissions.storage_bytes,
+            companion_permitted: manifest.permissions.companion,
+            companion: None,
         }
+    }
+
+    /// The way to the companion app on this host. Without it, and for an
+    /// add-on without the `companion` permission, every companion call
+    /// fails.
+    pub fn with_companion(mut self, companion: Arc<dyn Companion>) -> Self {
+        self.companion = Some(companion);
+        self
     }
 
     /// Enable DNS pinning on the add-on's HTTP client (SDD §9). Production
@@ -122,6 +152,33 @@ impl HostApi for BridgedHostApi {
             code: "addon_log".into(),
             message: redacted,
         });
+    }
+
+    fn companion_call(&self, method: &str, arg: &str) -> Result<String, AddonError> {
+        if !self.companion_permitted {
+            return Err(AddonError::new(
+                AddonErrorCode::PermissionDenied,
+                "this add-on has no companion permission",
+            ));
+        }
+        if !ADDON_COMPANION_METHODS.contains(&method) {
+            return Err(AddonError::new(
+                AddonErrorCode::PermissionDenied,
+                "add-ons may only ask the companion to prepare a stream or for its status",
+            ));
+        }
+        let missing = || {
+            AddonError::new(
+                AddonErrorCode::NotFound,
+                "the companion app is not installed",
+            )
+            .user_visible()
+        };
+        let companion = self.companion.as_ref().ok_or_else(missing)?;
+        companion.call(method, arg).map_err(|e| match e {
+            CompanionError::Missing => missing(),
+            CompanionError::Failed(reason) => AddonError::new(AddonErrorCode::Internal, reason),
+        })
     }
 }
 
@@ -235,5 +292,122 @@ default = "us"
         assert_eq!(api.storage_get("small").as_deref(), Some(b"x".as_slice()));
         let err = api.storage_set("big", &[0u8; 2048]).unwrap_err();
         assert_eq!(err.code, AddonErrorCode::Quota);
+    }
+
+    /// A companion that records what it is asked and gives one answer.
+    struct Recording {
+        answer: Result<String, CompanionError>,
+        calls: Mutex<Vec<(String, String)>>,
+    }
+    impl Recording {
+        fn answering(json: &str) -> Arc<Recording> {
+            Arc::new(Recording {
+                answer: Ok(json.to_string()),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+        fn failing(error: CompanionError) -> Arc<Recording> {
+            Arc::new(Recording {
+                answer: Err(error),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+        fn calls(&self) -> Vec<(String, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+    impl Companion for Recording {
+        fn call(&self, method: &str, arg: &str) -> Result<String, CompanionError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), arg.to_string()));
+            self.answer.clone()
+        }
+    }
+
+    fn companion_bridge(permitted: bool, companion: Option<Arc<Recording>>) -> BridgedHostApi {
+        let text = if permitted {
+            MANIFEST.replace("[permissions]", "[permissions]\ncompanion = true")
+        } else {
+            MANIFEST.to_string()
+        };
+        let api = BridgedHostApi::new(
+            &Manifest::parse(&text).unwrap(),
+            Arc::new(Database::open_in_memory().unwrap()),
+            Arc::new(MemoryVault::new()) as Arc<dyn SecretVault>,
+            Box::new(MockTransport::default()),
+            100,
+        );
+        match companion {
+            Some(companion) => api.with_companion(companion),
+            None => api,
+        }
+    }
+
+    const STREAM: &str = r#"{"stream_id":"0123456789abcdef"}"#;
+
+    #[test]
+    fn an_add_on_without_the_permission_cannot_reach_the_companion() {
+        let seen = Recording::answering(STREAM);
+        let host = companion_bridge(false, Some(seen.clone()));
+        for method in ["prepare", "status"] {
+            let err = host.companion_call(method, "{}").unwrap_err();
+            assert_eq!(err.code, AddonErrorCode::PermissionDenied, "{method}");
+            assert!(
+                err.message.contains("companion permission"),
+                "{}",
+                err.message
+            );
+        }
+        assert!(seen.calls().is_empty());
+    }
+
+    #[test]
+    fn an_add_on_may_prepare_and_ask_for_status_and_nothing_else() {
+        let seen = Recording::answering(STREAM);
+        let host = companion_bridge(true, Some(seen.clone()));
+        assert_eq!(
+            host.companion_call("prepare", r#"{"info_hash":"x"}"#)
+                .unwrap(),
+            STREAM
+        );
+        host.companion_call("status", "0123456789abcdef").unwrap();
+        for method in ["stop", "list", "warm", "anything", "", "Prepare"] {
+            let err = host.companion_call(method, "").unwrap_err();
+            assert_eq!(err.code, AddonErrorCode::PermissionDenied, "{method}");
+        }
+        assert_eq!(
+            seen.calls(),
+            vec![
+                ("prepare".to_string(), r#"{"info_hash":"x"}"#.to_string()),
+                ("status".to_string(), "0123456789abcdef".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_companion_the_call_says_so() {
+        // No channel on this host at all.
+        let err = companion_bridge(true, None)
+            .companion_call("prepare", "{}")
+            .unwrap_err();
+        assert_eq!(err.code, AddonErrorCode::NotFound);
+        assert!(err.message.contains("not installed"), "{}", err.message);
+        assert!(err.user_visible);
+        // A channel, and no companion app behind it.
+        let host = companion_bridge(true, Some(Recording::failing(CompanionError::Missing)));
+        let err = host.companion_call("status", "x").unwrap_err();
+        assert_eq!(err.code, AddonErrorCode::NotFound);
+        // The companion is there and the call failed.
+        let host = companion_bridge(
+            true,
+            Some(Recording::failing(CompanionError::Failed(
+                "the call broke".into(),
+            ))),
+        );
+        let err = host.companion_call("status", "x").unwrap_err();
+        assert_eq!(err.code, AddonErrorCode::Internal);
+        assert!(err.message.contains("the call broke"), "{}", err.message);
     }
 }
