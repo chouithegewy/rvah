@@ -113,9 +113,10 @@ impl Reader {
         let cancelled = || std::io::Error::new(std::io::ErrorKind::Interrupted, "reader closed");
         let engine = self.engine.upgrade().ok_or_else(cancelled)?;
         let at = self.playback.position.load(Ordering::SeqCst);
-        // A second of film; of a film whose rate is not known, a piece of
-        // what a player reads at a time.
-        let second = (self.playback.lead_rate_bps.load(Ordering::Relaxed) / 8).max(64 << 10);
+        // A second of film, at the rate the plan's next ten seconds are
+        // sized with (assumed, for a film whose runtime is not known, until
+        // its reading has been measured).
+        let second = (self.playback.rate_bps.load(Ordering::Relaxed) / 8).max(64 << 10);
         if !engine.settled_inside(&self.id)
             || self.refreshed.elapsed() >= REFRESH_EVERY
             || at.abs_diff(self.refreshed_at) >= second

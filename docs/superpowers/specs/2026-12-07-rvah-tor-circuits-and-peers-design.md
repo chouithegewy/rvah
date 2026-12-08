@@ -124,6 +124,37 @@ was never short; the peers it took on slowed the reads of its own player.
   ("yes"), in place of "nothing is closed": the peers of a grown pool cost a
   calm film its player's reads. Not to four, as before 178771d.
 
+## The player's reads (2026-12-07, evening; the owner's "build")
+
+What starved the player with the film held was found in two places.
+
+- A peer with nothing to ask for woke up to ten times a second and
+  searched, under the engine's state lock held for writing, for a piece to
+  take whole. With a schedule in force everything in the window is asked
+  for through it, and the search finds none. Now a peer makes the next
+  search a second after one that found nothing, while a schedule is in
+  force.
+- The window was recomputed before every read. Now, while the reader is in
+  its read-ahead and not looking elsewhere, it is recomputed every 100 ms
+  or when the reader has moved a second of film, whichever comes first;
+  where the stream is planned from is noted at every read.
+
+Changed by the review of that evening's commits: a film without a runtime
+counts a second of film at its planning rate (it had fallen back to every
+read); a dip of fewer than five ticks under nine tenths of the read-ahead
+does not restart the minute of calm; a pool that has to grow again after it
+shrank waits twice as long before it shrinks again (up to 32 minutes).
+
+Known and left, from that review: growth begins when less than half the
+read-ahead is in hand, which on a device short of storage (a read-ahead of
+4 to 8 seconds) is late, and the owner's to weigh; the shrinking chooses
+by bytes delivered and may close the circuit of the only peer that holds a
+piece that is needed (the pool grows again); a film whose rate is not
+known credits the player with no lead, so it looks short while the player
+fills its own buffer; the stream's reach is noted before its window is
+applied. One test (`a_stream_over_its_limit_at_ready_...`) fails about one
+run in twelve, with and without these changes.
+
 ## Not built
 
 The second peer on the fastest circuits once the pool is at its ceiling

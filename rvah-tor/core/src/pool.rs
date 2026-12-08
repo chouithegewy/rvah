@@ -10,8 +10,15 @@ const GROWTH_PAUSE: Duration = Duration::from_secs(60);
 /// help.
 const ROTATION_PAUSE: Duration = Duration::from_secs(300);
 /// How long a film must have held its read-ahead before a pool that grew
-/// goes back to the size it started with.
+/// goes back to the size it started with. Doubled, five times at most,
+/// every time the pool has to grow again after it shrank: a film that
+/// needs more than the starting pool would otherwise grow and shrink for
+/// as long as it plays, with its buffer down to a few seconds each round.
 const CALM_BEFORE_SHRINK: Duration = Duration::from_secs(60);
+/// This many ticks in a row under nine tenths of the read-ahead end a calm
+/// stretch; fewer do not. What is counted is film held without a gap, and
+/// with big pieces the newest one at the far end is seconds of it.
+const CALM_DIP_TICKS: u32 = 5;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PoolConfig {
@@ -96,6 +103,12 @@ pub struct Pool {
     growth_failures: u32,
     /// Since when the film has held its read-ahead without a break.
     calm_since: Option<Instant>,
+    /// Ticks in a row under nine tenths of the read-ahead.
+    below_calm: u32,
+    /// The calm it takes before the pool shrinks.
+    calm_needed: Duration,
+    /// The pool has shrunk since it last grew.
+    shrunk: bool,
 }
 impl Pool {
     pub fn new(cfg: PoolConfig) -> Self {
@@ -117,6 +130,9 @@ impl Pool {
             growth_paused_until: None,
             growth_failures: 0,
             calm_since: None,
+            below_calm: 0,
+            calm_needed: CALM_BEFORE_SHRINK,
+            shrunk: false,
         }
     }
     /// A rolling ten-second rate cannot prove cumulative silence. The engine
@@ -171,12 +187,17 @@ impl Pool {
         };
         let ids: HashSet<u32> = tunnels.iter().map(|s| s.id).collect();
         self.rated.retain(|id, _| ids.contains(id));
-        // Calm: the film holds nine tenths of its read-ahead. Kept on every
-        // tick, also on one that ends early with something else to do.
+        // Calm: the film holds nine tenths of its read-ahead, a dip of a
+        // few ticks apart. Kept on every tick, also on one that ends early
+        // with something else to do.
         if player_buffer_s >= read_ahead_target_s * 0.9 {
+            self.below_calm = 0;
             self.calm_since.get_or_insert(now);
         } else {
-            self.calm_since = None;
+            self.below_calm += 1;
+            if self.below_calm >= CALM_DIP_TICKS || player_buffer_s < read_ahead_target_s / 2.0 {
+                self.calm_since = None;
+            }
         }
         let mut progress = false;
         if let Some(totals) = &self.totals {
@@ -329,11 +350,11 @@ impl Pool {
             weak.truncate((tunnels.len() / 4).max(1));
             return self.eject(weak.into_iter().map(|(_, id)| id).collect(), now, true);
         }
-        // A full read-ahead closes nothing. The pool once closed all but
-        // `min_active` tunnels after a minute of it; a film that then needed
-        // more had those few, grew back fifteen seconds at a time, and
-        // stopped growing for good after one step that did not help. An
-        // idle tunnel costs an open circuit and is there when it is needed.
+        // (A full read-ahead closes none of the tunnels the pool started
+        // with. It once closed all but `min_active` after a minute of it; a
+        // film that then needed more had those few and grew back fifteen
+        // seconds at a time. What a pool that grew gives back is further
+        // down.)
         if let Some((since, baseline, old)) = &self.growth
             && now.duration_since(*since) >= Duration::from_secs(15)
         {
@@ -406,6 +427,11 @@ impl Pool {
                     .min(self.cfg.max - tunnels.len() as u32);
                 self.growth = Some((now, arrival_bps, ids));
                 self.behind_since = Some(now);
+                // It had shrunk and has to grow again: it was needed.
+                if self.shrunk {
+                    self.shrunk = false;
+                    self.calm_needed = (self.calm_needed * 2).min(CALM_BEFORE_SHRINK * 32);
+                }
                 return vec![Action::Open(count)];
             }
         } else {
@@ -423,8 +449,9 @@ impl Pool {
             && let Some(since) = self.calm_since
         {
             let extra = tunnels.len().saturating_sub(self.cfg.start as usize);
-            if extra > 0 && now.duration_since(since) >= CALM_BEFORE_SHRINK {
+            if extra > 0 && now.duration_since(since) >= self.calm_needed {
                 self.calm_since = Some(now);
+                self.shrunk = true;
                 let mut by_use: Vec<&Sample> = tunnels.iter().collect();
                 by_use.sort_by_key(|s| {
                     let holds = s.live_peers > 0 || s.known_peers > 0 || s.unanswered_peers > 0;
@@ -867,21 +894,84 @@ mod tests {
         }
     }
     #[test]
-    fn the_minute_of_calm_is_counted_from_the_last_time_the_film_held_less() {
+    fn a_dip_of_a_few_seconds_under_nine_tenths_does_not_restart_the_minute() {
+        // What is counted is the film held without a gap, and with big
+        // pieces the newest one at the far end is seconds of it: a piece of
+        // 16 MiB is more than four seconds of a 30 Mbit/s film. A minute
+        // without one such tick would seldom come on the very films the
+        // shrinking is for.
+        let (mut p, b, mut eight, at) = grown();
+        // (All eight carry a peer here: with the film a little under full
+        // the one without would be replaced as idle, which is another
+        // rule's business.)
+        (eight[5].bytes_10s, eight[5].live_peers) = (100, 1);
+        for t in at + 1..at + 60 {
+            // Four seconds out of every ten the film holds 25 of 30.
+            let held = if t % 10 < 4 { 25. } else { 29. };
+            let actions = tick(&mut p, b, t, &eight, held, 1_000_000, true);
+            assert!(actions.is_empty(), "{actions:?} at {t}");
+        }
+        assert_eq!(
+            tick(&mut p, b, at + 60, &eight, 29., 1_000_000, true).len(),
+            1
+        );
+    }
+    #[test]
+    fn five_seconds_under_nine_tenths_or_one_short_of_film_restart_the_minute() {
         let (mut p, b, eight, at) = grown();
         for t in at + 1..at + 50 {
             assert!(tick(&mut p, b, t, &eight, 29., 1_000_000, true).is_empty());
         }
-        // Twenty of thirty seconds in hand: not short, and not calm either.
-        assert!(tick(&mut p, b, at + 50, &eight, 20., 1_000_000, true).is_empty());
-        for t in at + 51..at + 111 {
+        // Five ticks in a row at 20 of 30 seconds: not short, and not calm.
+        for t in at + 50..at + 55 {
+            assert!(tick(&mut p, b, t, &eight, 20., 1_000_000, true).is_empty());
+        }
+        for t in at + 55..at + 115 {
             let actions = tick(&mut p, b, t, &eight, 29., 1_000_000, true);
             assert!(actions.is_empty(), "{actions:?} at {t}");
         }
         assert_eq!(
-            tick(&mut p, b, at + 111, &eight, 29., 1_000_000, true).len(),
+            tick(&mut p, b, at + 115, &eight, 29., 1_000_000, true).len(),
             1
         );
+    }
+    #[test]
+    fn a_pool_that_had_to_grow_again_waits_twice_as_long_before_it_shrinks_again() {
+        // A film that needs more than the pool it started with: grown, calm
+        // for a minute, shrunk, short again, grown again... for as long as
+        // it played, with the buffer down to a few seconds in every round.
+        // Each time it has to grow again after shrinking, the calm it must
+        // show before the next shrinking doubles.
+        let (mut p, b, eight, at) = grown();
+        let four = samples(4, 300., 1000);
+        let mut t = at;
+        let mut shrunk_after = Vec::new();
+        for _round in 0..3 {
+            // Calm until it shrinks.
+            let calm_from = t;
+            loop {
+                t += 1;
+                let actions = tick(&mut p, b, t, &eight, 29., 1_000_000, true);
+                if !actions.is_empty() {
+                    assert!(matches!(actions[..], [Action::Eject(_)]), "{actions:?}");
+                    shrunk_after.push(t - calm_from);
+                    break;
+                }
+                assert!(t - calm_from < 2000, "never shrank");
+            }
+            // Short of film until it grows again, and the step helps.
+            loop {
+                t += 1;
+                let actions = tick(&mut p, b, t, &four, 5., 1_000_000, true);
+                if actions == vec![Action::Open(4)] {
+                    break;
+                }
+                assert!(actions.is_empty(), "{actions:?} at {t}");
+            }
+            t += 15;
+            assert!(tick(&mut p, b, t, &eight, 29., 2_000_000, true).is_empty());
+        }
+        assert_eq!(shrunk_after, [60, 120, 240]);
     }
     #[test]
     fn the_pool_does_not_grow_before_the_start_is_over_and_counts_from_there() {

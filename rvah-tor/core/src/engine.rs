@@ -877,7 +877,11 @@ impl Engine {
         let Phase::Chosen(chosen) = lock(&stream.phase).clone() else {
             return false;
         };
-        if lock(&stream.playback.look).is_some() {
+        // (Held to the end, as `settle` holds it: a reader that is being
+        // replaced must not note its place after the new one has noted its
+        // own.)
+        let look = lock(&stream.playback.look);
+        if look.is_some() {
             return false;
         }
         let pos = stream.playback.position.load(Ordering::SeqCst);
@@ -888,6 +892,7 @@ impl Engine {
         if inside {
             stream.playback.planned.store(pos, Ordering::SeqCst);
         }
+        drop(look);
         inside
     }
 

@@ -868,40 +868,41 @@ async fn peers_with_nothing_to_ask_for_do_not_keep_searching_for_a_piece_to_take
     assert_eq!(after.peers_live, 8, "{after:?}");
     assert_eq!(after.unscheduled_requests, 0, "{after:?}");
     let searches = after.whole_piece_searches - before.whole_piece_searches;
-    // At most one a second for each of the eight peers, and some to spare.
+    // At most one a second for each of the eight peers, and some to spare;
+    // and they are still made (and counted), for whatever a window may
+    // hold outside its schedule.
     assert!(
-        searches <= 8 * 4 + 16,
+        (8..=8 * 4 + 16).contains(&searches),
         "{searches} searches in four seconds"
     );
     engine.clear_cache().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_window_is_not_recomputed_for_every_read() {
-    // A player reads a film in small pieces: 64 KiB here, some hundred
-    // times a second. The window was recomputed before each of them, 8 to
-    // 11 ms a time on a TV: that alone held the reads under 6 MiB/s.
+/// Reads four MiB of a held film 64 KiB at a time, as fast as they come:
+/// how many reads that took, how often the window was recomputed for them,
+/// how long it took and how many seconds of film it was.
+async fn recomputations(runtime_s: Option<u32>) -> (u64, u64, Duration, u64) {
     let swarm = support::Swarm::new(64 << 20).await;
     let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), None)
         .await
         .unwrap();
     let mut req = swarm.request();
-    req.runtime_s = Some(160);
+    req.runtime_s = runtime_s;
     let id = engine.prepare(req).await.unwrap();
-    support::wait_for(
+    let st = support::wait_for(
         &engine,
         &id,
-        |s| s.state == State::Ready && s.buffered_s >= 20.0,
+        |s| s.state == State::Ready && s.buffered_s >= 8.0,
         Duration::from_secs(30),
     )
     .await;
+    let second = st.bitrate_bps.unwrap() / 8;
     let mut reader = engine.open(&id, 0).await.unwrap();
     let before = engine.status(&id).unwrap().window_refreshes;
     let began = std::time::Instant::now();
     let mut buf = vec![0; 64 << 10];
     let mut read = 0usize;
     let mut reads = 0u64;
-    // Four MiB: ten seconds of this film, all of it held already.
     while read < 4 << 20 {
         let n = reader.read(&mut buf).await.unwrap();
         assert!(n > 0);
@@ -911,24 +912,95 @@ async fn the_window_is_not_recomputed_for_every_read() {
     }
     let took = began.elapsed();
     let refreshes = engine.status(&id).unwrap().window_refreshes - before;
+    engine.clear_cache().await;
+    (reads, refreshes, took, read as u64 / second)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_is_not_recomputed_for_every_read() {
+    // A player reads a film in small pieces: 64 KiB here, some hundred
+    // times a second. The window was recomputed before each of them, 8 to
+    // 11 ms a time on a TV: that alone held the reads under 6 MiB/s.
+    let (reads, refreshes, took, film_s) = recomputations(Some(160)).await;
     assert!(reads >= 64, "{reads} reads");
+    assert_eq!(film_s, 10);
     // Ten seconds of film were read, in a fraction of a second. The window
     // follows the reader a second of film at a time: a reader that races
     // ahead and then waits must find the piece it waits for among the next
     // ten seconds the schedule puts first. (Recomputed by the clock alone
     // it was left where the reader had been a tenth of a second before,
-    // many seconds of film back, and the wait was long.)
+    // many seconds of film back.)
     assert!(
-        refreshes >= 9,
-        "{refreshes} recomputations for ten seconds of film read in {took:?}"
+        refreshes + 2 >= film_s,
+        "{refreshes} recomputations for {film_s} s of film read in {took:?}"
     );
     // And not for every read: one for each second of film, one for every
     // tenth of a second the reading took, and one to spare.
-    let most = 10 + took.as_millis() as u64 / 100 + 2;
+    let most = film_s + took.as_millis() as u64 / 100 + 2;
     assert!(
         refreshes <= most,
         "{refreshes} recomputations for {reads} reads in {took:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nor_is_it_for_a_film_whose_runtime_is_not_known() {
+    // Its rate is assumed (8 Mbit/s) until the reading has been measured,
+    // which takes half a minute of steady reading: a second of film is a
+    // MiB meanwhile, not "unknown, so every read".
+    let (reads, refreshes, took, film_s) = recomputations(None).await;
+    assert!(reads >= 64, "{reads} reads");
+    assert_eq!(film_s, 4);
+    let most = film_s + took.as_millis() as u64 / 100 + 2;
+    assert!(
+        refreshes <= most,
+        "{refreshes} recomputations for {reads} reads in {took:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_takes_a_whole_piece_at_once_and_reads_on_is_answered() {
+    // Pieces of 16 MiB, one peer at 2 MiB/s, no runtime. The player takes
+    // the first piece in one read and reads on at once. With the window
+    // recomputed by the clock alone, that second read came less than a
+    // tenth of a second after the last recomputation: the window stayed
+    // where the reader had been, the stream went starving with the piece
+    // it waited for outside the schedule's next ten seconds, and a
+    // starving stream asks for nothing else. The read was not answered in
+    // a minute. (Found by the review of that change.)
+    const PIECE: u64 = 16 << 20;
+    let swarm = support::Swarm::with_pieces(8 * PIECE + 12_345, PIECE as u32).await;
+    let transport = support::LoopbackTransport::throttled(swarm.seeder_addr(), 2 << 20);
+    let engine = Engine::new(transport, swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(
+        &engine,
+        &id,
+        |s| s.file_bytes.is_some() && s.bitrate_bps.is_some(),
+        Duration::from_secs(30),
+    )
+    .await;
+    let piece_s = PIECE as f32 / (st.bitrate_bps.unwrap() as f32 / 8.0);
+    support::wait_for(
+        &engine,
+        &id,
+        |s| s.buffered_s >= piece_s * 0.99,
+        Duration::from_secs(90),
+    )
+    .await;
+    let mut film = engine.open(&id, 0).await.unwrap();
+    let mut data = vec![0u8; PIECE as usize];
+    assert_eq!(film.read(&mut data).await.unwrap() as u64, PIECE);
+    assert_eq!(&data[..], swarm.bytes(0, 0..PIECE));
+    let next = tokio::time::timeout(Duration::from_secs(40), film.read(&mut data))
+        .await
+        .expect("the read after the first piece is answered")
+        .unwrap();
+    assert!(next > 0);
+    assert_eq!(&data[..next], swarm.bytes(0, PIECE..PIECE + next as u64));
+    drop(film);
     engine.clear_cache().await;
 }
 
@@ -1001,6 +1073,13 @@ async fn a_pool_that_grew_goes_back_to_its_start_once_the_film_is_calm() {
     assert_eq!(st.tunnels_ejected, 4, "{st:?}");
     assert!(st.circuits.iter().all(|c| c.peers == 1), "{st:?}");
     assert_ne!(st.state, State::Dead);
+    // It plays on: what a player reads now is the film.
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let mut buf = vec![0; 1 << 20];
+    let n = reader.read(&mut buf).await.unwrap();
+    assert!(n > 0);
+    assert_eq!(&buf[..n], swarm.bytes(0, 0..n as u64));
+    drop(reader);
     // And it stays there.
     tokio::time::sleep(Duration::from_secs(5)).await;
     let st = engine.status(&id).unwrap();
@@ -1228,7 +1307,16 @@ async fn a_blocked_read_still_tells_the_scheduler_how_short_the_player_is() {
     // The read that waits holds the stream's storage lock for as long as it
     // waits. The player's lead runs out meanwhile, and the scheduler must
     // hear of it: this is when it matters most.
-    let blocked = support::wait_for(&engine, &id, |s| s.player_lead_s >= 10.0, WAIT).await;
+    // (The schedule's urgency is set when the window is recomputed and on
+    // every tick: it may say "short" for a moment after the lead has passed
+    // ten seconds.)
+    let blocked = support::wait_for(
+        &engine,
+        &id,
+        |s| s.player_lead_s >= 10.0 && s.urgency == "calm",
+        WAIT,
+    )
+    .await;
     assert_eq!(blocked.urgency, "calm", "lead {}", blocked.player_lead_s);
     let status = support::wait_for(
         &engine,
