@@ -87,6 +87,29 @@ impl Panel {
             status.peers_queued,
             status.peers_failed
         ));
+        // How the dialling went, once there is something to say: a swarm
+        // that opens streams and answers no handshake turns us away, and one
+        // that Tor cannot reach says so in Tor's own reasons.
+        if status.dials > 0 || !status.tor_dials.is_empty() {
+            let mut tor: Vec<(&String, &u64)> = status.tor_dials.iter().collect();
+            tor.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let tor = tor
+                .iter()
+                .map(|(what, n)| format!("{what} {n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "Dials    {} made, {} opened, {} answered{}",
+                status.dials,
+                status.dial_streams,
+                status.dial_answers,
+                if tor.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · Tor: {tor}")
+                }
+            ));
+        }
         lines.push(format!(
             "Storage  cache {:.0} of {:.0} MiB{}",
             status.cache_bytes as f64 / MIB,
@@ -407,6 +430,28 @@ mod tests {
         );
         let lines = panel.lines(&s, t0 + Duration::from_secs(7));
         assert_eq!(lines[0], "Start    7 s · finding peers");
+    }
+
+    #[test]
+    fn what_became_of_the_dials_is_a_line_when_there_is_something_to_say() {
+        let t0 = Instant::now();
+        let mut panel = Panel::new(t0);
+        // Nothing dialled yet: no line.
+        assert!(
+            !panel
+                .lines(&status(json!({})), t0)
+                .iter()
+                .any(|l| l.starts_with("Dials"))
+        );
+        let dialled = status(json!({
+            "dials": 130, "dial_streams": 5, "dial_answers": 1,
+            "tor_dials": {"Opened": 9, "ExitTimeout": 150, "RemoteConnectionRefused": 40},
+        }));
+        let lines = panel.lines(&dialled, t0 + Duration::from_secs(1));
+        assert_eq!(
+            lines[4],
+            "Dials    130 made, 5 opened, 1 answered · Tor: ExitTimeout 150, RemoteConnectionRefused 40, Opened 9"
+        );
     }
 
     #[test]
