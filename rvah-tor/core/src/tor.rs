@@ -25,6 +25,32 @@ use tor_rtcompat::PreferredRuntime;
 /// An in-process Tor client.
 pub struct Tor {
     client: Arc<TorClient<PreferredRuntime>>,
+    dials: TorDials,
+}
+
+/// What Tor made of the dials of peers: `Opened` for a stream that opened,
+/// and for one that did not the kind of error Tor gave. Kinds only: an
+/// error's own text can name a relay or the target.
+#[derive(Debug, Default)]
+pub struct TorDials(std::sync::Mutex<std::collections::BTreeMap<String, u64>>);
+
+impl TorDials {
+    pub fn count(&self, kind: ErrorKind) {
+        self.add(format!("{kind:?}"));
+    }
+
+    pub fn opened(&self) {
+        self.add("Opened".to_string());
+    }
+
+    fn add(&self, what: String) {
+        let mut counts = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *counts.entry(what).or_default() += 1;
+    }
+
+    pub fn snapshot(&self) -> std::collections::BTreeMap<String, u64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// How far the Tor bootstrap has got.
@@ -76,7 +102,10 @@ impl Tor {
             .config(config)
             .create_unbootstrapped()
             .context("could not create the Tor client")?;
-        Ok(Tor { client })
+        Ok(Tor {
+            client,
+            dials: TorDials::default(),
+        })
     }
 
     /// The bootstrap state right now.
@@ -100,7 +129,22 @@ impl Tor {
     pub async fn connect_addr(&self, addr: SocketAddr, group: &Group) -> io::Result<DataStream> {
         let target = TorAddr::dangerously_from(addr)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid target address"))?;
-        self.connect(target, group).await
+        match self.connect(target, group).await {
+            Ok(stream) => {
+                self.dials.opened();
+                Ok(stream)
+            }
+            Err(kind) => {
+                self.dials.count(kind);
+                Err(io_error(kind))
+            }
+        }
+    }
+
+    /// What became of the dials of peers since the client was made: how
+    /// many opened a stream, and Tor's reason for each that did not.
+    pub fn tor_dials(&self) -> std::collections::BTreeMap<String, u64> {
+        self.dials.snapshot()
     }
 
     /// Opens a stream to a host name through Tor; the exit resolves the name.
@@ -110,20 +154,20 @@ impl Tor {
         port: u16,
         group: &Group,
     ) -> io::Result<DataStream> {
-        self.connect((host, port), group).await
+        self.connect((host, port), group).await.map_err(io_error)
     }
 
     async fn connect<A: arti_client::IntoTorAddr>(
         &self,
         target: A,
         group: &Group,
-    ) -> io::Result<DataStream> {
+    ) -> Result<DataStream, ErrorKind> {
         let mut prefs = StreamPrefs::new();
         prefs.set_isolation(group.0);
         self.client
             .connect_with_prefs(target, &prefs)
             .await
-            .map_err(|e| io_error(e.kind()))
+            .map_err(|e| e.kind())
     }
 }
 
@@ -249,6 +293,23 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Flushed<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dials_are_counted_by_what_tor_made_of_them() {
+        let dials = TorDials::default();
+        dials.count(ErrorKind::ExitTimeout);
+        dials.count(ErrorKind::ExitTimeout);
+        dials.count(ErrorKind::RemoteConnectionRefused);
+        dials.opened();
+        assert_eq!(
+            dials.snapshot(),
+            std::collections::BTreeMap::from([
+                ("ExitTimeout".to_string(), 2),
+                ("Opened".to_string(), 1),
+                ("RemoteConnectionRefused".to_string(), 1),
+            ])
+        );
+    }
     use std::net::SocketAddr;
     use std::time::{Duration, Instant};
 

@@ -1515,6 +1515,13 @@ async fn the_status_says_what_became_of_the_addresses_that_did_not_connect() {
     .await;
     // The local seeder has the whole film.
     assert_eq!(st.peers_seeding, 1, "{st:?}");
+    // And how the dialling went: every address was dialled, one stream
+    // answered the handshake, and no stream answered without being opened.
+    assert!(st.dials >= 41, "{st:?}");
+    assert_eq!(st.dial_answers, 1, "{st:?}");
+    assert!(st.dial_streams >= st.dial_answers, "{st:?}");
+    // A loopback transport has no Tor to give reasons.
+    assert!(st.tor_dials.is_empty(), "{st:?}");
     // Nothing is tried without an end: an address that did not answer is
     // counted as failed while it waits for its next try.
     let st = support::wait_for(&engine, &id, |s| s.peers_failed > 0, WAIT).await;

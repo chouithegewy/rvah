@@ -38,6 +38,21 @@ use crate::trackers;
 use crate::window::{self, Layout, MIB};
 use tokio::io::AsyncSeekExt;
 
+/// `now` less `before`, count by count: what a stream's own dials came to,
+/// of a transport that counts for as long as it lives. A count that did not
+/// grow is left out.
+fn since(
+    now: &std::collections::BTreeMap<String, u64>,
+    before: &std::collections::BTreeMap<String, u64>,
+) -> std::collections::BTreeMap<String, u64> {
+    now.iter()
+        .filter_map(|(what, n)| {
+            let own = n.saturating_sub(before.get(what).copied().unwrap_or(0));
+            (own > 0).then(|| (what.clone(), own))
+        })
+        .collect()
+}
+
 /// How the engine reaches the outside; tests supply a loopback implementation.
 pub trait Transport: Send + Sync + 'static {
     /// Opens every outgoing peer connection.
@@ -62,6 +77,12 @@ pub trait Transport: Send + Sync + 'static {
     }
     /// (ready for traffic, progress in percent)
     fn ready(&self) -> (bool, u8);
+    /// What the transport made of the dials of peers so far: how many
+    /// opened a stream, and its reason for each that did not. A transport
+    /// that keeps no count says nothing.
+    fn tor_dials(&self) -> std::collections::BTreeMap<String, u64> {
+        std::collections::BTreeMap::new()
+    }
 }
 
 /// Seconds of playback that must be on disk, from the file's start, before a
@@ -273,6 +294,9 @@ struct Stream {
     measured_bps: std::sync::atomic::AtomicU64,
     /// Live peers when the stream first became ready.
     peers_at_ready: AtomicU32,
+    /// The transport's count of dials when the stream began: it counts for
+    /// as long as it lives, and a stream reports its own.
+    tor_dials_before: std::collections::BTreeMap<String, u64>,
     /// Cache duty for this stream, when a cache is attached.
     duty: Option<Arc<DutyShared>>,
 }
@@ -481,6 +505,7 @@ impl Engine {
             first_buffer: std::sync::atomic::AtomicBool::new(false),
             measured_bps: std::sync::atomic::AtomicU64::new(0),
             peers_at_ready: AtomicU32::new(0),
+            tor_dials_before: self.transport.tor_dials(),
             duty: lock(&self.cache_sink).clone().map(|sink| {
                 Arc::new(DutyShared {
                     sink,
@@ -558,6 +583,10 @@ impl Engine {
             peers_failed: 0,
             peers_unchoked: 0,
             peers_seeding: 0,
+            dials: 0,
+            dial_streams: 0,
+            dial_answers: 0,
+            tor_dials: since(&self.transport.tor_dials(), &stream.tor_dials_before),
             peers_let_go: 0,
             peers_moved: 0,
             answers_turned_away: 0,
@@ -614,6 +643,9 @@ impl Engine {
                 status.peers_failed = peers.dead;
                 status.peers_unchoked = peers.live_unchoked;
                 status.peers_seeding = peers.live_seeders;
+                status.dials = peers.dials;
+                status.dial_streams = peers.dial_streams;
+                status.dial_answers = peers.dial_answers;
                 status.cache_bytes = self.cache.bytes();
                 let circuits = chosen.handle.tunnel_stats();
                 status.tunnels = circuits.len() as u32;
@@ -2103,6 +2135,19 @@ fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_reports_the_dials_made_since_it_began() {
+        let map = |pairs: &[(&str, u64)]| -> std::collections::BTreeMap<String, u64> {
+            pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+        };
+        let before = map(&[("ExitTimeout", 5), ("Opened", 2)]);
+        let now = map(&[("ExitTimeout", 9), ("Opened", 2), ("RemoteConnectionRefused", 1)]);
+        assert_eq!(
+            since(&now, &before),
+            map(&[("ExitTimeout", 4), ("RemoteConnectionRefused", 1)])
+        );
+    }
 
     #[test]
     fn the_share_is_one_at_32_circuits_and_two_at_16_or_fewer() {

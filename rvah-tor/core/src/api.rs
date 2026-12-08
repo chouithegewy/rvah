@@ -244,6 +244,21 @@ pub struct StreamStatus {
     /// Connected peers that have the whole torrent.
     #[serde(default)]
     pub peers_seeding: u32,
+    /// Dials of addresses since the stream began, the streams they opened
+    /// and the handshakes that were answered. A swarm that opens streams and
+    /// answers no handshake turns us away; one that opens none is not
+    /// reached.
+    #[serde(default)]
+    pub dials: u32,
+    #[serde(default)]
+    pub dial_streams: u32,
+    #[serde(default)]
+    pub dial_answers: u32,
+    /// What Tor made of the dials since the stream began, the dials for the
+    /// file list before any file is known among them: `Opened`, or its
+    /// reason for a dial that failed.
+    #[serde(default)]
+    pub tor_dials: std::collections::BTreeMap<String, u64>,
     /// Peers let go to bring the stream down to its limit.
     #[serde(default)]
     pub peers_let_go: u64,
@@ -352,6 +367,10 @@ mod tests {
             peers_failed: 0,
             peers_unchoked: 0,
             peers_seeding: 0,
+            dials: 0,
+            dial_streams: 0,
+            dial_answers: 0,
+            tor_dials: Default::default(),
             peers_let_go: 0,
             peers_moved: 0,
             answers_turned_away: 0,
@@ -427,9 +446,13 @@ mod tests {
             "peers_failed",
             "peers_unchoked",
             "peers_seeding",
+            "dials",
+            "dial_streams",
+            "dial_answers",
         ] {
             expected[key] = json!(0);
         }
+        expected["tor_dials"] = json!({});
         expected["whole_piece_searches"] = json!(0);
         expected["window_refreshes"] = json!(0);
         expected["piece_bytes"] = json!(4194304);
