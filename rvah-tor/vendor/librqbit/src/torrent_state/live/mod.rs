@@ -2002,6 +2002,13 @@ impl PeerHandler {
             return Ok(None);
         }
 
+        {
+            let mut urgent = self.state.shared.urgent.lock();
+            if !urgent.is_empty() {
+                urgent.record_whole_search();
+            }
+        }
+
         // Steal info to process after releasing the peer lock
         let mut steal_info: Option<(SocketAddr, ValidPieceIndex)> = None;
 
@@ -2218,6 +2225,10 @@ impl PeerHandler {
             }
         };
 
+        // After a search for a piece to take whole that found nothing: when
+        // the next is made, while a schedule is in force.
+        const WHOLE_SEARCH_EVERY: Duration = Duration::from_secs(1);
+        let mut whole_search_after: Option<Instant> = None;
         loop {
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
@@ -2265,8 +2276,28 @@ impl PeerHandler {
 
             if self.request_urgent_block().await? { continue; }
 
-            // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
-            let next = match self.acquire_next_piece()? {
+            // With a schedule in force everything in the window is asked for
+            // through it (above), and the search for a piece to take whole,
+            // made under the state lock held for writing, finds none. A peer
+            // with nothing to ask for wakes up to ten times a second: a
+            // hundred of them made a thousand such searches a second, and
+            // the player's own reads waited behind them. After one that
+            // found nothing, a peer makes the next a second later, for
+            // whatever a window may hold outside its schedule.
+            let searched_lately = whole_search_after.is_some_and(|at| Instant::now() < at)
+                && !self.state.shared.urgent.lock().is_empty();
+            let found = if searched_lately {
+                None
+            } else {
+                // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
+                let found = self.acquire_next_piece()?;
+                whole_search_after = match found {
+                    Some(_) => None,
+                    None => Some(Instant::now() + WHOLE_SEARCH_EVERY),
+                };
+                found
+            };
+            let next = match found {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");

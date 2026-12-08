@@ -195,6 +195,14 @@ pub struct StreamStatus {
     /// another. Nothing in a stream's window should be left to that.
     #[serde(default)]
     pub unscheduled_requests: u64,
+    /// Searches for a piece to take whole that peers made, under the
+    /// engine's state lock held for writing, while a schedule was in force:
+    /// work that finds nothing when everything in the window is scheduled.
+    #[serde(default)]
+    pub whole_piece_searches: u64,
+    /// How often the stream's window was recomputed for a read.
+    #[serde(default)]
+    pub window_refreshes: u64,
     /// The read-ahead the engine keeps, in seconds of playback.
     #[serde(default)]
     pub read_ahead_s: f32,
@@ -312,6 +320,8 @@ mod tests {
             repeated_blocks: 0,
             timed_out_blocks: 0,
             unscheduled_requests: 0,
+            whole_piece_searches: 0,
+            window_refreshes: 0,
             read_ahead_s: 0.0,
             player_lead_s: 0.0,
             urgency: "calm".into(),
@@ -389,6 +399,8 @@ mod tests {
         // What the debug display reads; set apart because one `json!` takes
         // no more keys than it has.
         expected["peers_moved"] = json!(0);
+        expected["whole_piece_searches"] = json!(0);
+        expected["window_refreshes"] = json!(0);
         expected["piece_bytes"] = json!(4194304);
         expected["received_bytes"] = json!(3000);
         expected["circuits"] = json!([{"id": 7, "peers": 2, "connecting": 1,

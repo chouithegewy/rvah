@@ -211,6 +211,9 @@ pub struct UrgentStats {
     /// fetches such a piece whole, and one peer may take it over from
     /// another. It stays at 0 when everything in the window is scheduled.
     pub unscheduled_requests: u64,
+    /// Searches for a piece to take whole that a peer made, under the state
+    /// lock held for writing, while a schedule was in force.
+    pub whole_piece_searches: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BlockKey {
@@ -559,6 +562,9 @@ impl Urgent {
     }
     pub(crate) fn record_taken_back(&mut self, requests: usize) {
         self.stats.taken_back_requests = self.stats.taken_back_requests.saturating_add(requests as u64);
+    }
+    pub(crate) fn record_whole_search(&mut self) {
+        self.stats.whole_piece_searches = self.stats.whole_piece_searches.saturating_add(1);
     }
     pub(crate) fn record_unscheduled(&mut self) {
         self.stats.unscheduled_requests = self.stats.unscheduled_requests.saturating_add(1);

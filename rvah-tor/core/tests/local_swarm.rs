@@ -837,6 +837,91 @@ async fn a_full_read_ahead_keeps_its_tunnels_and_stays_ready() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn peers_with_nothing_to_ask_for_do_not_keep_searching_for_a_piece_to_take_whole() {
+    // Seen on a TV, 2026-12-07: a film that held its read-ahead, a hundred
+    // peers with nothing to ask for. Each woke up to ten times a second and
+    // searched, under the engine's state lock held for writing, for a piece
+    // to take whole. With a schedule in force there is none: everything in
+    // the window is asked for through the schedule. A thousand write locks
+    // a second, and the player's own reads waited behind them.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let transport = support::PerTunnelTransport::with_silent(swarm.seeder_addr(), 0);
+    let engine = Engine::new(transport, swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    engine.set_pool(Some(8));
+    let mut req = swarm.request();
+    req.runtime_s = Some(160);
+    let id = engine.prepare(req).await.unwrap();
+    // The read-ahead is held and nobody reads.
+    support::wait_for(
+        &engine,
+        &id,
+        |s| s.state == State::Ready && s.peers_live == 8 && s.buffered_s >= 25.0,
+        Duration::from_secs(30),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = engine.status(&id).unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let after = engine.status(&id).unwrap();
+    assert_eq!(after.peers_live, 8, "{after:?}");
+    assert_eq!(after.unscheduled_requests, 0, "{after:?}");
+    let searches = after.whole_piece_searches - before.whole_piece_searches;
+    // At most one a second for each of the eight peers, and some to spare.
+    assert!(
+        searches <= 8 * 4 + 16,
+        "{searches} searches in four seconds"
+    );
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_is_not_recomputed_for_every_read() {
+    // A player reads a film in small pieces: 64 KiB here, some hundred
+    // times a second. The window was recomputed before each of them, 8 to
+    // 11 ms a time on a TV: that alone held the reads under 6 MiB/s.
+    let swarm = support::Swarm::new(64 << 20).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), None)
+        .await
+        .unwrap();
+    let mut req = swarm.request();
+    req.runtime_s = Some(160);
+    let id = engine.prepare(req).await.unwrap();
+    support::wait_for(
+        &engine,
+        &id,
+        |s| s.state == State::Ready && s.buffered_s >= 20.0,
+        Duration::from_secs(30),
+    )
+    .await;
+    let mut reader = engine.open(&id, 0).await.unwrap();
+    let before = engine.status(&id).unwrap().window_refreshes;
+    let began = std::time::Instant::now();
+    let mut buf = vec![0; 64 << 10];
+    let mut read = 0usize;
+    let mut reads = 0u64;
+    // Four MiB: ten seconds of this film, all of it held already.
+    while read < 4 << 20 {
+        let n = reader.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        assert_eq!(&buf[..n], swarm.bytes(0, read as u64..(read + n) as u64));
+        read += n;
+        reads += 1;
+    }
+    let took = began.elapsed();
+    let refreshes = engine.status(&id).unwrap().window_refreshes - before;
+    assert!(reads >= 64, "{reads} reads");
+    // One for every tenth of a second the reading took, and one to spare.
+    let most = took.as_millis() as u64 / 100 + 2;
+    assert!(
+        refreshes <= most,
+        "{refreshes} recomputations for {reads} reads in {took:?}"
+    );
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn three_silent_tunnels_are_replaced_while_the_other_five_deliver() {
     let swarm = support::Swarm::new(64 << 20).await;
     let transport = support::PerTunnelTransport::with_silent(swarm.seeder_addr(), 3);

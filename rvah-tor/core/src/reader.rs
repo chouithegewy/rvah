@@ -15,6 +15,8 @@ pub(crate) struct Playback {
     pub generation: AtomicU64,
     /// Where the reader is.
     pub position: AtomicU64,
+    /// How often the window was recomputed for a read.
+    pub window_refreshes: AtomicU64,
     /// Where the stream is planned from: the reader's position, except
     /// while the reader is only looking at something that is already held
     /// (see `Engine::settle`).
@@ -41,6 +43,7 @@ impl Default for Playback {
             io: Mutex::new(None),
             generation: AtomicU64::new(0),
             position: AtomicU64::new(0),
+            window_refreshes: AtomicU64::new(0),
             planned: AtomicU64::new(0),
             look: std::sync::Mutex::new(None),
             reading: AtomicBool::new(false),
@@ -68,12 +71,24 @@ impl Playback {
         gen_id
     }
 }
+/// While a reader is in its read-ahead, the stream's window is recomputed
+/// for it at most this often. It was recomputed before every read: 8 to 11
+/// ms a time on a TV, some hundred times a second for a player that reads
+/// 64 KiB at a time, which alone held the reads under 6 MiB/s, and less
+/// with more peers at the lock it takes. A window a tenth of a second old
+/// is at most a tenth of a second of film behind. A reader anywhere else
+/// (looking at the end of the file, or past what is planned) has its
+/// window computed before every read, as before: such a read may wait for
+/// a piece that only a new window asks for.
+const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 pub struct Reader {
     pub(crate) engine: Weak<Engine>,
     pub(crate) playback: Arc<Playback>,
     pub(crate) id: StreamId,
     pub(crate) generation: u64,
     pub(crate) len: u64,
+    /// When the window was last computed for this reader.
+    pub(crate) refreshed: Instant,
 }
 impl Reader {
     pub fn len(&self) -> u64 {
@@ -89,10 +104,13 @@ impl Reader {
     pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let cancelled = || std::io::Error::new(std::io::ErrorKind::Interrupted, "reader closed");
         let engine = self.engine.upgrade().ok_or_else(cancelled)?;
-        engine
-            .refresh_reader(&self.id)
-            .await
-            .map_err(std::io::Error::other)?;
+        if !engine.settled_inside(&self.id) || self.refreshed.elapsed() >= REFRESH_EVERY {
+            engine
+                .refresh_reader(&self.id)
+                .await
+                .map_err(std::io::Error::other)?;
+            self.refreshed = Instant::now();
+        }
         let mut guard = self.playback.io.lock().await;
         let notified = self.playback.changed.notified();
         tokio::pin!(notified);

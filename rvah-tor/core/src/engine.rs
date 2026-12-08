@@ -543,6 +543,8 @@ impl Engine {
             repeated_blocks: 0,
             timed_out_blocks: 0,
             unscheduled_requests: 0,
+            whole_piece_searches: 0,
+            window_refreshes: 0,
             read_ahead_s: 0.0,
             player_lead_s: 0.0,
             urgency: "calm".into(),
@@ -628,6 +630,7 @@ impl Engine {
                 status.repeated_blocks = waste.raced_blocks;
                 status.timed_out_blocks = waste.timed_out_blocks;
                 status.unscheduled_requests = waste.unscheduled_requests;
+                status.whole_piece_searches = waste.whole_piece_searches;
                 let peers = chosen.handle.peer_policy_stats();
                 status.peers_let_go = peers.peers_let_go;
                 status.peers_moved = peers.peers_moved;
@@ -648,6 +651,7 @@ impl Engine {
                         duty.staged().len() as u64 * u64::from(chosen.layout.piece_len);
                 }
                 status.player_lead_s = lock(&stream.playback.lead).seconds(Instant::now());
+                status.window_refreshes = stream.playback.window_refreshes.load(Ordering::Relaxed);
                 // Everything from the read position to the end is held:
                 // nothing is left to run dry of.
                 let held_to_the_end = held
@@ -763,6 +767,7 @@ impl Engine {
             id: id.clone(),
             generation,
             len: chosen.file_bytes,
+            refreshed: Instant::now(),
         })
     }
     pub fn list(&self) -> Vec<StreamStatus> {
@@ -855,6 +860,36 @@ impl Engine {
         .await;
         self.cache.refresh(true);
     }
+    /// Whether this stream's reader is in its read-ahead and not looking at
+    /// anything: then the window computed for an earlier read covers its
+    /// next one too. Anywhere else (a look, a seek, past the end of what is
+    /// planned) the window has to be computed before the read, which may
+    /// wait for a piece that only a new window asks for.
+    ///
+    /// A reader that is inside is noted where it is, as `settle` notes it:
+    /// its next read may wait for a long time, and what is held and how
+    /// short the player is are counted from there meanwhile.
+    pub(crate) fn settled_inside(&self, id: &StreamId) -> bool {
+        let Some(stream) = lock(&self.streams).get(id).cloned() else {
+            return false;
+        };
+        let Phase::Chosen(chosen) = lock(&stream.phase).clone() else {
+            return false;
+        };
+        if lock(&stream.playback.look).is_some() {
+            return false;
+        }
+        let pos = stream.playback.position.load(Ordering::SeqCst);
+        let piece = chosen.layout.pieces(pos, pos.saturating_add(1)).start;
+        let inside = lock(&stream.reaches)
+            .as_ref()
+            .is_some_and(|reach| reach.contains(&piece));
+        if inside {
+            stream.playback.planned.store(pos, Ordering::SeqCst);
+        }
+        inside
+    }
+
     pub(crate) async fn refresh_reader(&self, id: &StreamId) -> anyhow::Result<()> {
         let stream = lock(&self.streams)
             .get(id)
@@ -864,6 +899,10 @@ impl Engine {
             Phase::Chosen(c) => c,
             _ => anyhow::bail!("reader closed"),
         };
+        stream
+            .playback
+            .window_refreshes
+            .fetch_add(1, Ordering::Relaxed);
         // A look that the reader did not come back from was a seek.
         if settle(&stream, &chosen) == Reading::Moved {
             forget_the_player(&stream);
