@@ -31,7 +31,11 @@ class MainActivity : ComponentActivity() {
         debugPlayFrom(intent)
         // The companion app (RVAH Tor), when it is installed: add-ons with the
         // permission have it stream releases, and the player reads them from it.
-        val companion = WatchedCompanion(CompanionClient(applicationContext))
+        val client = CompanionClient(applicationContext)
+        // A debug build writes down what became of a stream's addresses.
+        val companion = WatchedCompanion(
+            if (BuildConfig.DEBUG) DiallingNotes(client, SystemClock::elapsedRealtime) { Log.i("rvah", "play: $it") } else client,
+        )
         owner = RvahPlayerOwner(this, lifecycleScope).also { it.companion = companion }
         // While RVAH is in front and an add-on may use the companion, its Tor is
         // kept running: starting it takes seconds a start has not got.

@@ -64,6 +64,9 @@ data class PlayerUi(
     val videoAspectRatio: Float? = null,
     /** Text cues currently emitted by Media3; PlayerSurface does not draw them. */
     val subtitleCues: List<String> = emptyList(),
+    /** Where the film is, and how long it is; -1 while not known. Read once a second. */
+    val positionMs: Long = -1,
+    val durationMs: Long = -1,
 )
 
 /** Finds subtitle files online for what plays; called on an IO thread. */
@@ -303,6 +306,10 @@ class RvahPlayerOwner(
         progressJob = scope.launch {
             while (isActive) {
                 delay(1_000)
+                ui = ui.copy(
+                    positionMs = player.currentPosition,
+                    durationMs = player.duration.takeIf { it != C.TIME_UNSET } ?: -1,
+                )
                 if (BuildConfig.DEBUG) {
                     ui = ui.copy(
                         bufferedAheadMs = player.totalBufferedDuration,
@@ -438,7 +445,12 @@ class RvahPlayerOwner(
     }
 
     override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-        if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) stalls.seeked()
+        if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+            stalls.seeked()
+            // Where every seek went, as the player has it: the position on screen is read once a second.
+            note(seekLine(oldPosition.positionMs, newPosition.positionMs, reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT))
+            ui = ui.copy(positionMs = newPosition.positionMs)
+        }
     }
 
     override fun onRenderedFirstFrame() {

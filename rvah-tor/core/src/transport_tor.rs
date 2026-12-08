@@ -68,6 +68,10 @@ impl Transport for TorTransport {
         self.connector.clone()
     }
 
+    fn tor_dials(&self) -> std::collections::BTreeMap<String, u64> {
+        self.tor.tor_dials()
+    }
+
     fn tracker_fetch(&self) -> TrackerFetch {
         let tor = self.tor.clone();
         let connector = self.connector.clone();

@@ -609,6 +609,7 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: self.shared.options.peer_connect_timeout,
             read_write_timeout: self.shared.options.peer_read_write_timeout,
+            encryption: self.shared.options.peer_encryption,
             ..Default::default()
         };
         let peer_connection = PeerConnection::new(
@@ -676,6 +677,7 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: state.shared.options.peer_connect_timeout,
             read_write_timeout: state.shared.options.peer_read_write_timeout,
+            encryption: state.shared.options.peer_encryption,
             ..Default::default()
         };
         let (peer_id, connector) = {
@@ -706,6 +708,9 @@ impl TorrentStateLive {
             .counters
             .outgoing_connection_attempts
             .fetch_add(1, Ordering::Relaxed);
+        // All dials of this torrent, the streams they opened and the
+        // handshakes that were answered: what became of the addresses.
+        atomic_inc(&state.peers.stats.dials);
         let tunnel_cancel = handler.tunnel.as_ref().unwrap().lock().cancel.clone();
         let res = tokio::select! {
             _ = tunnel_cancel.cancelled() => Ok(()),
@@ -1601,6 +1606,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         self.counters
             .outgoing_connections
             .fetch_add(1, Ordering::Relaxed);
+        atomic_inc(&self.state.peers.stats.dial_streams);
         #[allow(clippy::cast_possible_truncation)]
         self.counters
             .total_time_connecting_ms
@@ -1689,8 +1695,15 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         Ok(len)
     }
 
+    fn on_encrypted(&self) {
+        atomic_inc(&self.state.peers.stats.dial_encrypted);
+    }
+
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
         self.state.set_peer_live(self.addr, handshake, ckind);
+        if !self.incoming {
+            atomic_inc(&self.state.peers.stats.dial_answers);
+        }
         // Its tunnel carries a peer from now on: a connection that only
         // opened does not make it one.
         if let Some(tunnel) = &self.tunnel {
