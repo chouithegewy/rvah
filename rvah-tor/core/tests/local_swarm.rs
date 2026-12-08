@@ -1489,6 +1489,39 @@ async fn a_swarm_where_most_addresses_never_answer_starts_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_status_says_what_became_of_the_addresses_that_did_not_connect() {
+    // Forty addresses that never answer and one that does: a stream starved
+    // by its swarm. "41 addresses known, 1 peer connected" does not say
+    // whether the other forty are still being tried. The status does: where
+    // each address stands, and whether the peer that is connected lets us
+    // download.
+    let swarm = support::Swarm::new(8 << 20).await;
+    let transport = support::LoopbackTransport::mostly_unanswering(swarm.seeder_addr(), 40);
+    let engine = Engine::new(transport, swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(
+        &engine,
+        &id,
+        |s| {
+            s.state == State::Ready
+                && s.peers_live == 1
+                && s.peers_unchoked == 1
+                && s.peers_queued + s.peers_connecting + s.peers_failed == 40
+        },
+        WAIT,
+    )
+    .await;
+    // The local seeder has the whole film.
+    assert_eq!(st.peers_seeding, 1, "{st:?}");
+    // Nothing is tried without an end: an address that did not answer is
+    // counted as failed while it waits for its next try.
+    let st = support::wait_for(&engine, &id, |s| s.peers_failed > 0, WAIT).await;
+    assert_eq!(st.peers_live, 1, "{st:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_look_at_the_end_of_the_file_does_not_cost_the_read_ahead() {
     // A player reads the index at the end of a file when it opens it, and
     // comes straight back to play from the start. 64 MiB said to last 64 s,

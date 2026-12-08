@@ -157,7 +157,7 @@ fn tmdb_guest_lists_rows_and_opens_details() {
     // image.tmdb.org is declared, so the artwork survives the core's rule.
     assert_eq!(
         first.artwork.poster.as_deref(),
-        Some("https://image.tmdb.org/t/p/w342/poster0.jpg")
+        Some("https://image.tmdb.org/t/p/w500/poster0.jpg")
     );
     assert!(tmdb.log.lock().unwrap()[0].contains("region=US"));
 

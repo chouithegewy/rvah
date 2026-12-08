@@ -154,9 +154,17 @@ internal fun Board(
         }
     }
     val entries = boardItems.filterIsInstance<BoardItem.Entry>()
+    // The first focus goes to where the person last was, or to the first
+    // card of the first column that has any: not to whichever column
+    // happened to answer first (a series opened on its second season).
+    val firstColumn = firstFocusColumn(
+        columns.map { it.key },
+        state.listings.mapValues { it.value.entries.size },
+        state.failures.keys,
+    )
     val remembered = entries.firstOrNull { item ->
         item.spec.key == state.homeColumn && state.listings[item.spec.key]?.focusIndex == item.index
-    } ?: entries.firstOrNull()
+    } ?: entries.firstOrNull { it.spec.key == firstColumn && it.index == 0 }
     var focused by remember(columns.map { it.key }) { mutableStateOf<BoardItem.Entry?>(null) }
     val focusRequester = remember(columns.map { it.key }) { FocusRequester() }
     var requestedFocus by remember(columns.map { it.key }) { mutableStateOf(false) }

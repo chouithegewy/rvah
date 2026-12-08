@@ -553,6 +553,11 @@ impl Engine {
             cache_fill_bytes: 0,
             cache_staged_bytes: 0,
             peers_at_ready: stream.peers_at_ready.load(Ordering::Relaxed),
+            peers_queued: 0,
+            peers_connecting: 0,
+            peers_failed: 0,
+            peers_unchoked: 0,
+            peers_seeding: 0,
             peers_let_go: 0,
             peers_moved: 0,
             answers_turned_away: 0,
@@ -596,10 +601,19 @@ impl Engine {
                 status.file_name = Some(chosen.file_name);
                 status.file_bytes = Some(chosen.file_bytes);
                 status.bitrate_bps = Some(rate);
-                status.peers_live = chosen
+                // Where every address stands. The engine drops an address
+                // only when its tries are used up, a day on.
+                let peers = chosen
                     .handle
                     .live()
-                    .map_or(0, |live| live.stats_snapshot().peer_stats.live);
+                    .map(|live| live.stats_snapshot().peer_stats)
+                    .unwrap_or_default();
+                status.peers_live = peers.live;
+                status.peers_queued = peers.queued;
+                status.peers_connecting = peers.connecting;
+                status.peers_failed = peers.dead;
+                status.peers_unchoked = peers.live_unchoked;
+                status.peers_seeding = peers.live_seeders;
                 status.cache_bytes = self.cache.bytes();
                 let circuits = chosen.handle.tunnel_stats();
                 status.tunnels = circuits.len() as u32;

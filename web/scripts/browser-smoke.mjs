@@ -85,6 +85,7 @@ class Cdp {
     this.socket = new WebSocket(url);
     this.nextId = 1;
     this.pending = new Map();
+    this.waiting = new Set();
     this.exceptions = [];
   }
 
@@ -102,6 +103,10 @@ class Cdp {
         else resolve(message.result);
       } else if (message.method === "Runtime.exceptionThrown") {
         this.exceptions.push(message.params.exceptionDetails.text);
+      } else if (message.method) {
+        for (const waiter of [...this.waiting]) {
+          if (waiter.method === message.method) waiter.resolve(message.params);
+        }
       }
     });
   }
@@ -127,6 +132,33 @@ class Cdp {
       });
       this.socket.send(JSON.stringify({ id, method, params }));
     });
+  }
+
+  // The next event of that name. Ask before the call that causes it: an event
+  // that arrives between the call's answer and the asking would be missed.
+  nextEvent(method, timeoutMs = 60000) {
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        method,
+        resolve: (params) => {
+          clearTimeout(timer);
+          this.waiting.delete(waiter);
+          resolve(params);
+        },
+      };
+      const timer = setTimeout(() => {
+        this.waiting.delete(waiter);
+        reject(new Error(`CDP event ${method} did not arrive within ${timeoutMs} ms`));
+      }, timeoutMs);
+      this.waiting.add(waiter);
+    });
+  }
+
+  // A call that sends the page somewhere, and the load that ends it. Until
+  // then a question is answered by the document that is about to go, or dies
+  // with it ("Inspected target navigated or closed").
+  async callAndLoad(method, params) {
+    await Promise.all([this.nextEvent("Page.loadEventFired"), this.call(method, params)]);
   }
 
   async evaluate(expression) {
@@ -288,7 +320,7 @@ try {
   })()`);
   if (!pairing.accepted) throw new Error("ECDH pairing response was not accepted");
 
-  await cdp.call("Page.reload", { ignoreCache: true });
+  await cdp.callAndLoad("Page.reload", { ignoreCache: true });
   const secondPass = await cdp.evaluate(`(async () => {
     for (let index = 0; index < 100; index += 1) {
       if (document.querySelector('#profile-summary')?.textContent.includes('com.example.browser-smoke')) break;
@@ -304,8 +336,7 @@ try {
   if (!secondPass.restored) throw new Error("IndexedDB enrollment did not survive reload");
   if (secondPass.serviceWorkers < 1) throw new Error("PWA service worker was not registered");
 
-  await cdp.call("Page.navigate", { url: `${appUrl}relay/` });
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await cdp.callAndLoad("Page.navigate", { url: `${appUrl}relay/` });
   const relayBoot = await cdp.evaluate(`(async () => {
     for (let index = 0; index < 200; index += 1) {
       if (document.querySelector('#relay-create') && document.readyState === 'complete') {

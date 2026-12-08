@@ -42,6 +42,22 @@ class DebugPanelTest {
     private val player = PlayerNumbers(bufferedAheadMs = 6_400, budgetBytes = 15 * 1024 * 1024, stalls = 0)
 
     @Test
+    fun theAddressesOfAStarvedStreamAreAccountedFor() {
+        val starved = status {
+            put("peers_found", 74); put("peers_live", 2)
+            put("peers_queued", 0); put("peers_connecting", 5); put("peers_failed", 67)
+            put("peers_unchoked", 1); put("peers_seeding", 2)
+        }
+        val lines = DebugPanel().lines(read(starved, 50_000), 50_000, waiting, player)
+        assertEquals(
+            "Peers    2 connected, 1 choking us · 2 with the whole file · 5 being dialled · 0 queued · 67 failed, to be tried again",
+            lines[3],
+        )
+        // A companion from before these counts: no such line.
+        assertEquals("Storage  cache 96 of 137 MiB · low storage", DebugPanel().lines(read(status(), 50_000), 50_000, waiting, player)[3])
+    }
+
+    @Test
     fun twoReadingsASecondApartGiveTheLinesOfTheDesign() {
         val panel = DebugPanel()
         panel.lines(read(status(), 33_000), 33_000, waiting, player)

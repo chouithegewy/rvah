@@ -112,6 +112,20 @@ class StallWatchTest {
         assertNull(CompanionRead.parse("not json"))
     }
 
+    @Test fun aStallSaysWhereTheAddressesStandWhenTheCompanionSays() {
+        val json = """{"state":"ready","buffered_s":0.0,"urgency":"starving","peers_live":2,"tunnels":32,"low_storage":false,""" +
+            """"peers_queued":0,"peers_connecting":5,"peers_failed":67,"peers_unchoked":1,"peers_seeding":2}"""
+        val companion = CompanionRead.parse(json)!!
+        assertEquals(PeerStanding(queued = 0, connecting = 5, failed = 67, unchoked = 1, seeding = 2), companion.standing)
+        assertEquals(
+            "stall 2 at 8:35 began: swarm · companion holds 0.0 s, starving, 2 peers (1 choking), 5 dialling, 0 queued, 67 failed, " +
+                "32 tunnels · heap 78 of 512 MiB · free 210 MiB",
+            stallBegan(2, snapshot(companion = companion)),
+        )
+        // A companion from before these counts says nothing of them, and the line is as it was.
+        assertNull(CompanionRead.parse("""{"state":"ready","buffered_s":2.5,"urgency":"short","peers_live":32,"tunnels":31}""")!!.standing)
+    }
+
     @Test fun aStallReadsAsOneLine() {
         assertEquals(
             "stall 2 at 8:35 began: swarm · companion holds 0.2 s, starving, 32 peers, 32 tunnels · heap 78 of 512 MiB · free 210 MiB",

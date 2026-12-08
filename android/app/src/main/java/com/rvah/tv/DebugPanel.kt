@@ -38,6 +38,8 @@ internal data class StreamReading(
     val wastedBytes: Long,
     val peersLive: Int,
     val peersFound: Int,
+    /** Where the addresses stand; null from a companion that does not say. */
+    val standing: PeerStanding?,
     val cacheBytes: Long,
     val cacheCapBytes: Long,
     val lowStorage: Boolean,
@@ -68,6 +70,7 @@ internal data class StreamReading(
                 wastedBytes = o.optLong("wasted_bytes"),
                 peersLive = o.optInt("peers_live"),
                 peersFound = o.optInt("peers_found"),
+                standing = PeerStanding.parse(o),
                 cacheBytes = o.optLong("cache_bytes"),
                 cacheCapBytes = o.optLong("cache_cap_bytes"),
                 lowStorage = o.optBoolean("low_storage"),
@@ -154,6 +157,15 @@ internal class DebugPanel {
         val needs = now.bitrateBps?.let { ", needs ${decimals(it / 8.0 / MIB, 1)}" }.orEmpty()
         lines += "Network  ${mibPerS(rate, 1)} MiB/s in$needs · thrown away ${whole(now.wastedBytes.toDouble() / MIB)} MiB · " +
             "${now.peersLive} peers connected · ${now.peersFound} addresses known"
+        // What became of the addresses that are not connected, and whether
+        // the peers that are let us download: a stream with two peers of
+        // seventy addresses is starved by its swarm when the rest failed,
+        // and by this app when they were never dialled.
+        now.standing?.let { standing ->
+            val choking = (now.peersLive - standing.unchoked).coerceAtLeast(0)
+            lines += "Peers    ${now.peersLive} connected, $choking choking us · ${standing.seeding} with the whole file · " +
+                "${standing.connecting} being dialled · ${standing.queued} queued · ${standing.failed} failed, to be tried again"
+        }
         lines += "Storage  cache ${whole(now.cacheBytes.toDouble() / MIB)} of ${whole(now.cacheCapBytes.toDouble() / MIB)} MiB" +
             if (now.lowStorage) " · low storage" else ""
         // How many there are and how many of them carry a peer: a circuit that was

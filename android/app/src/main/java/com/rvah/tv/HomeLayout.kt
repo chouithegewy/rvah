@@ -22,6 +22,24 @@ fun boardHeadings(columns: List<Pair<String, String?>>): List<String> =
         columns.map { (title, tag) -> listOfNotNull(title, tag?.trim()?.takeIf { it.isNotEmpty() }).joinToString(" · ") }
     }
 
+/**
+ * The column whose first card takes the first focus: the first one, in the
+ * board's order, that has cards, once every column before it has answered
+ * (with cards, with none, or with a failure). Null while one before it is
+ * still loading. [loaded] says how many cards each column that answered
+ * has; [failed] names those that could not be listed.
+ */
+fun firstFocusColumn(columns: List<String>, loaded: Map<String, Int>, failed: Set<String>): String? {
+    for (column in columns) {
+        val cards = loaded[column]
+        when {
+            cards != null && cards > 0 -> return column
+            cards == null && column !in failed -> return null
+        }
+    }
+    return null
+}
+
 data class ColumnSpec(
     val addonId: String,
     val title: String,

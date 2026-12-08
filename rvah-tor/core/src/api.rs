@@ -227,6 +227,23 @@ pub struct StreamStatus {
     /// Live peers when the stream first became ready.
     #[serde(default)]
     pub peers_at_ready: u32,
+    /// Addresses waiting for their turn to be dialled.
+    #[serde(default)]
+    pub peers_queued: u32,
+    /// Addresses being dialled now.
+    #[serde(default)]
+    pub peers_connecting: u32,
+    /// Addresses that did not connect, or whose connection broke, and that
+    /// wait to be tried again.
+    #[serde(default)]
+    pub peers_failed: u32,
+    /// Connected peers that let us download now. A peer chokes those it has
+    /// no upload place for: connected and silent.
+    #[serde(default)]
+    pub peers_unchoked: u32,
+    /// Connected peers that have the whole torrent.
+    #[serde(default)]
+    pub peers_seeding: u32,
     /// Peers let go to bring the stream down to its limit.
     #[serde(default)]
     pub peers_let_go: u64,
@@ -330,6 +347,11 @@ mod tests {
             cache_fill_bytes: 0,
             cache_staged_bytes: 0,
             peers_at_ready: 0,
+            peers_queued: 0,
+            peers_connecting: 0,
+            peers_failed: 0,
+            peers_unchoked: 0,
+            peers_seeding: 0,
             peers_let_go: 0,
             peers_moved: 0,
             answers_turned_away: 0,
@@ -399,6 +421,15 @@ mod tests {
         // What the debug display reads; set apart because one `json!` takes
         // no more keys than it has.
         expected["peers_moved"] = json!(0);
+        for key in [
+            "peers_queued",
+            "peers_connecting",
+            "peers_failed",
+            "peers_unchoked",
+            "peers_seeding",
+        ] {
+            expected[key] = json!(0);
+        }
         expected["whole_piece_searches"] = json!(0);
         expected["window_refreshes"] = json!(0);
         expected["piece_bytes"] = json!(4194304);
