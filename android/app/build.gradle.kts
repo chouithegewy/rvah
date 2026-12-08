@@ -101,7 +101,7 @@ dependencies {
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.2.0")
     // Add-on artwork may be SVG (team crests, say).
     implementation("io.coil-kt.coil3:coil-svg:3.2.0")
-    implementation("net.java.dev.jna:jna:5.17.0@aar")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
 
     testImplementation("junit:junit:4.13.2")
     // The companion's status is JSON; android.jar's org.json is a stub on the JVM.
