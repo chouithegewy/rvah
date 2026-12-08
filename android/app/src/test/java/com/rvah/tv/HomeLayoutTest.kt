@@ -138,4 +138,22 @@ class HomeLayoutTest {
         assertEquals(emptyList<String>(), boardHeadings(listOf("Popular" to "TMDB")))
         assertEquals(emptyList<String>(), boardHeadings(emptyList()))
     }
+
+    @Test
+    fun the_first_focus_waits_for_the_first_column_that_will_have_cards() {
+        // A series' seasons are listed side by side and answer in any
+        // order. Whichever answered first took the focus: the episodes
+        // opened on the second season, with the first scrolled away.
+        val columns = listOf("s1", "s2", "s3")
+        assertEquals(null, firstFocusColumn(columns, emptyMap(), emptySet()))
+        // The second season is there, the first still loads: wait.
+        assertEquals(null, firstFocusColumn(columns, mapOf("s2" to 3), emptySet()))
+        assertEquals("s1", firstFocusColumn(columns, mapOf("s1" to 3, "s2" to 3), emptySet()))
+        // A column that answered with nothing, or failed, is passed over.
+        assertEquals("s2", firstFocusColumn(columns, mapOf("s1" to 0, "s2" to 3), emptySet()))
+        assertEquals("s2", firstFocusColumn(columns, mapOf("s2" to 3), setOf("s1")))
+        assertEquals(null, firstFocusColumn(columns, mapOf("s1" to 0, "s3" to 2), emptySet()))
+        assertEquals("s3", firstFocusColumn(columns, mapOf("s1" to 0, "s3" to 2), setOf("s2")))
+        assertEquals(null, firstFocusColumn(columns, mapOf("s1" to 0, "s2" to 0, "s3" to 0), emptySet()))
+    }
 }
