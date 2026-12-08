@@ -878,6 +878,41 @@ async fn an_explicit_pool_of_four_is_respected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_pool_that_grew_goes_back_to_its_start_once_the_film_is_calm() {
+    // As the test below: four tunnels grow to eight for a film that is
+    // short. Then the whole film is held and nothing is short any more: a
+    // minute later (half of one here) the pool is back at four tunnels with
+    // a peer each, and the stream plays on.
+    let swarm = support::Swarm::new(256 << 20).await;
+    let transport = support::PerTunnelTransport::with_silent(swarm.seeder_addr(), 0);
+    let engine =
+        Engine::with_ladder_scale(transport.clone(), swarm.tmp("cache"), Some(256 << 20), 0.5)
+            .await
+            .unwrap();
+    engine.set_pool(Some(4));
+    engine.set_pool_max(Some(8));
+    let mut request = swarm.request();
+    request.runtime_s = Some(16);
+    let id = engine.prepare(request).await.unwrap();
+    support::wait_for(&engine, &id, |s| s.tunnels == 8, Duration::from_secs(60)).await;
+    let st = support::wait_for(
+        &engine,
+        &id,
+        |s| s.tunnels == 4 && s.peers_live == 4,
+        Duration::from_secs(150),
+    )
+    .await;
+    assert_eq!(st.tunnels_ejected, 4, "{st:?}");
+    assert!(st.circuits.iter().all(|c| c.peers == 1), "{st:?}");
+    assert_ne!(st.state, State::Dead);
+    // And it stays there.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let st = engine.status(&id).unwrap();
+    assert_eq!((st.tunnels, st.tunnels_ejected), (4, 4), "{st:?}");
+    engine.clear_cache().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_short_film_whose_tunnels_all_carry_a_peer_gets_more_tunnels_and_more_peers() {
     // Eight peers, and a pool that starts with four tunnels of 1 MiB/s and
     // may grow to eight. The film needs 16 MiB/s. Once the start is over

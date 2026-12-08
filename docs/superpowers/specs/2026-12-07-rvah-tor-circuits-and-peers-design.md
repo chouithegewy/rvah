@@ -118,12 +118,11 @@ was never short; the peers it took on slowed the reads of its own player.
 - The pool now grows only for a stream that is short of film: with less in
   hand than half its read-ahead. The bitrate is no longer part of that.
 
-Open, and the owner's to decide: a pool that grew while a film was short
-stays large when the film is calm again (nothing is closed, by his word),
-and on a device whose reads slow down with the number of peers that costs
-the player. The reads themselves (the window recomputed for every read,
-and the lock every peer's task takes) are the write-path design's
-unbuilt request side.
+- A pool that grew goes back to the size it started with (32) once the film
+  has held nine tenths of its read-ahead for a minute: the circuits without
+  a peer first, then those that bring least. The owner's word that day
+  ("yes"), in place of "nothing is closed": the peers of a grown pool cost a
+  calm film its player's reads. Not to four, as before 178771d.
 
 ## Not built
 

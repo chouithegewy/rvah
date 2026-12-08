@@ -30,8 +30,9 @@ tunnels ("Most tunnels" in the companion's settings: 64, 128, 256 or 512;
 `RVAH_TOR_MAX_CIRCUITS` for the desktop companion: 4 to 1024). A
 step that brings nothing closes the tunnels it opened that no peer is on its
 way to, and the next is tried after a pause that doubles each time. The pool
-replaces silent paths and paths whose peer brings nothing, and keeps every
-tunnel while the buffer is full.
+replaces silent paths and paths whose peer brings nothing. "Short of film"
+is holding less than half the read-ahead; a pool that grew goes back to its
+32 once the film has held its read-ahead for a minute.
 One distinct stream is active at a time. Opening another reader replaces the
 previous reader. Stop, clear-cache and shutdown cancel blocked reads.
 

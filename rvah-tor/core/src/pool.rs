@@ -9,6 +9,9 @@ const GROWTH_PAUSE: Duration = Duration::from_secs(60);
 /// How long no tunnel is replaced after four replacements that did not
 /// help.
 const ROTATION_PAUSE: Duration = Duration::from_secs(300);
+/// How long a film must have held its read-ahead before a pool that grew
+/// goes back to the size it started with.
+const CALM_BEFORE_SHRINK: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy)]
 pub struct PoolConfig {
@@ -91,6 +94,8 @@ pub struct Pool {
     growth_paused_until: Option<Instant>,
     /// Steps in a row that did not help.
     growth_failures: u32,
+    /// Since when the film has held its read-ahead without a break.
+    calm_since: Option<Instant>,
 }
 impl Pool {
     pub fn new(cfg: PoolConfig) -> Self {
@@ -111,6 +116,7 @@ impl Pool {
             growth: None,
             growth_paused_until: None,
             growth_failures: 0,
+            calm_since: None,
         }
     }
     /// A rolling ten-second rate cannot prove cumulative silence. The engine
@@ -165,6 +171,13 @@ impl Pool {
         };
         let ids: HashSet<u32> = tunnels.iter().map(|s| s.id).collect();
         self.rated.retain(|id, _| ids.contains(id));
+        // Calm: the film holds nine tenths of its read-ahead. Kept on every
+        // tick, also on one that ends early with something else to do.
+        if player_buffer_s >= read_ahead_target_s * 0.9 {
+            self.calm_since.get_or_insert(now);
+        } else {
+            self.calm_since = None;
+        }
         let mut progress = false;
         if let Some(totals) = &self.totals {
             let total = totals.values().copied().sum::<u64>();
@@ -397,6 +410,29 @@ impl Pool {
             }
         } else {
             self.behind_since = None;
+        }
+        // A pool that grew goes back to the size it started with once the
+        // film has been calm (above) for a minute. The
+        // tunnels a short film was given cost a calm one: on a TV the
+        // player's own reads slowed down with the peers they brought. Those
+        // without a peer go first, then those that bring least. (Not to
+        // `min_active`, as it once did: a film that then needed more had
+        // four tunnels and grew back fifteen seconds at a time.)
+        if self.startup_done
+            && self.growth.is_none()
+            && let Some(since) = self.calm_since
+        {
+            let extra = tunnels.len().saturating_sub(self.cfg.start as usize);
+            if extra > 0 && now.duration_since(since) >= CALM_BEFORE_SHRINK {
+                self.calm_since = Some(now);
+                let mut by_use: Vec<&Sample> = tunnels.iter().collect();
+                by_use.sort_by_key(|s| {
+                    let holds = s.live_peers > 0 || s.known_peers > 0 || s.unanswered_peers > 0;
+                    (holds, s.bytes_10s, std::cmp::Reverse(s.id))
+                });
+                let ids = by_use.iter().take(extra).map(|s| s.id).collect();
+                return self.eject(ids, now, false);
+            }
         }
         if tunnels.len() < (self.cfg.min_active as usize) {
             return vec![Action::Open(self.cfg.min_active - tunnels.len() as u32)];
@@ -785,6 +821,67 @@ mod tests {
             ));
         }
         assert_eq!(opened, vec![Action::Open(32)]);
+    }
+    /// A pool of four that grew to eight in a step that helped, at the
+    /// second after its judgement. Of the newcomers one holds no peer and
+    /// the others deliver less than the four it started with.
+    fn grown() -> (Pool, Instant, Vec<Sample>, u64) {
+        let b = Instant::now();
+        let mut p = Pool::new(cfg(4, 16));
+        tick(&mut p, b, 0, &[], 0., 0, false);
+        let four = samples(4, 30., 1000);
+        tick(&mut p, b, 1, &four, 5., 1_000_000, true);
+        assert_eq!(
+            tick(&mut p, b, 16, &four, 5., 1_000_000, true),
+            vec![Action::Open(4)]
+        );
+        let mut eight = samples(8, 30., 1000);
+        (eight[4].bytes_10s, eight[6].bytes_10s, eight[7].bytes_10s) = (500, 800, 200);
+        (eight[5].bytes_10s, eight[5].live_peers) = (0, 0);
+        // The step is judged, and it helped; the film now holds 29 of its
+        // 30 seconds of read-ahead.
+        assert!(tick(&mut p, b, 31, &eight, 29., 2_000_000, true).is_empty());
+        (p, b, eight, 31)
+    }
+    #[test]
+    fn a_pool_that_grew_goes_back_to_its_start_after_a_minute_of_holding_its_read_ahead() {
+        // The owner's word, 2026-12-07, after a film whose reads slowed
+        // down with the peers a grown pool had taken on: back to the size
+        // it started with, not to the four it once shrank to.
+        let (mut p, b, eight, at) = grown();
+        // The film holds 29 of its 30 seconds of read-ahead.
+        for t in at + 1..at + 60 {
+            let actions = tick(&mut p, b, t, &eight, 29., 1_000_000, true);
+            assert!(actions.is_empty(), "{actions:?} at {t}");
+        }
+        // The one without a peer goes first, then those that bring least;
+        // the four it started with stay.
+        assert_eq!(
+            tick(&mut p, b, at + 60, &eight, 29., 1_000_000, true),
+            vec![Action::Eject(vec![5, 7, 4, 6])]
+        );
+        let four = samples(4, 120., 1000);
+        for t in at + 61..at + 300 {
+            let actions = tick(&mut p, b, t, &four, 29., 1_000_000, true);
+            assert!(actions.is_empty(), "{actions:?} at {t}");
+        }
+    }
+    #[test]
+    fn the_minute_of_calm_is_counted_from_the_last_time_the_film_held_less() {
+        let (mut p, b, eight, at) = grown();
+        for t in at + 1..at + 50 {
+            assert!(tick(&mut p, b, t, &eight, 29., 1_000_000, true).is_empty());
+        }
+        // Twenty of thirty seconds in hand: not short, and not calm either.
+        assert!(tick(&mut p, b, at + 50, &eight, 20., 1_000_000, true).is_empty());
+        for t in at + 51..at + 111 {
+            let actions = tick(&mut p, b, t, &eight, 29., 1_000_000, true);
+            assert!(actions.is_empty(), "{actions:?} at {t}");
+        }
+        assert_eq!(
+            tick(&mut p, b, at + 111, &eight, 29., 1_000_000, true).len(),
+            1
+        );
     }
     #[test]
     fn the_pool_does_not_grow_before_the_start_is_over_and_counts_from_there() {
