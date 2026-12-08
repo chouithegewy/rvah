@@ -445,7 +445,12 @@ class RvahPlayerOwner(
     }
 
     override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-        if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) stalls.seeked()
+        if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+            stalls.seeked()
+            // Where every seek went, as the player has it: the position on screen is read once a second.
+            note(seekLine(oldPosition.positionMs, newPosition.positionMs, reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT))
+            ui = ui.copy(positionMs = newPosition.positionMs)
+        }
     }
 
     override fun onRenderedFirstFrame() {

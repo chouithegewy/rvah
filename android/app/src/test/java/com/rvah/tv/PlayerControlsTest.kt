@@ -84,6 +84,11 @@ class PlayerControlsTest {
         assertEquals("−1:30", nudgeSum(-90_000))
     }
 
+    @Test fun aSeekIsOneLineOfTheLog() {
+        assertEquals("seek from 1:37 to 1:17 (−20 s)", seekLine(97_000, 77_000, adjusted = false))
+        assertEquals("seek from 0:05 to 0:00 (−5 s), moved by the player", seekLine(5_000, 0, adjusted = true))
+    }
+
     @Test fun theScreenStaysOnWhileAFilmStartsOrPlays() {
         // A start, to its first picture, which through Tor takes seconds, and the film itself: no screensaver over either.
         assertTrue(keepsScreenOn(pictured = false, isPlaying = false, failed = false))

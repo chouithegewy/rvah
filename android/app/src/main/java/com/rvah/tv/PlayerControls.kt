@@ -97,3 +97,8 @@ fun nudgeSum(deltaMs: Long): String {
     val seconds = kotlin.math.abs(deltaMs) / 1000
     return if (seconds < 60) "$sign$seconds s" else sign + formatPosition(seconds * 1000)
 }
+
+/** The debug log's line for a seek: where from, where to, how far, and whether the player moved the target ([adjusted]). */
+fun seekLine(fromMs: Long, toMs: Long, adjusted: Boolean): String =
+    "seek from ${formatPosition(fromMs)} to ${formatPosition(toMs)} (${nudgeSum(toMs - fromMs)})" +
+        if (adjusted) ", moved by the player" else ""
