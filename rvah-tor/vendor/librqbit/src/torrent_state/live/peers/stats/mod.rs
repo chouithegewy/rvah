@@ -21,6 +21,7 @@ gen_stats!(AggregatePeerStatsAtomic AggregatePeerStats, [
     dials u32,
     dial_streams u32,
     dial_answers u32,
+    dial_encrypted u32,
     seen u32,
     dead u32,
     not_needed u32,

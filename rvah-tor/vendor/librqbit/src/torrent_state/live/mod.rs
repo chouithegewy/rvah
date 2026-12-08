@@ -609,6 +609,7 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: self.shared.options.peer_connect_timeout,
             read_write_timeout: self.shared.options.peer_read_write_timeout,
+            encryption: self.shared.options.peer_encryption,
             ..Default::default()
         };
         let peer_connection = PeerConnection::new(
@@ -676,6 +677,7 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: state.shared.options.peer_connect_timeout,
             read_write_timeout: state.shared.options.peer_read_write_timeout,
+            encryption: state.shared.options.peer_encryption,
             ..Default::default()
         };
         let (peer_id, connector) = {
@@ -1691,6 +1693,10 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         let len = msg.serialize(buf, &Default::default)?;
         trace!("sending: {:?}, length={}", &msg, len);
         Ok(len)
+    }
+
+    fn on_encrypted(&self) {
+        atomic_inc(&self.state.peers.stats.dial_encrypted);
     }
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {

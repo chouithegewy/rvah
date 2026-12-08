@@ -20,10 +20,12 @@ internal fun diallingLine(json: String): String? {
         .sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy { it.first })
         .joinToString(", ") { (what, n) -> "$what $n" }
     val known = "${o.optInt("peers_found")} known"
+    // How many of the answers came over an encrypted handshake, from a companion that speaks it.
+    val encrypted = if (o.has("dial_encrypted")) " (${o.optInt("dial_encrypted")} encrypted)" else ""
     val own = if (o.isNull("file_bytes")) "" else
         " · ${o.optInt("peers_live")} connected, ${o.optInt("peers_connecting")} dialling, ${o.optInt("peers_queued")} queued, " +
             "${o.optInt("peers_failed")} failed · ${o.optInt("dials")} dials, ${o.optInt("dial_streams")} opened, " +
-            "${o.optInt("dial_answers")} answered"
+            "${o.optInt("dial_answers")} answered$encrypted"
     return "dials: $known$own" + if (outcomes.isEmpty()) "" else " · Tor: $outcomes"
 }
 

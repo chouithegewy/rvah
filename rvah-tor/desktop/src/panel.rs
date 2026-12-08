@@ -98,8 +98,13 @@ impl Panel {
                 .map(|(what, n)| format!("{what} {n}"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let encrypted = if status.dial_encrypted > 0 {
+                format!(" ({} encrypted)", status.dial_encrypted)
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "Dials    {} made, {} opened, {} answered{}",
+                "Dials    {} made, {} opened, {} answered{encrypted}{}",
                 status.dials,
                 status.dial_streams,
                 status.dial_answers,
@@ -444,13 +449,13 @@ mod tests {
                 .any(|l| l.starts_with("Dials"))
         );
         let dialled = status(json!({
-            "dials": 130, "dial_streams": 5, "dial_answers": 1,
+            "dials": 130, "dial_streams": 5, "dial_answers": 3, "dial_encrypted": 2,
             "tor_dials": {"Opened": 9, "ExitTimeout": 150, "RemoteConnectionRefused": 40},
         }));
         let lines = panel.lines(&dialled, t0 + Duration::from_secs(1));
         assert_eq!(
             lines[4],
-            "Dials    130 made, 5 opened, 1 answered · Tor: ExitTimeout 150, RemoteConnectionRefused 40, Opened 9"
+            "Dials    130 made, 5 opened, 3 answered (2 encrypted) · Tor: ExitTimeout 150, RemoteConnectionRefused 40, Opened 9"
         );
     }
 

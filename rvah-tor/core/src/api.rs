@@ -254,6 +254,9 @@ pub struct StreamStatus {
     pub dial_streams: u32,
     #[serde(default)]
     pub dial_answers: u32,
+    /// Of the handshakes answered, those that came over an encrypted one.
+    #[serde(default)]
+    pub dial_encrypted: u32,
     /// What Tor made of the dials since the stream began, the dials for the
     /// file list before any file is known among them: `Opened`, or its
     /// reason for a dial that failed.
@@ -370,6 +373,7 @@ mod tests {
             dials: 0,
             dial_streams: 0,
             dial_answers: 0,
+            dial_encrypted: 0,
             tor_dials: Default::default(),
             peers_let_go: 0,
             peers_moved: 0,
@@ -449,6 +453,7 @@ mod tests {
             "dials",
             "dial_streams",
             "dial_answers",
+            "dial_encrypted",
         ] {
             expected[key] = json!(0);
         }

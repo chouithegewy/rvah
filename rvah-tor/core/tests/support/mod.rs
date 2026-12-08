@@ -58,6 +58,9 @@ pub struct Swarm {
     more: std::sync::Mutex<Vec<Arc<Session>>>,
     /// The piece length the torrent was made with.
     piece_length: u32,
+    encryption: librqbit::Encryption,
+    /// The torrent file, for another client to seed the same content from.
+    torrent: Vec<u8>,
 }
 
 impl Swarm {
@@ -79,7 +82,24 @@ impl Swarm {
         Swarm::build(files, false, PIECE_LENGTH).await
     }
 
+    /// As [`Swarm::new`], by a seeder that treats the encrypted handshake as
+    /// `encryption` says: one that requires it, or one that does not speak
+    /// it at all.
+    #[allow(dead_code)]
+    pub async fn speaking(len: u64, encryption: librqbit::Encryption) -> Swarm {
+        Swarm::build_speaking(&[("film.mkv", len)], true, PIECE_LENGTH, encryption).await
+    }
+
     async fn build(files: &[(&str, u64)], single: bool, piece_length: u32) -> Swarm {
+        Swarm::build_speaking(files, single, piece_length, librqbit::Encryption::default()).await
+    }
+
+    async fn build_speaking(
+        files: &[(&str, u64)],
+        single: bool,
+        piece_length: u32,
+        encryption: librqbit::Encryption,
+    ) -> Swarm {
         let dir = tempfile::tempdir().unwrap();
         let seed_root = dir.path().join("seed");
         let content = if single {
@@ -109,6 +129,13 @@ impl Swarm {
                 persistence: None,
                 tracker_fetch: None,
                 disable_upload: false,
+                connect: Some(librqbit::ConnectionOptions {
+                    peer_opts: Some(librqbit::PeerConnectionOptions {
+                        encryption,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -165,7 +192,22 @@ impl Swarm {
             source,
             more: Default::default(),
             piece_length,
+            encryption,
+            torrent: torrent.as_bytes().unwrap().to_vec(),
         }
+    }
+
+    /// The torrent file's bytes.
+    #[allow(dead_code)]
+    pub fn torrent(&self) -> &[u8] {
+        &self.torrent
+    }
+
+    /// Where the seeded content lies on disk: the folder another client is
+    /// told to find `film.mkv` in.
+    #[allow(dead_code)]
+    pub fn content_dir(&self) -> PathBuf {
+        self.dir.path().join("seed")
     }
 
     /// One more seeder of the same torrent, serving the same files, on its
@@ -187,6 +229,13 @@ impl Swarm {
                 persistence: None,
                 tracker_fetch: None,
                 disable_upload: false,
+                connect: Some(librqbit::ConnectionOptions {
+                    peer_opts: Some(librqbit::PeerConnectionOptions {
+                        encryption: self.encryption,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )

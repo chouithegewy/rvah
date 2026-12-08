@@ -38,6 +38,8 @@ pub trait PeerConnectionHandler {
     fn should_send_bitfield(&self) -> bool;
     fn serialize_bitfield_message_to_buf(&self, buf: &mut [u8]) -> anyhow::Result<usize>;
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()>;
+    /// The handshake just answered came over an encrypted one.
+    fn on_encrypted(&self) {}
     fn on_extended_handshake(
         &self,
         extended_handshake: &ExtendedHandshake<ByteBuf>,
@@ -66,9 +68,17 @@ pub enum WriterRequest {
     Disconnect(anyhow::Result<()>),
 }
 
+/// How long a peer is given to answer the encrypted handshake before it is
+/// dialled again in plain text.
+const ENCRYPTED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[serde_as]
 #[derive(Default, Debug, Copy, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct PeerConnectionOptions {
+    /// How the encrypted handshake is treated, dialling and answering.
+    #[serde(default)]
+    pub encryption: crate::mse::Encryption,
+
     #[serde_as(as = "Option<serde_with::DurationSeconds>")]
     pub connect_timeout: Option<Duration>,
 
@@ -224,16 +234,55 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .unwrap_or_else(|| Duration::from_secs(10));
 
         let now = Instant::now();
-        let (ckind, mut read, mut write) = with_timeout(
+        let (ckind, read, write) = with_timeout(
             "connecting",
             connect_timeout,
             self.connector.connect(self.addr),
         )
         .await?;
+        self.handler.on_connected(now.elapsed());
+
+        // The encrypted handshake first, where the session prefers or
+        // requires it: a peer set to require it closes a connection that
+        // begins with the plain one. A peer that does not complete it (an
+        // old client reads its start as a broken plain handshake and
+        // closes) is dialled once more, here and now, and spoken to in
+        // plain text: no peer is lost to the attempt.
+        use crate::mse::Encryption;
+        let (ckind, mut read, mut write, encrypted) = match self.options.encryption {
+            Encryption::Preferred | Encryption::Required => {
+                let spoken = with_timeout(
+                    "encrypting",
+                    ENCRYPTED_HANDSHAKE_TIMEOUT.min(rwtimeout),
+                    async {
+                        crate::mse::initiate(read, write, self.info_hash.0)
+                            .await
+                            .map_err(|e| Error::Anyhow(anyhow::anyhow!("encrypted handshake: {e}")))
+                    },
+                )
+                .await;
+                match spoken {
+                    Ok(spoken) => {
+                        trace!(rc4 = spoken.encrypted, "encrypted handshake done");
+                        (ckind, spoken.read, spoken.write, true)
+                    }
+                    Err(e) if self.options.encryption == Encryption::Required => return Err(e),
+                    Err(e) => {
+                        trace!("no encrypted handshake ({e:#}), dialling again in plain text");
+                        let (ckind, read, write) = with_timeout(
+                            "connecting",
+                            connect_timeout,
+                            self.connector.connect(self.addr),
+                        )
+                        .await?;
+                        (ckind, read, write, false)
+                    }
+                }
+            }
+            Encryption::Allowed | Encryption::Off => (ckind, read, write, false),
+        };
 
         async move {
-            self.handler.on_connected(now.elapsed());
-
             let mut write_buf = Box::new([0u8; MAX_MSG_LEN]);
             let handshake = Handshake::new(self.info_hash, self.peer_id);
             let hsz = handshake.serialize_unchecked_len(&mut *write_buf);
@@ -263,6 +312,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             }
 
             self.handler.on_handshake(h, ckind).map_err(Error::Anyhow)?;
+            if encrypted {
+                self.handler.on_encrypted();
+            }
 
             self.manage_peer(ManagePeerArgs {
                 handshake_supports_extended,

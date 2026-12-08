@@ -34,3 +34,16 @@ tor-proto = { path = "vendor/tor-proto" }
 tor-rtcompat = { path = "vendor/tor-rtcompat" }
 aes = { path = "vendor/aes" }
 polyval = { path = "vendor/polyval" }
+
+# The encrypted handshake's key exchange is two modular exponentiations for
+# each side of a connection. Unoptimized they take long enough to shift the
+# timing of tests that count which peers have delivered by the time a
+# stream is ready, so the arithmetic is built optimized in test builds too.
+[profile.dev.package.num-bigint]
+opt-level = 3
+
+[profile.dev.package.num-integer]
+opt-level = 3
+
+[profile.dev.package.num-traits]
+opt-level = 3

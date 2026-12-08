@@ -1489,6 +1489,43 @@ async fn a_swarm_where_most_addresses_never_answer_starts_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_requires_encryption_is_spoken_to_encrypted() {
+    // A peer set to require an encrypted connection closes one that begins
+    // with the plain handshake: to an engine that only spoke that one it
+    // was an address that opened and answered nothing. The file list comes
+    // from it too: a bare hash has nothing else to ask.
+    let swarm = support::Swarm::speaking(8 << 20, librqbit::Encryption::Required).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Ready, "{st:?}");
+    assert_eq!(st.dial_answers, 1, "{st:?}");
+    assert_eq!(st.dial_encrypted, 1, "{st:?}");
+    // What it sent is the film.
+    let on_disk = swarm.tmp("cache").join(&id.0).join("film.mkv");
+    let mut start = std::fs::read(on_disk).unwrap();
+    start.truncate(1 << 20);
+    assert_eq!(start, swarm.bytes(0, 0..1 << 20));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_only_speaks_plain_text_is_dialled_once_more_in_plain_text() {
+    // An old client reads the start of an encrypted handshake as a broken
+    // plain one and closes. It is not lost: the same try dials it again and
+    // speaks plainly.
+    let swarm = support::Swarm::speaking(8 << 20, librqbit::Encryption::Off).await;
+    let engine = Engine::new(swarm.transport(), swarm.tmp("cache"), Some(64 << 20))
+        .await
+        .unwrap();
+    let id = engine.prepare(swarm.request()).await.unwrap();
+    let st = support::wait_for(&engine, &id, |s| s.state != State::Starting, WAIT).await;
+    assert_eq!(st.state, State::Ready, "{st:?}");
+    assert_eq!((st.dial_answers, st.dial_encrypted), (1, 0), "{st:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_status_says_what_became_of_the_addresses_that_did_not_connect() {
     // Forty addresses that never answer and one that does: a stream starved
     // by its swarm. "41 addresses known, 1 peer connected" does not say
@@ -1890,7 +1927,9 @@ async fn film_among_spoilers(
 ) -> rvah_tor::api::StreamStatus {
     use sha2::{Digest, Sha256};
     const FILM: u64 = 128 << 20;
-    let swarm = support::Swarm::new(FILM).await;
+    // (Seeders that speak plain text: the transport spoils blocks by reading
+    // the protocol as it passes.)
+    let swarm = support::Swarm::speaking(FILM, librqbit::Encryption::Off).await;
     let mut seeders = vec![swarm.seeder_addr()];
     for _ in 1..honest + spoilers {
         seeders.push(swarm.add_seeder().await);
@@ -1986,7 +2025,7 @@ async fn two_spoilers_that_agree_are_both_banned_and_the_honest_seeder_is_not() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lone_seeder_that_spoils_everything_is_banned() {
-    let swarm = support::Swarm::new(32 << 20).await;
+    let swarm = support::Swarm::speaking(32 << 20, librqbit::Encryption::Off).await;
     // The only holder of the film, and every block it sends is spoilt: no
     // copy of any piece can pass, so there is never a good one to compare
     // with. A copy that came whole from one sender names it all the same.

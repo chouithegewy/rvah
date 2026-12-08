@@ -113,6 +113,7 @@ mod tests {
             dials: 0,
             dial_streams: 0,
             dial_answers: 0,
+            dial_encrypted: 0,
             tor_dials: Default::default(),
             peers_let_go: 0,
             peers_moved: 0,

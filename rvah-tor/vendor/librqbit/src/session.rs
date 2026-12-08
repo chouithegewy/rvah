@@ -883,7 +883,7 @@ impl Session {
         self: Arc<Self>,
         addr: SocketAddr,
         kind: ConnectionKind,
-        mut reader: BoxAsyncReadVectored,
+        reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
         let rwtimeout = self
@@ -906,6 +906,29 @@ impl Session {
                 .fetch_add(1, Ordering::Relaxed);
             bail!("Incoming ip {incoming_ip} is not in allowlist");
         }
+
+        // A connection begins with the plain handshake or with an
+        // encrypted one, for any torrent held here.
+        let known = {
+            let session = self.clone();
+            move |req2: &[u8; 20]| -> Option<[u8; 20]> {
+                session
+                    .db
+                    .read()
+                    .torrents
+                    .values()
+                    .map(|t| t.info_hash().0)
+                    .find(|info_hash| crate::mse::hash(&[b"req2", info_hash]) == *req2)
+            }
+        };
+        let begun = tokio::time::timeout(
+            rwtimeout,
+            crate::mse::accept(reader, writer, self.peer_opts.encryption, &known),
+        )
+        .await
+        .context("timeout at the start of an incoming connection")?
+        .context("error at the start of an incoming connection")?;
+        let (mut reader, writer) = (begun.read, begun.write);
 
         let mut read_buf = ReadBuf::new();
         let h = read_buf
@@ -1025,6 +1048,12 @@ impl Session {
             max_request_window: other
                 .max_request_window
                 .or(self.peer_opts.max_request_window),
+            // A torrent's own setting, when it has one; the session's otherwise.
+            encryption: if other.encryption == crate::mse::Encryption::default() {
+                self.peer_opts.encryption
+            } else {
+                other.encryption
+            },
         }
     }
 
@@ -1367,6 +1396,7 @@ impl Session {
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     peer_max_request_window: peer_opts.max_request_window,
+                    peer_encryption: peer_opts.encryption,
                     allow_overwrite: opts.overwrite,
                     output_folder,
                     ratelimits: opts.ratelimits,

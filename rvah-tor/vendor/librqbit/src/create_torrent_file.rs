@@ -154,7 +154,11 @@ async fn create_torrent_raw<'a>(
         }
     }
 
-    if remaining_piece_length > 0 && length > 0 {
+    // The last piece, when the content does not end on a piece's boundary.
+    // (It was once written whenever there was content at all: a hash of
+    // nothing after content that ended on a boundary, which other clients
+    // refuse.)
+    if remaining_piece_length < piece_length {
         piece_hashes.extend_from_slice(&piece_checksum.finish());
     }
     Ok(CreateTorrentRawResult {
@@ -264,5 +268,21 @@ mod tests {
 
         let deserialized = torrent_from_bytes(&bytes).unwrap();
         assert_eq!(torrent.info_hash(), deserialized.info_hash);
+    }
+
+    #[tokio::test]
+    async fn content_that_ends_on_a_piece_boundary_has_a_hash_for_every_piece_and_no_more() {
+        // Eight pieces to the byte. A ninth hash, of nothing, is what this
+        // once wrote; other clients refuse such a torrent.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("film.bin"), vec![7u8; 8 << 16]).unwrap();
+        let options = crate::CreateTorrentOptions {
+            piece_length: Some(1 << 16),
+            ..Default::default()
+        };
+        let torrent = create_torrent(&dir.path().join("film.bin"), options, &BlockingSpawner::new(1))
+            .await
+            .unwrap();
+        assert_eq!(torrent.as_info().info.data.pieces.as_ref().len(), 8 * 20);
     }
 }

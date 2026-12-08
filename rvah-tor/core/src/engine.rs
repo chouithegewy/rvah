@@ -586,6 +586,7 @@ impl Engine {
             dials: 0,
             dial_streams: 0,
             dial_answers: 0,
+            dial_encrypted: 0,
             tor_dials: since(&self.transport.tor_dials(), &stream.tor_dials_before),
             peers_let_go: 0,
             peers_moved: 0,
@@ -646,6 +647,7 @@ impl Engine {
                 status.dials = peers.dials;
                 status.dial_streams = peers.dial_streams;
                 status.dial_answers = peers.dial_answers;
+                status.dial_encrypted = peers.dial_encrypted;
                 status.cache_bytes = self.cache.bytes();
                 let circuits = chosen.handle.tunnel_stats();
                 status.tunnels = circuits.len() as u32;
@@ -1014,6 +1016,10 @@ fn session_options(transport: &dyn Transport, peers: &PeerBook) -> SessionOption
             peer_opts: Some(PeerConnectionOptions {
                 connect_timeout: Some(PEER_CONNECT_TIMEOUT),
                 read_write_timeout: Some(PEER_READ_WRITE_TIMEOUT),
+                // Peers set to require an encrypted connection close a
+                // plain one; one that speaks only plain text is dialled
+                // once more.
+                encryption: librqbit::Encryption::Preferred,
                 ..Default::default()
             }),
             custom_connector: Some(peers.connecting(transport.connector())),

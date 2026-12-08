@@ -11,7 +11,7 @@ class DiallingNotesTest {
     private fun status(change: JSONObject.() -> Unit = {}): String = JSONObject()
         .put("state", "ready").put("file_bytes", 1_700_000_000L).put("peers_found", 64).put("peers_live", 1)
         .put("peers_queued", 0).put("peers_connecting", 2).put("peers_failed", 61).put("peers_unchoked", 1).put("peers_seeding", 1)
-        .put("dials", 130).put("dial_streams", 5).put("dial_answers", 1)
+        .put("dials", 130).put("dial_streams", 5).put("dial_answers", 1).put("dial_encrypted", 1)
         .put("tor_dials", JSONObject().put("Opened", 9).put("ExitTimeout", 150).put("RemoteConnectionRefused", 40))
         .apply(change).toString()
 
@@ -28,7 +28,7 @@ class DiallingNotesTest {
 
     @Test fun theFiguresOfAStreamAreOneLine() {
         assertEquals(
-            "dials: 64 known · 1 connected, 2 dialling, 0 queued, 61 failed · 130 dials, 5 opened, 1 answered · " +
+            "dials: 64 known · 1 connected, 2 dialling, 0 queued, 61 failed · 130 dials, 5 opened, 1 answered (1 encrypted) · " +
                 "Tor: ExitTimeout 150, RemoteConnectionRefused 40, Opened 9",
             diallingLine(status()),
         )
@@ -39,6 +39,11 @@ class DiallingNotesTest {
                 JSONObject().put("state", "starting").put("stage", "peers").put("peers_found", 100)
                     .put("tor_dials", JSONObject().put("Opened", 12).put("ExitTimeout", 80)).toString(),
             ),
+        )
+        // A companion from before the encrypted handshake does not say how many were.
+        assertEquals(
+            "dials: 64 known · 1 connected, 2 dialling, 0 queued, 61 failed · 130 dials, 5 opened, 1 answered",
+            diallingLine(status { remove("dial_encrypted"); remove("tor_dials"); put("tor_dials", JSONObject()) }),
         )
         // A companion from before these figures, and what is not a status.
         assertNull(diallingLine("""{"state":"ready","peers_found":64,"peers_live":1}"""))
